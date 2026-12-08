@@ -21,6 +21,7 @@ def build_demo_plan(profile: ClassroomProfile, *, sample: bool = False) -> Lesso
 
     return LessonPlan(
         id="sample" if sample else uuid4().hex,
+        lesson_id="B16",
         title=LESSON_TITLE,
         source=LESSON_SOURCE,
         profile=profile,

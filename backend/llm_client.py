@@ -1,1 +1,210 @@
 """Shared client for structured LLM responses."""
+
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from time import perf_counter, sleep
+from typing import TypeVar
+
+import httpx
+from dotenv import dotenv_values
+from pydantic import BaseModel, Field, SecretStr, ValidationError
+
+logger = logging.getLogger(__name__)
+DEFAULT_BASE_URL = "https://api.openai.com/v1"
+ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+MAX_BACKOFF_SECONDS = 8
+Schema = TypeVar("Schema", bound=BaseModel)
+
+
+class LLMError(RuntimeError):
+    """A provider or response failure safe to report without provider content."""
+
+    def __init__(self, reason: str, *, status_code: int | None = None):
+        super().__init__(f"LLM request failed: {reason}")
+        self.reason = reason
+        self.status_code = status_code
+
+
+class LLMSettings(BaseModel):
+    model: str = Field(min_length=1)
+    api_key: SecretStr
+    base_url: str = DEFAULT_BASE_URL
+    timeout_seconds: float = Field(default=20, gt=0, le=120)
+    max_retries: int = Field(default=2, ge=0, le=5)
+
+    @classmethod
+    def from_env(cls, env_file: Path = ENV_FILE) -> "LLMSettings | None":
+        """Read process settings first and fall back to the repo's local .env."""
+        file_values = dotenv_values(env_file, interpolate=False)
+
+        def value(name: str, default: str = "") -> str:
+            return (os.environ.get(name, file_values.get(name)) or default).strip()
+
+        key, model = value("LLM_API_KEY"), value("LLM_MODEL")
+        if not key and not model:
+            return None
+        if not key or not model:
+            raise LLMError("incomplete_configuration")
+        try:
+            settings = cls(
+                model=model,
+                api_key=key,
+                base_url=value("LLM_BASE_URL", DEFAULT_BASE_URL),
+                timeout_seconds=value("LLM_TIMEOUT_SECONDS", "20"),
+                max_retries=value("LLM_MAX_RETRIES", "2"),
+            )
+            url = httpx.URL(settings.base_url)
+            if url.scheme not in ("https", "http") or not url.host or url.userinfo or url.query or url.fragment:
+                raise LLMError("invalid_base_url")
+        except (ValidationError, httpx.InvalidURL):
+            raise LLMError("invalid_configuration") from None
+        return settings
+
+
+class _Usage(BaseModel):
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    completion_tokens: int | None = Field(default=None, ge=0)
+    total_tokens: int | None = Field(default=None, ge=0)
+
+
+class _ProviderMessage(BaseModel):
+    content: str | None = None
+    refusal: str | None = None
+
+
+class _Choice(BaseModel):
+    message: _ProviderMessage
+    finish_reason: str | None = None
+
+
+class _ProviderResponse(BaseModel):
+    choices: list[_Choice] = Field(min_length=1)
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            deadline = parsedate_to_datetime(value)
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=timezone.utc)
+            return max(0, (deadline - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _provider_code(response: httpx.Response) -> str | None:
+    try:
+        return response.json()["error"]["code"]
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+class LLMClient:
+    """Share one synchronous HTTP connection pool across agents."""
+
+    def __init__(self, settings: LLMSettings, *, transport: httpx.BaseTransport | None = None):
+        self.settings = settings
+        self._http = httpx.Client(
+            base_url=settings.base_url.rstrip("/") + "/",
+            headers={"Authorization": f"Bearer {settings.api_key.get_secret_value()}"},
+            timeout=settings.timeout_seconds,
+            transport=transport,
+        )
+
+    def close(self) -> None:
+        self._http.close()
+
+    def complete(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[Schema],
+        operation: str,
+        prompt_version: str,
+        dataset_hash: str | None = None,
+    ) -> Schema:
+        """Request a JSON object and validate it against the caller's Pydantic model."""
+        request = {
+            "model": self.settings.model,
+            "messages": [
+                {"role": "system", "content": (
+                    f"{system_prompt}\nReturn one JSON object matching this JSON Schema:\n"
+                    f"{json.dumps(schema.model_json_schema(), ensure_ascii=False)}"
+                )},
+                {"role": "user", "content": user_prompt},
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        started = perf_counter()
+        usage: dict[str, int | None] = dict.fromkeys(_Usage.model_fields)
+        retries = 0
+        error = None
+        try:
+            for attempt in range(self.settings.max_retries + 1):
+                retries = attempt
+                retry_after = None
+                can_retry = True
+                try:
+                    response = self._http.post("chat/completions", json=request)
+                    if response.is_success:
+                        payload = response.json()
+                        try:
+                            counts = _Usage.model_validate(payload.get("usage") or {})
+                        except (AttributeError, ValidationError):
+                            counts = _Usage()
+                        for field, count in counts.model_dump().items():
+                            if count is not None:
+                                usage[field] = (usage[field] or 0) + count
+                        choice = _ProviderResponse.model_validate(payload).choices[0]
+                        if choice.message.refusal or choice.finish_reason == "content_filter":
+                            raise LLMError("provider_refusal")
+                        if choice.finish_reason not in ("stop", None):
+                            raise ValueError("Incomplete structured output")
+                        result = schema.model_validate_json(choice.message.content or "", strict=True)
+                        error = None
+                        return result
+
+                    status = response.status_code
+                    exhausted_quota = status == 429 and _provider_code(response) == "insufficient_quota"
+                    can_retry = not exhausted_quota and (status in (408, 429) or 500 <= status <= 599)
+                    retry_after = _retry_after(response) if can_retry else None
+                    error = LLMError("insufficient_quota" if exhausted_quota else "api_error", status_code=status)
+                except httpx.TimeoutException:
+                    error = LLMError("timeout")
+                except httpx.TransportError:
+                    error = LLMError("network_error")
+                except ValueError:
+                    error = LLMError("invalid_response")
+                except LLMError as refusal:
+                    error = refusal
+                    can_retry = False
+
+                if not can_retry or attempt == self.settings.max_retries:
+                    raise error
+                if retry_after is not None and retry_after > MAX_BACKOFF_SECONDS:
+                    raise error
+                delay = min(MAX_BACKOFF_SECONDS, 0.5 * (2 ** attempt))
+                sleep(max(delay, retry_after or 0))
+        finally:
+            metrics = {
+                "operation": operation,
+                "model": self.settings.model,
+                "prompt_version": prompt_version,
+                "dataset_hash": dataset_hash,
+                "latency_ms": round((perf_counter() - started) * 1000),
+                "retries": retries,
+                "status": error.reason if error else "ok",
+                "http_status": error.status_code if error else None,
+                **usage,
+            }
+            logger.log(logging.WARNING if error else logging.INFO, "llm_call %s", json.dumps(metrics))

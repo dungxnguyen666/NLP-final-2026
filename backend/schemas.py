@@ -1,7 +1,8 @@
 """Shared Pydantic contracts and workflow state."""
 
+from typing import Annotated, Literal
+
 from pydantic import BaseModel, Field, StringConstraints, model_validator
-from typing import Annotated
 
 
 class ClassroomProfile(BaseModel):
@@ -39,6 +40,7 @@ class LessonPlan(BaseModel):
     answer: str
     version: int = 0
     parent_id: str | None = None
+    lesson_id: str | None = None
 
 
 class ActivityPatch(BaseModel):
@@ -47,3 +49,24 @@ class ActivityPatch(BaseModel):
 
 class Question(BaseModel):
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class RoutingRequest(BaseModel):
+    mode: Literal["qa", "create", "edit", "free"] = "free"
+    text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
+    plan_id: Identifier | None = None
+    activity_id: Identifier | None = None
+    lesson_id: Identifier | None = None
+    objectives: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=350)]] | None = Field(
+        default=None, max_length=20,
+    )
+    profile: ClassroomProfile | None = None
+
+
+class RouteDecision(BaseModel):
+    action: Literal["qa", "create", "edit_activity", "replan", "clarify"]
+    activity_id: str | None = None
+    message: str | None = None
