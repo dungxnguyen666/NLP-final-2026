@@ -1,1 +1,202 @@
-{}
+{
+  "schema_version": "4.0.0",
+  "id": "fixture-b16-v0",
+  "lesson_id": "B16",
+  "title": "Hàm số bậc hai",
+  "source": "Toán 10 · Kết nối tri thức · Tập 2 · Chương VI · Bài 16",
+  "profile": {
+    "duration_min": 45,
+    "class_size": 40,
+    "support_pct": 30,
+    "standard_pct": 50,
+    "extension_pct": 20,
+    "equipment": "Bảng và máy chiếu",
+    "learning_gap": "Đọc tọa độ điểm trên mặt phẳng Oxy",
+    "learning_gaps": [
+      "Đọc tọa độ điểm trên mặt phẳng Oxy"
+    ],
+    "equipment_items": [
+      "Bảng lớp",
+      "Máy chiếu"
+    ]
+  },
+  "objectives": [
+    "Nhận biết hàm số bậc hai và xác định đúng tọa độ đỉnh, trục đối xứng của parabol.",
+    "Xác định chiều mở của parabol dựa vào dấu hệ số a và phác họa được đồ thị hàm số bậc hai.",
+    "Nhận xét được tính đồng biến, nghịch biến và giá trị lớn nhất/nhỏ nhất từ đồ thị parabol."
+  ],
+  "buffer_min": 5,
+  "shared_core_task": "Cả lớp cùng khảo sát hàm số y = x^2 - 4x + 3: xác định đỉnh, trục đối xứng, chiều mở và phác họa đồ thị parabol.",
+  "source_chunk_ids": [
+    "T2_B15_DEF01",
+    "T2_B16_DEF01",
+    "T2_B16_THM01",
+    "T2_B16_EX01",
+    "T2_B16_EX02",
+    "T2_B16_ACT01",
+    "T2_B16_EXR01"
+  ],
+  "activities": [
+    {
+      "id": "warmup",
+      "phase": "Khởi động",
+      "title": "Nhận diện parabol và ôn tọa độ điểm",
+      "minutes": 5,
+      "description": "Chiếu đồ thị parabol trên máy chiếu, ôn nhanh cách đọc tọa độ điểm (x; y) và nhận diện dạng hàm số bậc hai y = ax^2 + bx + c (a != 0).",
+      "objective_ids": [
+        "B16_O1"
+      ],
+      "source_chunk_ids": [
+        "T2_B15_DEF01",
+        "T2_B16_DEF01"
+      ],
+      "teacher_action": "Chiếu 2 điểm trên hệ trục Oxy và công thức y = x^2 - 4x + 3; gọi 2 học sinh xác định hệ số a, b, c.",
+      "student_action": "Đọc tọa độ điểm mẫu và xác định a = 1, b = -4, c = 3.",
+      "expected_product": "Học sinh xác định đúng hệ số a, b, c và nhắc lại được cách biểu diễn điểm trên Oxy.",
+      "shared_core": null,
+      "tiers": []
+    },
+    {
+      "id": "theory",
+      "phase": "Hình thành kiến thức",
+      "title": "Công thức tọa độ đỉnh, trục đối xứng và chiều mở",
+      "minutes": 12,
+      "description": "Từ bảng giá trị đối xứng quanh x = 2, rút ra công thức hoành độ đỉnh x = -b/(2a), tung độ đỉnh y = f(-b/(2a)), trục đối xứng và quy tắc chiều mở theo dấu hệ số a.",
+      "objective_ids": [
+        "B16_O1",
+        "B16_O2"
+      ],
+      "source_chunk_ids": [
+        "T2_B16_THM01",
+        "T2_B16_EX01"
+      ],
+      "teacher_action": "Hướng dẫn biến đổi y = x^2 - 4x + 3 = (x - 2)^2 - 1 và nhấn mạnh lỗi sai dấu ở -b/(2a).",
+      "student_action": "Ghi nhận công thức đỉnh I(-b/(2a); -Delta/(4a)), trục x = -b/(2a) và chiều mở parabol.",
+      "expected_product": "Bảng tóm tắt đặc trưng đồ thị hàm số bậc hai trong vở học sinh.",
+      "shared_core": null,
+      "tiers": []
+    },
+    {
+      "id": "practice",
+      "phase": "Luyện tập phân hóa",
+      "title": "Shared Core: Khảo sát và vẽ đồ thị y = x^2 - 4x + 3 theo 3 mức",
+      "minutes": 15,
+      "description": "Cả lớp cùng làm việc với hàm số y = x^2 - 4x + 3 trên phiếu học tập 3 mức Hỗ trợ (30%), Tiêu chuẩn (50%), Mở rộng (20%) chạy song song trong 15 phút.",
+      "objective_ids": [
+        "B16_O1",
+        "B16_O2",
+        "B16_O3"
+      ],
+      "source_chunk_ids": [
+        "T2_B16_EX02",
+        "T2_B16_EXR01"
+      ],
+      "teacher_action": "Phát phiếu 3 mức A/B/C; hỗ trợ trực tiếp nhóm A bước thay x = -b/(2a), quan sát nhóm B và gợi mở so sánh biến đổi đồ thị cho nhóm C.",
+      "student_action": "Hoàn thành phiếu cá nhân theo mức được giao, sau đó đối chiếu kết quả đỉnh và đồ thị chung của cả lớp.",
+      "expected_product": "Phiếu học tập hoàn chỉnh có tọa độ đỉnh I(2; -1), trục đối xứng x = 2 và hình phác họa parabol.",
+      "shared_core": "Khảo sát đặc trưng và phác họa đồ thị hàm số bậc hai y = x^2 - 4x + 3.",
+      "tiers": [
+        {
+          "tier": "support",
+          "task": "Với hàm số y = x^2 - 4x + 3 (a = 1, b = -4, c = 3), tính hoành độ đỉnh x = -b/(2a), thay vào hàm để tìm tung độ đỉnh và điền bảng giá trị tại x = 0, 1, 2, 3, 4.",
+          "hints": [
+            "Chú ý b = -4 nên -b = 4.",
+            "Thay x = 2 vào y = x^2 - 4x + 3 để tìm tung độ đỉnh."
+          ],
+          "expected_product": "Tọa độ đỉnh I(2; -1) và bảng 5 giá trị đối xứng.",
+          "answer": "Hoành độ đỉnh x = 4/2 = 2, tung độ đỉnh y = 2^2 - 4*2 + 3 = -1. Đỉnh I(2; -1), trục đối xứng x = 2.",
+          "source_chunk_ids": [
+            "T2_B16_THM01",
+            "T2_B16_EX02"
+          ],
+          "verification": {
+            "problem_type": "quadratic_vertex",
+            "a": 1,
+            "b": -4,
+            "c": 3,
+            "expected_x": 2,
+            "expected_y": -1
+          }
+        },
+        {
+          "tier": "standard",
+          "task": "Tìm tọa độ đỉnh, trục đối xứng, các giao điểm của đồ thị y = x^2 - 4x + 3 với trục hoành Ox (giải x^2 - 4x + 3 = 0), trục tung Oy và phác họa parabol.",
+          "hints": [
+            "Giao điểm với trục hoành thỏa mãn y = 0."
+          ],
+          "expected_product": "Đỉnh I(2; -1), trục x = 2, giao điểm (1; 0), (3; 0), (0; 3) và đồ thị phác họa đúng chiều mở lên.",
+          "answer": "Đỉnh I(2; -1), trục x = 2; phương trình x^2 - 4x + 3 = 0 có 2 nghiệm x = 1 và x = 3 nên giao Ox tại (1; 0), (3; 0); giao Oy tại (0; 3); parabol quay lên.",
+          "source_chunk_ids": [
+            "T2_B16_EX02"
+          ],
+          "verification": {
+            "problem_type": "quadratic_roots",
+            "a": 1,
+            "b": -4,
+            "c": 3,
+            "expected_roots": [
+              1,
+              3
+            ]
+          }
+        },
+        {
+          "tier": "extension",
+          "task": "Từ dạng y = (x - 2)^2 - 1, giải thích vì sao y >= -1 với mọi x. Tiếp theo tìm tọa độ đỉnh của hàm số y = -x^2 + 4x - 5 và so sánh đỉnh, chiều mở của hai parabol.",
+          "hints": [
+            "Sử dụng tính chất (x - 2)^2 >= 0 với mọi số thực x (không dùng đạo hàm)."
+          ],
+          "expected_product": "Lập luận giá trị nhỏ nhất bằng -1 tại x = 2 và so sánh hai parabol chung đỉnh I(2; -1) nhưng ngược chiều mở.",
+          "answer": "Vì (x - 2)^2 >= 0 nên y_min = -1 tại x = 2. Hàm số y = -x^2 + 4x - 5 có a = -1 < 0, đỉnh I(2; -1), cùng đỉnh và trục đối xứng x = 2 nhưng parabol quay bề lõm xuống dưới.",
+          "source_chunk_ids": [
+            "T2_B16_EX02",
+            "T2_B16_EXR01"
+          ],
+          "verification": {
+            "problem_type": "quadratic_vertex",
+            "a": -1,
+            "b": 4,
+            "c": -5,
+            "expected_x": 2,
+            "expected_y": -1
+          }
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "phase": "Vận dụng & củng cố",
+      "title": "Chốt kiến thức biến thiên và kiểm tra nhanh",
+      "minutes": 8,
+      "description": "Chữa chung đồ thị y = x^2 - 4x + 3 trên bảng; cả lớp nhận xét khoảng đồng biến (2; +oo), nghịch biến (-oo; 2) và trả lời câu hỏi nhanh về dấu hệ số a.",
+      "objective_ids": [
+        "B16_O2",
+        "B16_O3"
+      ],
+      "source_chunk_ids": [
+        "T2_B16_ACT01",
+        "T2_B16_EXR01"
+      ],
+      "teacher_action": "Mời đại diện 1 học sinh nhóm A đọc đỉnh, 1 học sinh nhóm B chỉ giao trục, 1 học sinh nhóm C nêu giá trị nhỏ nhất.",
+      "student_action": "Đối chiếu bài làm, chốt quy trình 4 bước vẽ đồ thị hàm số bậc hai.",
+      "expected_product": "Cả lớp thống nhất đúng đỉnh, chiều mở và khoảng đơn điệu của hàm số mẫu.",
+      "shared_core": null,
+      "tiers": []
+    }
+  ],
+  "worksheet": [
+    "Hỗ trợ — Tính đỉnh I của y = x^2 - 4x + 3 bằng công thức x = -b/(2a) và hoàn thành bảng giá trị tại x = 0, 1, 2, 3, 4.",
+    "Tiêu chuẩn — Tìm đỉnh, trục đối xứng, giao điểm với Ox, Oy của y = x^2 - 4x + 3 và phác họa parabol.",
+    "Mở rộng — Giải thích giá trị nhỏ nhất của y = (x - 2)^2 - 1; tìm đỉnh và so sánh chiều mở với y = -x^2 + 4x - 5."
+  ],
+  "answer": "Hàm số y = x^2 - 4x + 3 = (x - 2)^2 - 1 có đỉnh I(2; -1), trục đối xứng x = 2, bề lõm quay lên, giao Ox tại (1; 0) và (3; 0), giao Oy tại (0; 3), giá trị nhỏ nhất -1 tại x = 2. Parabol y = -x^2 + 4x - 5 có cùng đỉnh I(2; -1) nhưng bề lõm quay xuống.",
+  "pivot_rules": [
+    "Nếu nhóm Hỗ trợ còn vướng bước tính -b/(2a) sau 5 phút luyện tập: dừng 2 phút làm mẫu chung cách thay số âm b = -4 trên bảng.",
+    "Nếu cả lớp tiến độ chậm hơn dự kiến 5 phút: giữ nguyên phần xác định đỉnh và giao trục, chuyển câu so sánh parabol thứ hai của nhóm Mở rộng thành nhiệm vụ về nhà.",
+    "Nếu máy chiếu gặp sự cố: vẽ sẵn hệ trục Oxy và bảng giá trị mẫu trực tiếp trên bảng lớp."
+  ],
+  "review_status": "VERIFIED",
+  "warnings": [],
+  "version": 1,
+  "parent_id": null
+}

@@ -1,1 +1,107 @@
-{}
+[
+  {
+    "lesson_id": "B15",
+    "volume": 2,
+    "chapter": "VI",
+    "track": "algebra",
+    "lesson_order": 15,
+    "title": "Hàm số",
+    "objectives": [
+      {
+        "id": "B15_O1",
+        "text": "Nhận biết khái niệm hàm số, tập xác định và tập giá trị của hàm số.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B15_O2",
+        "text": "Đọc được tọa độ điểm và tính đồng biến, nghịch biến từ đồ thị hàm số.",
+        "status": "confirmed"
+      }
+    ],
+    "prerequisite_lessons": [],
+    "prerequisite_concepts": [
+      "Mặt phẳng tọa độ Oxy",
+      "Tập hợp số thực và các khoảng, đoạn"
+    ],
+    "common_misconceptions": [
+      "Nhầm thứ tự hoành độ và tung độ khi đọc tọa độ điểm trên đồ thị"
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Giới hạn hàm số",
+      "Dấu của tam thức bậc hai"
+    ]
+  },
+  {
+    "lesson_id": "B16",
+    "volume": 2,
+    "chapter": "VI",
+    "track": "algebra",
+    "lesson_order": 16,
+    "title": "Hàm số bậc hai",
+    "objectives": [
+      {
+        "id": "B16_O1",
+        "text": "Nhận biết hàm số bậc hai và xác định đúng tọa độ đỉnh, trục đối xứng của parabol.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B16_O2",
+        "text": "Xác định chiều mở của parabol dựa vào dấu hệ số a và phác họa được đồ thị hàm số bậc hai.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B16_O3",
+        "text": "Nhận xét được tính đồng biến, nghịch biến và giá trị lớn nhất/nhỏ nhất từ đồ thị parabol.",
+        "status": "reviewed"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B15"
+    ],
+    "prerequisite_concepts": [
+      "Hệ tọa độ Oxy",
+      "Khái niệm hàm số và đồ thị hàm số",
+      "Phương trình bậc hai một ẩn"
+    ],
+    "common_misconceptions": [
+      "Nhầm dấu trong công thức hoành độ đỉnh x = -b/(2a)",
+      "Nhầm chiều mở parabol giữa trường hợp a > 0 và a < 0"
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Tích phân",
+      "Định lí về dấu của tam thức bậc hai"
+    ]
+  },
+  {
+    "lesson_id": "B17",
+    "volume": 2,
+    "chapter": "VI",
+    "track": "algebra",
+    "lesson_order": 17,
+    "title": "Dấu của tam thức bậc hai",
+    "objectives": [
+      {
+        "id": "B17_O1",
+        "text": "Giải thích được định lí về dấu của tam thức bậc hai từ việc quan sát đồ thị hàm số bậc hai.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B15",
+      "B16"
+    ],
+    "prerequisite_concepts": [
+      "Đồ thị hàm số bậc hai",
+      "Nghiệm phương trình bậc hai"
+    ],
+    "common_misconceptions": [
+      "Nhầm quy tắc trong trái ngoài cùng khi Delta > 0"
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Tích phân"
+    ]
+  }
+]

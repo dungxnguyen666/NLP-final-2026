@@ -1,1 +1,31 @@
-{}
+{
+  "passed": false,
+  "blocking_count": 1,
+  "quality_score": 76.5,
+  "perspective_notes": {
+    "support": "Nhóm cần hỗ trợ cần thêm ví dụ mẫu nhỏ khi thay số âm b = -4 vào công thức -b/(2a) để tránh nhầm dấu.",
+    "standard": "Nhiệm vụ nhóm tiêu chuẩn rõ ràng, bám sát ví dụ 2 của Bài 16.",
+    "extension": "Câu hỏi so sánh hai parabol giúp tăng chiều sâu mà không vượt sang kiến thức đạo hàm.",
+    "teacher": "Phân bổ 5-12-15-8 phút cộng 5 phút đệm khả thi cho một giáo viên điều phối lớp 40 học sinh."
+  },
+  "issues": [
+    {
+      "severity": "critical",
+      "source": "critic",
+      "code": "SCAFFOLDING_HINT_GAP",
+      "activity_id": "practice",
+      "field_path": "activities[2].tiers[0].hints",
+      "evidence": "Phiếu nhóm hỗ trợ chưa nhắc bước kiểm tra dấu khi thay b = -4 vào -b/(2a).",
+      "suggestion": "Bổ sung 1 gợi ý tường minh về phép đổi dấu -(-4) = 4 trong tiers[0].hints của hoạt động practice."
+    },
+    {
+      "severity": "minor",
+      "source": "critic",
+      "code": "REVIEW_TRANSITION_NOTE",
+      "activity_id": "review",
+      "field_path": "activities[3].teacher_action",
+      "evidence": "Chưa nêu rõ cách thu nhanh câu trả lời cuối tiết cho lớp 40 học sinh.",
+      "suggestion": "Bổ sung gợi ý giơ tay hoặc phiếu kiểm tra nhanh 1 phút ở cuối hoạt động review."
+    }
+  ]
+}

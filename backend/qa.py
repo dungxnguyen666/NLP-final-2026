@@ -1,11 +1,25 @@
-"""Textbook question answering with source citations."""
+"""Textbook question answering with source citations (TV1 interface + demo handler)."""
+
+from __future__ import annotations
 
 from unicodedata import normalize
 
 from .graph import LESSON_SOURCE
+from .schemas import ChatAnswer, RetrievedContext
+
+
+def answer_qa(
+    question: str,
+    *,
+    lesson_id: str | None = None,
+    context: RetrievedContext | None = None,
+) -> ChatAnswer:
+    """Answer a textbook question with verified citations or abstain when unsupported."""
+    raise NotImplementedError("TV1 (feat/data-rag) implements answer_qa.")
 
 
 def answer_demo_question(text: str) -> dict[str, str | None]:
+    """Curated B16 Q&A handler used by the interactive demo API."""
     question = "".join(
         character for character in normalize("NFD", text.lower().replace("đ", "d"))
         if character.isascii()
@@ -20,5 +34,8 @@ def answer_demo_question(text: str) -> dict[str, str | None]:
     elif any(term in question for term in ("bac hai", "parabol")):
         answer = "Hàm số bậc hai có dạng y = ax² + bx + c với a ≠ 0. Đồ thị của hàm là một parabol."
     else:
-        return {"text": "Học liệu demo chưa đủ để trả lời câu này. Bạn có thể hỏi về đỉnh, trục đối xứng hoặc chiều mở của parabol.", "source": None}
+        return {
+            "text": "Học liệu demo chưa đủ để trả lời câu này. Bạn có thể hỏi về đỉnh, trục đối xứng hoặc chiều mở của parabol.",
+            "source": None,
+        }
     return {"text": answer, "source": f"Chủ đề tham chiếu · {LESSON_SOURCE}"}

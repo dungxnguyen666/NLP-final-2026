@@ -115,4 +115,17 @@ Mở địa chỉ Vite in trong terminal (thường là `http://127.0.0.1:5173`)
 
 `backend/schemas.py` và `tests/fixtures/` dùng chung cho cả nhóm. Docker thuộc P1.
 
-Lưu PDF SGK cục bộ trong `data/raw_pdfs/`. Git bỏ qua PDF trong thư mục này. Chỉ chia sẻ học liệu có quyền sử dụng và chỉ lưu hồ sơ ở cấp nhóm, tránh dữ liệu cá nhân học sinh.
+## Quy ước dữ liệu, bản quyền & bảo mật (Khóa ở Bước 0)
+
+1. **Phiên bản & phạm vi SGK:** Cả nhóm khóa đúng **một bản ấn hành** của bộ *Toán 10 — Kết nối tri thức với cuộc sống (Tập 1 & Tập 2)*, phạm vi đúng **16 bài chính thuộc 6 chương** (I, II, V, VI, VIII, IX) cùng các mục luyện tập/ôn chương liên quan; loại trừ các chương Hình học riêng biệt (III, IV, VII). Mọi chunk phải lưu đồng thời `printed_page` (số trang in) và `pdf_page_index` (chỉ mục trang PDF).
+2. **Định danh ổn định:** Giữ nguyên số bài thực tế (`B01`..`B27`, không đánh lại `L01–L16`). Chuẩn ID chunk có dạng `T{1|2}_B{số_bài}_{LOẠI}{STT}` (ví dụ `T2_B16_DEF01`, `T2_B16_EX02`).
+3. **Bản quyền học liệu & bí mật API:** Lưu PDF SGK cục bộ trong `data/raw_pdfs/`; Git bỏ qua toàn bộ PDF trong thư mục này và mọi tệp `.env*` (ngoại trừ `.env.example`). Không commit API key, token hoặc nguyên văn toàn bộ SGK lên repository công khai.
+4. **Bảo vệ dữ liệu cá nhân:** Hệ thống chỉ sử dụng hồ sơ cấp nhóm (`ClassroomProfile`: sĩ số, tỷ lệ 3 nhóm, thiết bị, lỗ hổng kiến thức chung), **tuyệt đối không thu thập hoặc lưu trữ dữ liệu cá nhân học sinh**.
+5. **Chống Prompt Injection & thực thi mã tùy ý:** Mọi văn bản trích từ SGK và nội dung nhập từ người dùng phải được đóng khung và xử lý hoàn toàn như **dữ liệu thuần (untrusted data)** — cấm tài liệu điều khiển luồng agent. Tuyệt đối không dùng `eval()`, `exec()`, hay thực thi biểu thức SymPy / mã Matplotlib tự sinh từ LLM; mọi phép kiểm chứng toán và vẽ đồ thị chỉ chạy qua whitelist `problem_type` đã khóa trong `backend/schemas.py`.
+6. **Quy tắc sở hữu nhánh (chống conflict khi merge):** Chỉ TV1 được sửa `data/` (trừ `test_cases.jsonl`) và `indexes/`; chỉ TV2 được sửa `backend/agents/`; chỉ TV3 được sửa `backend/validators.py`, `backend/math_verifier.py`, `backend/plotter.py`. Nếu phát hiện lỗi ở module nhánh khác, mở issue hoặc trao đổi trực tiếp với chủ nhánh đó thay vì tự sửa chéo.
+
+## Kiểm thử hợp đồng Bước 0
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -v
+```

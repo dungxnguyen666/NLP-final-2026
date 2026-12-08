@@ -1,2 +1,23 @@
+# Core web, validation & HTTP (shared across branches; compatible with origin/khanh)
 fastapi==0.165.2
 uvicorn==0.54.0
+pydantic==2.14.4
+httpx==0.28.1
+python-dotenv==1.2.4
+
+# Orchestration & lightweight RAG / PDF parsing
+langgraph==1.2.25
+faiss-cpu==1.16.1
+numpy==2.5.5
+pymupdf==2.2
+
+# Verification, deterministic plotting & document export
+sympy==1.14.0
+matplotlib==3.11.2
+python-docx==1.2.0
+
+# Testing
+pytest==9.2.0
+
+# Note: Optional heavy local embedding models (e.g., sentence-transformers / torch)
+# are installed separately by TV1 if running local CPU embeddings instead of an API.
