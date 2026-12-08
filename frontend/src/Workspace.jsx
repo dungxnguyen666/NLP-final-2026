@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, exportUrl } from "./api";
 import Parabola from "./Parabola";
 
 const groups = [
@@ -7,8 +7,23 @@ const groups = [
   ["standard", "standard_pct", "Tiêu chuẩn"],
   ["extension", "extension_pct", "Mở rộng"],
 ];
-const previewTabs = { activities: "Tiến trình", objectives: "Mục tiêu", worksheet: "Phiếu học tập" };
+const previewTabs = {
+  activities: "Tiến trình",
+  objectives: "Mục tiêu & Điều phối",
+  worksheet: "Phiếu 3 tầng",
+  sources: "Nguồn SGK",
+};
 const equipmentOptions = ["Bảng và máy chiếu", "Bảng lớp", "Phiếu học tập in sẵn"];
+const tierMeta = {
+  support: ["A", "Hỗ trợ"],
+  standard: ["B", "Tiêu chuẩn"],
+  extension: ["C", "Mở rộng"],
+};
+const statusLabels = {
+  VERIFIED: "Đã kiểm chứng",
+  DRAFT: "Bản nháp",
+  NEEDS_REVIEW: "Cần rà soát",
+};
 
 function Feedback({ message }) {
   if (!message) return null;
@@ -27,22 +42,124 @@ function NumberField({ id, name, label, unit, value, min, max, onChange, indicat
   );
 }
 
-function Settings({ profile, setProfile, loading, generating, onGenerate, message, clearMessage }) {
+function Settings({
+  syllabus,
+  selectedLessonId,
+  setSelectedLessonId,
+  selectedObjectives,
+  setSelectedObjectives,
+  naturalRequest,
+  setNaturalRequest,
+  profile,
+  setProfile,
+  loading,
+  generating,
+  traceSteps,
+  onGenerate,
+  message,
+  clearMessage,
+}) {
   const ratio = groups.reduce((total, [, key]) => total + Number(profile[key]), 0);
+  const currentLesson = useMemo(
+    () => syllabus.find((item) => item.lesson_id === selectedLessonId) || null,
+    [syllabus, selectedLessonId],
+  );
+  const [volumeFilter, setVolumeFilter] = useState(2);
+
+  useEffect(() => {
+    if (currentLesson && currentLesson.volume !== volumeFilter) {
+      setVolumeFilter(currentLesson.volume);
+    }
+  }, [currentLesson]);
+
+  const lessonsInVolume = useMemo(
+    () => syllabus.filter((item) => item.volume === volumeFilter),
+    [syllabus, volumeFilter],
+  );
+
+  function handleVolumeChange(event) {
+    const nextVol = Number(event.target.value);
+    setVolumeFilter(nextVol);
+    const first = syllabus.find((item) => item.volume === nextVol);
+    if (first) {
+      setSelectedLessonId(first.lesson_id);
+      setSelectedObjectives(first.objectives.map((o) => o.text));
+    }
+    clearMessage();
+  }
+
+  function handleLessonChange(event) {
+    const nextId = event.target.value;
+    setSelectedLessonId(nextId);
+    const found = syllabus.find((item) => item.lesson_id === nextId);
+    if (found) {
+      setSelectedObjectives(found.objectives.map((o) => o.text));
+    }
+    clearMessage();
+  }
+
+  function toggleObjective(text) {
+    setSelectedObjectives((prev) => (
+      prev.includes(text) ? prev.filter((item) => item !== text) : [...prev, text]
+    ));
+  }
+
   function change(event) {
     const { name, value, type, valueAsNumber } = event.target;
     setProfile((previous) => ({ ...previous, [name]: type === "number" && value !== "" ? valueAsNumber : value }));
     clearMessage();
   }
+
   return (
     <section className="card settings" aria-labelledby="settings-title">
       <div className="section-heading">
         <span className="heading-icon" aria-hidden="true">≡</span>
-        <div><h2 id="settings-title">Thiết lập tiết học</h2><p>Chọn hồ sơ lớp để tạo bản nháp.</p></div>
+        <div>
+          <h2 id="settings-title">Thiết lập tiết học</h2>
+          <p>Chọn bài trong 2 tập SGK và hồ sơ lớp học.</p>
+        </div>
       </div>
       <form id="plan-form" onSubmit={onGenerate}>
-        <label htmlFor="lesson">Bài học</label>
-        <input id="lesson" value="Bài 16 · Hàm số bậc hai" readOnly />
+        <div className="two-fields compact-top">
+          <div>
+            <label htmlFor="volume">Tập sách</label>
+            <select id="volume" value={volumeFilter} onChange={handleVolumeChange}>
+              <option value={1}>Tập 1 (Ch. I, II, V)</option>
+              <option value={2}>Tập 2 (Ch. VI, VIII, IX)</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="lesson">Bài học / Ôn chương</label>
+            {lessonsInVolume.length > 0 ? (
+              <select id="lesson" value={selectedLessonId} onChange={handleLessonChange}>
+                {lessonsInVolume.map((item) => (
+                  <option key={item.lesson_id} value={item.lesson_id}>
+                    Ch.{item.chapter} · {item.lesson_id.endsWith("_REV") ? item.title : `Bài ${item.lesson_order}: ${item.title}`}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input id="lesson" value="Bài 16 · Hàm số bậc hai" readOnly />
+            )}
+          </div>
+        </div>
+
+        {currentLesson && currentLesson.objectives?.length > 0 && (
+          <div className="objectives-picker">
+            <span className="picker-label">Mục tiêu bài học ({selectedObjectives.length}/{currentLesson.objectives.length})</span>
+            {currentLesson.objectives.map((obj) => (
+              <label key={obj.id} className="objective-check">
+                <input
+                  type="checkbox"
+                  checked={selectedObjectives.includes(obj.text)}
+                  onChange={() => toggleObjective(obj.text)}
+                />
+                <span>{obj.text}</span>
+              </label>
+            ))}
+          </div>
+        )}
+
         <div className="two-fields">
           <NumberField id="duration" name="duration_min" label="Thời lượng" unit="phút" min={30} max={120} value={profile.duration_min} onChange={change} />
           <NumberField id="size" name="class_size" label="Sĩ số" unit="HS" min={1} max={100} value={profile.class_size} onChange={change} />
@@ -63,33 +180,68 @@ function Settings({ profile, setProfile, loading, generating, onGenerate, messag
           {equipmentOptions.map((option) => <option key={option}>{option}</option>)}
         </select>
         <label htmlFor="learning-gap">Kiến thức cần ôn <small>Không bắt buộc</small></label>
-        <textarea id="learning-gap" name="learning_gap" rows={2} maxLength={350} value={profile.learning_gap}
-          onChange={change} placeholder="Ví dụ: Đọc tọa độ điểm trên đồ thị" />
+        <textarea
+          id="learning-gap"
+          name="learning_gap"
+          rows={2}
+          maxLength={350}
+          value={profile.learning_gap}
+          onChange={change}
+          placeholder="Ví dụ: Đọc tọa độ điểm trên đồ thị, phân biệt quy tắc cộng/nhân"
+        />
+        <label htmlFor="natural-request" className="spaced-label">Yêu cầu tự nhiên <small>Không bắt buộc</small></label>
+        <textarea
+          id="natural-request"
+          rows={2}
+          maxLength={600}
+          value={naturalRequest}
+          onChange={(event) => setNaturalRequest(event.target.value)}
+          placeholder="Ví dụ: Tập trung nhiều bài tập thực tế cho nhóm Tiêu chuẩn, thêm gợi ý trực quan cho nhóm Hỗ trợ"
+        />
         <button className="primary generate" type="submit" disabled={loading || generating}>
           <span aria-hidden="true">✧</span>{generating ? "Đang tạo giáo án…" : "Tạo giáo án"}<span className="button-arrow" aria-hidden="true">→</span>
         </button>
+        {traceSteps.length > 0 && (
+          <div className="trace-bar" aria-live="polite">
+            {traceSteps.map((step) => (
+              <span key={step.label} className={`trace-pill ${step.state}`}>{step.label}</span>
+            ))}
+          </div>
+        )}
         <Feedback message={message} />
       </form>
     </section>
   );
 }
 
-function Activity({ activity, index, planId, onSave, initiallyOpen }) {
+function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen }) {
   const [editing, setEditing] = useState(false);
-  const [description, setDescription] = useState(activity.description);
+  const [description, setDescription] = useState(activity.description || "");
+  const [minutes, setMinutes] = useState(activity.minutes);
+  const [teacherAction, setTeacherAction] = useState(activity.teacher_action || "");
+  const [studentAction, setStudentAction] = useState(activity.student_action || "");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null);
   const detailsRef = useRef(null);
   const editRef = useRef(null);
   const textRef = useRef(null);
+
   useEffect(() => {
-    if (initiallyOpen) {
+    setDescription(activity.description || "");
+    setMinutes(activity.minutes);
+    setTeacherAction(activity.teacher_action || "");
+    setStudentAction(activity.student_action || "");
+  }, [activity]);
+
+  useEffect(() => {
+    if (initiallyOpen && detailsRef.current) {
       detailsRef.current.open = true;
-      detailsRef.current.querySelector("summary").focus({ preventScroll: true });
+      detailsRef.current.querySelector("summary")?.focus({ preventScroll: true });
     }
   }, [initiallyOpen]);
+
   useEffect(() => {
-    if (editing) textRef.current.focus();
+    if (editing) textRef.current?.focus();
   }, [editing]);
 
   async function submit(event) {
@@ -102,7 +254,14 @@ function Activity({ activity, index, planId, onSave, initiallyOpen }) {
     setSaving(true);
     setMessage(null);
     try {
-      const updated = await api(`/api/plans/${planId}/activities/${activity.id}`, "PATCH", { description: text });
+      const payload = {
+        description: text,
+        minutes: Number(minutes),
+        ...(teacherAction.trim() ? { teacher_action: teacherAction.trim() } : {}),
+        ...(studentAction.trim() ? { student_action: studentAction.trim() } : {}),
+      };
+      const updated = await api(`/api/plans/${planId}/activities/${activity.id}`, "PATCH", payload);
+      setEditing(false);
       onSave(updated, activity.id);
     } catch (error) {
       setMessage({ text: error.message, error: true });
@@ -110,6 +269,7 @@ function Activity({ activity, index, planId, onSave, initiallyOpen }) {
       setSaving(false);
     }
   }
+
   return (
     <details className="activity" ref={detailsRef}>
       <summary>
@@ -122,17 +282,52 @@ function Activity({ activity, index, planId, onSave, initiallyOpen }) {
       </summary>
       <div className="activity-body">
         <p>{activity.description}</p>
-        <button type="button" className="secondary-button" ref={editRef} hidden={editing} onClick={() => setEditing(true)}>Chỉnh hoạt động</button>
+        {(activity.teacher_action || activity.student_action || activity.expected_product) && (
+          <div className="activity-grid">
+            {activity.teacher_action && (
+              <div><strong>Hoạt động GV:</strong> {activity.teacher_action}</div>
+            )}
+            {activity.student_action && (
+              <div><strong>Hoạt động HS:</strong> {activity.student_action}</div>
+            )}
+            {activity.expected_product && (
+              <div><strong>Sản phẩm dự kiến:</strong> {activity.expected_product}</div>
+            )}
+          </div>
+        )}
+        {activity.source_chunk_ids?.length > 0 && (
+          <div className="source-chips">
+            <span className="chip-caption">Nguồn SGK:</span>
+            {activity.source_chunk_ids.map((cid) => (
+              <button key={cid} type="button" className="source-chip" onClick={() => onOpenSource(cid)}>
+                {cid}
+              </button>
+            ))}
+          </div>
+        )}
+        <button type="button" className="secondary-button" ref={editRef} hidden={editing} onClick={() => setEditing(true)}>
+          Chỉnh hoạt động
+        </button>
         {editing && (
           <form className="edit-form" onSubmit={submit}>
-            <label htmlFor={`edit-${activity.id}`}>Nội dung hoạt động</label>
+            <label htmlFor={`edit-${activity.id}`}>Mô tả hoạt động</label>
             <textarea id={`edit-${activity.id}`} ref={textRef} value={description} onChange={(event) => setDescription(event.target.value)} maxLength={900} rows={3} required />
+            <div className="two-fields compact-top">
+              <NumberField id={`min-${activity.id}`} name="minutes" label="Thời lượng" unit="phút" min={1} max={90} value={minutes} onChange={(e) => setMinutes(e.target.valueAsNumber || 1)} />
+              <div>
+                <label htmlFor={`gv-${activity.id}`}>Hoạt động GV</label>
+                <input id={`gv-${activity.id}`} value={teacherAction} onChange={(e) => setTeacherAction(e.target.value)} placeholder="Hành động điều phối của giáo viên" />
+              </div>
+            </div>
+            <label htmlFor={`hs-${activity.id}`}>Hoạt động HS</label>
+            <input id={`hs-${activity.id}`} value={studentAction} onChange={(e) => setStudentAction(e.target.value)} placeholder="Nhiệm vụ học sinh thực hiện" />
             <div className="edit-actions">
               <button type="submit" className="primary" disabled={saving}>Lưu phiên bản</button>
               <button type="button" className="secondary-button" disabled={saving} onClick={() => {
                 setEditing(false);
                 setMessage(null);
-                setDescription(activity.description);
+                setDescription(activity.description || "");
+                setMinutes(activity.minutes);
                 requestAnimationFrame(() => editRef.current?.focus());
               }}>Hủy</button>
             </div>
@@ -144,49 +339,324 @@ function Activity({ activity, index, planId, onSave, initiallyOpen }) {
   );
 }
 
-function Preview({ plan, tab, setTab, onSave, openActivity, loadError, previewRef }) {
+function ChatEditBar({ plan, onPlanUpdated }) {
+  const [text, setText] = useState("");
+  const [targetActivityId, setTargetActivityId] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+  const [pendingReplan, setPendingReplan] = useState(null);
+
+  async function runEdit(confirmReplan = false) {
+    const trimmed = (confirmReplan ? pendingReplan?.text : text)?.trim();
+    if (!trimmed || !plan) return;
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const payload = {
+        text: trimmed,
+        ...(targetActivityId ? { activity_id: targetActivityId } : {}),
+        confirm_replan: confirmReplan,
+      };
+      const result = await api(`/api/plans/${plan.id}/chat-edit`, "POST", payload);
+      if (result.requires_confirmation) {
+        setPendingReplan({ text: trimmed, message: result.message });
+        return;
+      }
+      setPendingReplan(null);
+      if (result.plan) {
+        setText("");
+        onPlanUpdated(result.plan, result.activity_id || null, result.message);
+      }
+      setFeedback({ text: result.message, error: result.action === "clarify" });
+    } catch (error) {
+      setFeedback({ text: error.message, error: true });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="chat-edit-box">
+      <div className="chat-edit-head">
+        <strong>Chỉnh sửa nhanh qua câu lệnh</strong>
+        <select
+          aria-label="Phạm vi chỉnh sửa"
+          value={targetActivityId}
+          onChange={(e) => setTargetActivityId(e.target.value)}
+        >
+          <option value="">Tự động định tuyến (cục bộ / toàn cục)</option>
+          {plan.activities.map((act) => (
+            <option key={act.id} value={act.id}>Chỉ sửa: {act.phase}</option>
+          ))}
+        </select>
+      </div>
+      <form
+        className="question-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          runEdit(false);
+        }}
+      >
+        <input
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="Ví dụ: Thêm ví dụ trực quan cho nhóm Hỗ trợ ở phần luyện tập..."
+          maxLength={600}
+          required
+        />
+        <button type="submit" className="primary" disabled={submitting}>
+          {submitting ? "Đang xử lý…" : "Áp dụng"}
+        </button>
+      </form>
+      {pendingReplan && (
+        <div className="replan-confirm" role="alert">
+          <p>{pendingReplan.message}</p>
+          <div className="edit-actions">
+            <button type="button" className="primary" disabled={submitting} onClick={() => runEdit(true)}>
+              Xác nhận tái lập toàn cục
+            </button>
+            <button type="button" className="secondary-button" disabled={submitting} onClick={() => setPendingReplan(null)}>
+              Hủy
+            </button>
+          </div>
+        </div>
+      )}
+      <Feedback message={feedback} />
+    </div>
+  );
+}
+
+function Preview({ plan, tab, setTab, onSave, onChatUpdated, openActivity, loadError, previewRef, onOpenSource }) {
+  const structuredTiers = useMemo(() => {
+    if (!plan) return [];
+    const list = [];
+    for (const act of plan.activities || []) {
+      for (const task of act.tiers || []) {
+        list.push({ activity: act, task });
+      }
+    }
+    return list;
+  }, [plan]);
+
+  const allSources = useMemo(() => {
+    if (!plan) return [];
+    const seen = new Set();
+    const out = [];
+    const add = (ids) => {
+      for (const id of ids || []) {
+        if (id && !seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      }
+    };
+    add(plan.source_chunk_ids);
+    for (const act of plan.activities || []) {
+      add(act.source_chunk_ids);
+      for (const t of act.tiers || []) add(t.source_chunk_ids);
+    }
+    return out;
+  }, [plan]);
+
   return (
     <section className="card preview" aria-labelledby="preview-title" ref={previewRef}>
       <header className="preview-header">
         <div className="preview-top">
-          <span className="version">{plan?.version ? `Phiên bản ${plan.version}` : plan ? "Giáo án mẫu" : "Bài 16"}</span>
-          {plan && <a className="download" href={`/api/plans/${plan.id}/markdown`}><span aria-hidden="true">↓</span> Tải Markdown</a>}
+          <div className="badge-row">
+            <span className="version">{plan?.version ? `Phiên bản v${plan.version}` : plan ? "Giáo án mẫu" : "Toán 10"}</span>
+            {plan?.review_status && (
+              <span className={`status-badge status-${plan.review_status.toLowerCase()}`}>
+                {statusLabels[plan.review_status] || plan.review_status}
+              </span>
+            )}
+          </div>
+          {plan && (
+            <div className="export-group">
+              <a className="download primary-download" href={exportUrl(plan.id, "docx", true)}>
+                <span aria-hidden="true">↓</span> DOCX Giáo viên
+              </a>
+              <a className="download" href={exportUrl(plan.id, "docx", false)}>
+                <span aria-hidden="true">↓</span> Phiếu HS
+              </a>
+              <a className="download" href={exportUrl(plan.id, "md", true)}>
+                <span aria-hidden="true">↓</span> MD
+              </a>
+            </div>
+          )}
         </div>
         <h2 id="preview-title">{plan?.title || "Xem trước giáo án"}</h2>
         <p>{plan?.source || loadError || "Đang tải giáo án mẫu…"}</p>
-        {plan && <div className="preview-meta" id="preview-meta">
-          <span><span aria-hidden="true">◷</span>{plan.profile.duration_min} phút</span>
-          <span><span aria-hidden="true">♙</span>{plan.profile.class_size} học sinh</span>
-          <span><span aria-hidden="true">▤</span>{plan.activities.length} hoạt động</span>
-        </div>}
+        {plan && (
+          <div className="preview-meta" id="preview-meta">
+            <span><span aria-hidden="true">◷</span>{plan.profile.duration_min} phút{plan.buffer_min ? ` (+${plan.buffer_min}p đệm)` : ""}</span>
+            <span><span aria-hidden="true">♙</span>{plan.profile.class_size} học sinh</span>
+            <span><span aria-hidden="true">▤</span>{plan.activities.length} hoạt động</span>
+            <span><span aria-hidden="true">◎</span>{allSources.length} nguồn SGK</span>
+          </div>
+        )}
+        {plan && (plan.review_status === "NEEDS_REVIEW" || plan.warnings?.length > 0) && (
+          <div className="warning-banner" role="alert">
+            <strong>Cảnh báo rà soát giáo án:</strong>
+            <ul>
+              {(plan.warnings?.length ? plan.warnings : ["Giáo án ở trạng thái NEEDS_REVIEW, vui lòng rà soát trước khi lên lớp."]).map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
+          </div>
+        )}
       </header>
+
       <nav className="preview-nav" aria-label="Nội dung giáo án">
         {Object.entries(previewTabs).map(([key, label]) => (
           <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}>{label}</button>
         ))}
       </nav>
+
       <div className="preview-content" aria-live="polite">
-        {plan && (tab === "activities" ? plan.activities.map((activity, index) => (
-          <Activity key={`${plan.id}-${activity.id}`} activity={activity} index={index}
-            planId={plan.id} onSave={onSave} initiallyOpen={openActivity === activity.id} />
-        )) : (
+        {plan && tab === "activities" && (
           <>
-            <ul className="learning-content">
-              {(tab === "objectives" ? plan.objectives : plan.worksheet).map((item) => <li key={item}>{item}</li>)}
-            </ul>
-            {tab === "worksheet" && <details className="answer"><summary>Xem đáp án dành cho giáo viên</summary><p>{plan.answer}</p></details>}
+            {plan.activities.map((activity, index) => (
+              <Activity
+                key={`${plan.id}-${activity.id}`}
+                activity={activity}
+                index={index}
+                planId={plan.id}
+                onSave={onSave}
+                onOpenSource={onOpenSource}
+                initiallyOpen={openActivity === activity.id}
+              />
+            ))}
+            <ChatEditBar plan={plan} onPlanUpdated={onChatUpdated} />
           </>
-        ))}
+        )}
+
+        {plan && tab === "objectives" && (
+          <div className="objectives-panel">
+            <h3>Mục tiêu bài học</h3>
+            <ul className="learning-content">
+              {plan.objectives.map((item) => <li key={item}>{item}</li>)}
+            </ul>
+            {plan.shared_core_task && (
+              <div className="info-box">
+                <strong>Nhiệm vụ trọng tâm chung (Shared Core)</strong>
+                <p>{plan.shared_core_task}</p>
+              </div>
+            )}
+            {plan.pivot_rules?.length > 0 && (
+              <>
+                <h3>Phương án điều phối linh hoạt (Live Pivot)</h3>
+                <ul className="learning-content">
+                  {plan.pivot_rules.map((rule) => <li key={rule}>{rule}</li>)}
+                </ul>
+              </>
+            )}
+          </div>
+        )}
+
+        {plan && tab === "worksheet" && (
+          <>
+            {structuredTiers.length > 0 ? (
+              <div className="tier-grid">
+                {structuredTiers.map(({ activity, task }, idx) => {
+                  const [code, label] = tierMeta[task.tier] || ["?", task.tier];
+                  return (
+                    <article key={`${activity.id}-${task.tier}-${idx}`} className={`tier-card tier-${task.tier}`}>
+                      <header>
+                        <span className="tier-badge">Mức {code} — {label}</span>
+                        <small>{activity.title}</small>
+                      </header>
+                      <p className="tier-task">{task.task}</p>
+                      {task.hints?.length > 0 && (
+                        <div className="tier-hints">
+                          <strong>Gợi ý:</strong>
+                          <ul>
+                            {task.hints.map((hint) => <li key={hint}>{hint}</li>)}
+                          </ul>
+                        </div>
+                      )}
+                      {task.expected_product && (
+                        <p className="tier-product"><strong>Sản phẩm dự kiến:</strong> {task.expected_product}</p>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <ul className="learning-content">
+                {plan.worksheet.map((item) => <li key={item}>{item}</li>)}
+              </ul>
+            )}
+
+            <details className="answer">
+              <summary>Xem đáp án dành cho giáo viên (ẩn khỏi Phiếu học sinh)</summary>
+              <p>{plan.answer}</p>
+              {structuredTiers.length > 0 && (
+                <div className="tier-answers">
+                  {structuredTiers.map(({ task }, idx) => {
+                    const [code, label] = tierMeta[task.tier] || ["?", task.tier];
+                    return (
+                      <p key={`ans-${task.tier}-${idx}`}>
+                        <strong>Mức {code} ({label}):</strong> {task.answer}
+                      </p>
+                    );
+                  })}
+                </div>
+              )}
+            </details>
+          </>
+        )}
+
+        {plan && tab === "sources" && (
+          <div className="sources-panel">
+            <p className="muted-note">Nhấn vào từng mã nguồn để mở trực tiếp đoạn văn bản gốc và số trang in từ SGK Toán 10 KNTT.</p>
+            {allSources.length === 0 ? (
+              <p className="muted-note">Phiên bản demo rút gọn chưa gắn mã chunk. Hãy tạo giáo án từ bất kỳ bài nào ở cột bên trái để xem đầy đủ nguồn SGK.</p>
+            ) : (
+              <div className="source-chips large">
+                {allSources.map((cid) => (
+                  <button key={cid} type="button" className="source-chip" onClick={() => onOpenSource(cid)}>
+                    {cid} → Xem trực tiếp
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </section>
   );
 }
 
-export default function Workspace({ visible, plan, setPlan, profile, setProfile, tab, setTab, loading, loadError, onConnected }) {
+export default function Workspace({
+  visible,
+  syllabus,
+  selectedLessonId,
+  setSelectedLessonId,
+  plan,
+  setPlan,
+  profile,
+  setProfile,
+  tab,
+  setTab,
+  loading,
+  loadError,
+  onConnected,
+  onOpenSource,
+}) {
   const [generating, setGenerating] = useState(false);
   const [message, setMessage] = useState(null);
   const [edited, setEdited] = useState(null);
+  const [selectedObjectives, setSelectedObjectives] = useState([]);
+  const [naturalRequest, setNaturalRequest] = useState("");
+  const [traceSteps, setTraceSteps] = useState([]);
   const previewRef = useRef(null);
+
+  useEffect(() => {
+    const found = syllabus.find((item) => item.lesson_id === selectedLessonId);
+    if (found) {
+      setSelectedObjectives(found.objectives.map((o) => o.text));
+    }
+  }, [syllabus, selectedLessonId]);
 
   async function generate(event) {
     event.preventDefault();
@@ -198,16 +668,35 @@ export default function Workspace({ visible, plan, setPlan, profile, setProfile,
     }
     setGenerating(true);
     setMessage(null);
+    setTraceSteps([
+      { label: "Scoped RAG…", state: "active" },
+      { label: "Syllabus", state: "pending" },
+      { label: "Thiết kế 3 tầng", state: "pending" },
+      { label: "Lưu SQLite", state: "pending" },
+    ]);
     try {
-      const saved = await api("/api/plans", "POST", profile);
+      const payload = {
+        ...profile,
+        lesson_id: selectedLessonId,
+        objectives: selectedObjectives.length > 0 ? selectedObjectives : undefined,
+        natural_request: naturalRequest.trim() || undefined,
+      };
+      const saved = await api("/api/plans", "POST", payload);
+      setTraceSteps([
+        { label: "Scoped RAG ✓", state: "done" },
+        { label: "Syllabus ✓", state: "done" },
+        { label: "Thiết kế 3 tầng ✓", state: "done" },
+        { label: `SQLite v${saved.version} ✓`, state: "done" },
+      ]);
       setTab("activities");
       setPlan(saved);
-      setMessage({ text: `Đã tạo phiên bản ${saved.version}.` });
+      setMessage({ text: `Đã tạo giáo án ${saved.lesson_id || ""} — phiên bản v${saved.version}.` });
       onConnected();
       if (window.matchMedia("(max-width: 700px)").matches) {
-        previewRef.current.scrollIntoView({ block: "start" });
+        previewRef.current?.scrollIntoView({ block: "start" });
       }
     } catch (error) {
+      setTraceSteps([]);
       setMessage({ text: error.message, error: true });
     } finally {
       setGenerating(false);
@@ -217,24 +706,54 @@ export default function Workspace({ visible, plan, setPlan, profile, setProfile,
   function saveEdit(saved, activityId) {
     setEdited({ planId: saved.id, activityId });
     setPlan(saved);
-    setMessage({ text: `Đã lưu phiên bản ${saved.version}.` });
+    setMessage({ text: `Đã lưu phiên bản v${saved.version}.` });
+  }
+
+  function handleChatUpdated(saved, activityId, infoMsg) {
+    setEdited({ planId: saved.id, activityId });
+    setPlan(saved);
+    setMessage({ text: infoMsg || `Đã lưu phiên bản v${saved.version}.` });
   }
 
   return (
     <section id="workspace" className="view" aria-labelledby="workspace-title" hidden={!visible}>
       <div className="hero">
         <div className="hero-copy">
-          <span className="hero-context"><span aria-hidden="true" /> TOÁN 10 / TẬP 2</span>
+          <span className="hero-context"><span aria-hidden="true" /> TOÁN 10 · TẬP 1 &amp; TẬP 2</span>
           <h1 id="workspace-title">Soạn giáo án<br />phân hóa<span>.</span></h1>
-          <p>Thiết kế một tiết học với ba mức hỗ trợ phù hợp với lớp của bạn.</p>
+          <p>Hỗ trợ 16 bài chính &amp; 6 mục ôn chương Toán 10 KNTT với phiếu 3 mức và xuất DOCX tách bản.</p>
         </div>
         <Parabola />
       </div>
       <div className="workspace">
-        <Settings profile={profile} setProfile={setProfile} loading={loading} generating={generating}
-          onGenerate={generate} message={message} clearMessage={() => setMessage(null)} />
-        <Preview plan={plan} tab={tab} setTab={setTab} onSave={saveEdit} previewRef={previewRef}
-          openActivity={edited?.planId === plan?.id ? edited?.activityId : null} loadError={loadError} />
+        <Settings
+          syllabus={syllabus}
+          selectedLessonId={selectedLessonId}
+          setSelectedLessonId={setSelectedLessonId}
+          selectedObjectives={selectedObjectives}
+          setSelectedObjectives={setSelectedObjectives}
+          naturalRequest={naturalRequest}
+          setNaturalRequest={setNaturalRequest}
+          profile={profile}
+          setProfile={setProfile}
+          loading={loading}
+          generating={generating}
+          traceSteps={traceSteps}
+          onGenerate={generate}
+          message={message}
+          clearMessage={() => setMessage(null)}
+        />
+        <Preview
+          plan={plan}
+          tab={tab}
+          setTab={setTab}
+          onSave={saveEdit}
+          onChatUpdated={handleChatUpdated}
+          previewRef={previewRef}
+          openActivity={edited?.planId === plan?.id ? edited?.activityId : null}
+          loadError={loadError}
+          onOpenSource={onOpenSource}
+        />
       </div>
     </section>
   );

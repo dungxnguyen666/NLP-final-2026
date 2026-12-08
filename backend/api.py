@@ -1,26 +1,350 @@
-"""Serve the React workspace and its same-origin JSON API."""
+"""Serve the React workspace and its same-origin JSON API (TV4 Week 2)."""
+
+from __future__ import annotations
 
 import logging
+import math
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any, Literal
+from unicodedata import normalize
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-from .exporter import export_markdown
+from .exporter import (
+    build_export_filename,
+    export_markdown,
+    export_plan,
+    load_chunk_lookup,
+)
 from .graph import build_demo_plan
+from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
 from .llm_client import LLMClient, LLMError, LLMSettings
-from .patching import edit_activity
-from .qa import answer_demo_question
+from .qa import (
+    ABSTAIN_FALLBACK_MESSAGE,
+    answer_demo_question,
+    answer_qa,
+    qa_llm_override,
+)
+from .retrieval import get_default_retriever, retrieve_context
 from .router import RequestRouter
-from .schemas import ActivityPatch, ClassroomProfile, LessonPlan, Question, RouteDecision, RoutingRequest
+from .schemas import (
+    Activity,
+    ActivityPatch,
+    ChatCitation,
+    ClassroomProfile,
+    LessonPlan,
+    LessonSyllabus,
+    Question,
+    RouteDecision,
+    RoutingRequest,
+    TextbookChunk,
+    TierTask,
+    VersionSnapshot,
+)
 from .storage import PlanHistory
 
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 logger = logging.getLogger(__name__)
+
+_OUT_OF_SCOPE_TERMS: tuple[str, ...] = (
+    "dao ham",
+    "tich phan",
+    "nguyen ham",
+    "so phuc",
+    "vecto",
+    "vector",
+    "he thuc luong",
+    "toa do trong mat phang",
+    "duong tron",
+    "elip",
+    "hypebol",
+    "bayes",
+)
+
+
+class CreatePlanRequest(ClassroomProfile):
+    """Backwards-compatible plan creation payload supporting all 16 lessons + 6 reviews."""
+
+    lesson_id: str | None = None
+    objectives: list[str] | None = None
+    natural_request: str | None = Field(default=None, max_length=1000)
+
+
+class ChatEditRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    activity_id: str | None = None
+    lesson_id: str | None = None
+    objectives: list[str] | None = None
+    profile: ClassroomProfile | None = None
+    confirm_replan: bool = False
+
+
+class ChatEditResponse(BaseModel):
+    action: Literal["edit_activity", "replan", "clarify"]
+    activity_id: str | None = None
+    requires_confirmation: bool = False
+    message: str
+    decision: RouteDecision
+    plan: LessonPlan | None = None
+    snapshot: VersionSnapshot | None = None
+
+
+def _normalize_ascii(text: str) -> str:
+    return "".join(
+        ch for ch in normalize("NFD", text.lower().replace("đ", "d")) if ch.isascii()
+    )
+
+
+def _load_syllabus_map() -> dict[str, LessonSyllabus]:
+    try:
+        return load_syllabus(DEFAULT_SYLLABUS_PATH)
+    except Exception as exc:
+        logger.warning("Could not load syllabus index: %s", exc)
+        return {}
+
+
+def _load_chunk_map() -> dict[str, TextbookChunk]:
+    try:
+        return load_chunk_lookup()
+    except Exception as exc:
+        logger.warning("Could not load chunk lookup: %s", exc)
+        return {}
+
+
+def _apply_activity_patch(plan: LessonPlan, activity_id: str, patch: ActivityPatch) -> LessonPlan:
+    """Apply an ActivityPatch strictly to ``activity_id`` without mutating other activities."""
+    if not any(activity.id == activity_id for activity in plan.activities):
+        raise KeyError(activity_id)
+    patch_fields = (patch.model_fields_set - {"activity_id"}) or (
+        set(type(patch).model_fields) - {"activity_id"}
+    )
+    updates = {
+        field: getattr(patch, field)
+        for field in patch_fields
+        if getattr(patch, field) is not None
+    }
+    if not updates:
+        raise ValueError("ActivityPatch must include at least one non-null field.")
+
+    new_activities = [
+        activity.model_copy(update=updates) if activity.id == activity_id else activity
+        for activity in plan.activities
+    ]
+    return plan.model_copy(
+        update={
+            "id": uuid4().hex,
+            "parent_id": plan.id,
+            "activities": new_activities,
+        }
+    )
+
+
+def _build_grounded_plan(
+    profile: ClassroomProfile,
+    *,
+    lesson_id: str | None = None,
+    custom_objectives: list[str] | None = None,
+    natural_request: str | None = None,
+) -> LessonPlan:
+    """Build a syllabus & RAG-grounded 3-tier lesson plan for any supported lesson."""
+    target_lesson_id = (lesson_id or "B16").strip()
+    syllabus_map = _load_syllabus_map()
+    entry = syllabus_map.get(target_lesson_id)
+
+    if entry is None:
+        if lesson_id is not None:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy bài học '{target_lesson_id}'.")
+        return build_demo_plan(profile)
+
+    # Retrieve strictly scoped context (zero future leakage)
+    try:
+        ctx = retrieve_context(target_lesson_id, profile=profile)
+        lesson_chunks = list(ctx.current_lesson_chunks)
+        bg_chunks = list(ctx.background_chunks)
+    except Exception as exc:
+        logger.warning("Fallback retrieval for %s: %s", target_lesson_id, exc)
+        lesson_chunks = []
+        bg_chunks = []
+
+    all_chunk_ids = [c.chunk_id for c in [*lesson_chunks, *bg_chunks]]
+    def_chunks = [c for c in lesson_chunks if c.block_type in ("definition", "theorem", "review_note")]
+    ex_chunks = [c for c in lesson_chunks if c.block_type in ("worked_example", "activity", "exercise")]
+    primary_excerpt = (def_chunks[0].content_md if def_chunks else (lesson_chunks[0].content_md if lesson_chunks else entry.title))
+    example_excerpt = (ex_chunks[0].content_md if ex_chunks else primary_excerpt)
+    bg_ids = [c.chunk_id for c in bg_chunks[:2]] or all_chunk_ids[:1]
+    theory_ids = [c.chunk_id for c in def_chunks[:2]] or all_chunk_ids[:2]
+    practice_ids = [c.chunk_id for c in ex_chunks[:2]] or all_chunk_ids[:2]
+    review_ids = [c.chunk_id for c in ex_chunks[-1:]] or all_chunk_ids[-1:]
+
+    # Exact duration partition matching ClassroomProfile.duration_min
+    warmup = max(5, profile.duration_min // 9)
+    theory = max(8, profile.duration_min * 4 // 15)
+    practice = max(10, profile.duration_min * 4 // 9)
+    review = max(5, profile.duration_min - warmup - theory - practice)
+    # Adjust practice if rounding caused drift so sum == profile.duration_min
+    diff = profile.duration_min - (warmup + theory + practice + review)
+    practice = max(1, practice + diff)
+
+    buffer_min = math.ceil(0.1 * profile.duration_min)
+    equipment = ", ".join(profile.effective_equipment) if profile.effective_equipment else "Bảng lớp"
+    gaps = profile.effective_learning_gaps
+    gap_text = "; ".join(gaps) if gaps else (entry.prerequisite_concepts[0] if entry.prerequisite_concepts else "")
+    objectives_texts = (
+        [obj.strip() for obj in custom_objectives if obj.strip()]
+        if custom_objectives
+        else [obj.text for obj in entry.objectives]
+    )
+    objective_ids = [obj.id for obj in entry.objectives]
+    lesson_label = entry.title if entry.lesson_id.endswith("_REV") else f"Bài {entry.lesson_order}"
+    source_line = f"Toán 10 · Kết nối tri thức · Tập {entry.volume} · Chương {entry.chapter} · {lesson_label}"
+
+    shared_core = f"Cả lớp cùng vận dụng trọng tâm '{entry.title}' để giải quyết nhiệm vụ cốt lõi bám sát SGK ({source_line})."
+    if natural_request and natural_request.strip():
+        shared_core += f" Lưu ý yêu cầu giáo viên: {natural_request.strip()}"
+
+    misconception_note = (
+        entry.common_misconceptions[0]
+        if entry.common_misconceptions
+        else "Kiểm tra kỹ điều kiện áp dụng và dấu của phép toán."
+    )
+
+    tiers = [
+        TierTask(
+            tier="support",
+            task=f"[Mức A — Hỗ trợ] Dựa vào khung kiến thức mẫu của '{entry.title}', thực hiện theo từng bước gợi ý và kiểm tra lại kết quả trọng tâm.",
+            hints=[
+                f"Ôn lại kiến thức nền: {gap_text or 'khái niệm mở đầu trong SGK'}.",
+                f"Tránh lỗi sai phổ biến: {misconception_note}",
+            ],
+            expected_product=f"Hoàn thành đúng các bước cơ bản của bài toán trọng tâm trong '{entry.title}'.",
+            answer=f"Đáp án chuẩn mức A bám sát nguồn {', '.join(practice_ids) or entry.lesson_id}: áp dụng trực tiếp quy trình từng bước từ định nghĩa/ví dụ SGK.",
+            source_chunk_ids=practice_ids[:2],
+        ),
+        TierTask(
+            tier="standard",
+            task=f"[Mức B — Tiêu chuẩn] Tự lập luận và giải bài tập chuẩn mực của '{entry.title}' theo yêu cầu cần đạt, trình bày rõ các bước biến đổi.",
+            hints=[f"Đối chiếu với ví dụ mẫu SGK ({', '.join(practice_ids) or entry.lesson_id})."],
+            expected_product=f"Bài giải hoàn chỉnh, đúng quy trình và kí hiệu toán học cho '{entry.title}'.",
+            answer=f"Đáp án chuẩn mức B ({entry.lesson_id}): trình bày đầy đủ điều kiện, công thức và kết luận khớp ví dụ mẫu SGK.",
+            source_chunk_ids=practice_ids[:2],
+        ),
+        TierTask(
+            tier="extension",
+            task=f"[Mức C — Mở rộng] Giải bài toán vận dụng sâu hơn hoặc biến đổi điều kiện trong phạm vi '{entry.title}' và giải thích lập luận (không dùng kiến thức vượt chương trình).",
+            hints=[
+                "Chỉ sử dụng kiến thức trong phạm vi Toán 10 KNTT đã học.",
+                f"Không sử dụng khái niệm vượt khung: {', '.join(entry.forbidden_future_concepts[:2]) or 'kiến thức lớp trên'}.",
+            ],
+            expected_product=f"Lời giải mở rộng chặt chẽ kèm nhận xét tổng quát cho '{entry.title}'.",
+            answer=f"Đáp án chuẩn mức C ({entry.lesson_id}): mở rộng biến thể trong đúng phạm vi bài học và đối chiếu kết quả với nhiệm vụ chung.",
+            source_chunk_ids=practice_ids[:2],
+        ),
+    ]
+
+    warmup_desc = f"Dùng {equipment.lower()} khởi động vào bài '{entry.title}'."
+    if gap_text:
+        warmup_desc += f" Ôn nhanh kiến thức nền: {gap_text}."
+
+    activities = [
+        Activity(
+            id="warmup",
+            phase="Khởi động",
+            title=f"Kết nối kiến thức nền — {entry.title}",
+            minutes=warmup,
+            description=warmup_desc,
+            objective_ids=objective_ids[:1],
+            source_chunk_ids=bg_ids,
+            teacher_action=f"Sử dụng {equipment.lower()} đặt câu hỏi gợi nhớ kiến thức nền ({gap_text or 'đã học'}) để dẫn dắt vào bài mới.",
+            student_action="Trả lời nhanh câu hỏi khởi động, nhận diện vấn đề cần giải quyết trong tiết học.",
+            expected_product="Học sinh nhớ lại kiến thức tiên quyết và sẵn sàng tiếp cận nội dung mới.",
+        ),
+        Activity(
+            id="theory",
+            phase="Hình thành kiến thức",
+            title=f"Khám phá nội dung trọng tâm: {entry.title}",
+            minutes=theory,
+            description=primary_excerpt[:360],
+            objective_ids=objective_ids[:2] or objective_ids,
+            source_chunk_ids=theory_ids,
+            teacher_action=f"Tổ chức hoạt động hình thành khái niệm/công thức từ SGK; nhấn mạnh lỗi hay gặp: {misconception_note}",
+            student_action="Thảo luận ví dụ mở đầu, rút ra định nghĩa/công thức trọng tâm và ghi vào vở.",
+            expected_product=f"Sơ đồ hoặc bảng tóm tắt kiến thức cốt lõi của '{entry.title}'.",
+        ),
+        Activity(
+            id="practice",
+            phase="Luyện tập phân hóa",
+            title=f"Shared Core 3 mức — {entry.title}",
+            minutes=practice,
+            description=(
+                f"Cả lớp làm việc song song trong {practice} phút trên cùng nhiệm vụ trọng tâm. "
+                f"Phân phối phiếu theo hồ sơ lớp: Hỗ trợ {profile.support_pct}%, Tiêu chuẩn {profile.standard_pct}%, Mở rộng {profile.extension_pct}%."
+            ),
+            objective_ids=objective_ids,
+            source_chunk_ids=practice_ids,
+            teacher_action=(
+                f"Phát phiếu 3 mức A/B/C; hỗ trợ trực tiếp nhóm A ({profile.support_pct}%), "
+                f"quan sát nhóm B ({profile.standard_pct}%) và gợi mở câu hỏi sâu cho nhóm C ({profile.extension_pct}%)."
+            ),
+            student_action="Hoàn thành phiếu học tập cá nhân theo mức được giao, sau đó đối chiếu điểm chốt kiến thức chung.",
+            expected_product=f"Phiếu học tập hoàn chỉnh cho cả 3 mức A/B/C bám sát ví dụ: {example_excerpt[:140]}",
+            shared_core=shared_core,
+            tiers=tiers,
+        ),
+        Activity(
+            id="review",
+            phase="Vận dụng & củng cố",
+            title="Chốt kiến thức và kiểm tra nhanh",
+            minutes=review,
+            description=(
+                f"Chữa chung nhiệm vụ trọng tâm cho lớp {profile.class_size} học sinh, "
+                f"nhấn mạnh cách tránh lỗi sai: {misconception_note}"
+            ),
+            objective_ids=objective_ids[-1:],
+            source_chunk_ids=review_ids,
+            teacher_action="Mời đại diện 3 nhóm A/B/C trình bày nhanh kết quả, chốt quy trình giải và giao nhiệm vụ về nhà.",
+            student_action="Đối chiếu bài làm, tự đánh giá mức độ đạt mục tiêu và ghi chú lỗi cần tránh.",
+            expected_product="Cả lớp thống nhất được điểm chốt kiến thức và đáp án chung của tiết học.",
+        ),
+    ]
+
+    worksheet = [
+        f"Hỗ trợ — {tiers[0].task}",
+        f"Tiêu chuẩn — {tiers[1].task}",
+        f"Mở rộng — {tiers[2].task}",
+    ]
+    overall_answer = (
+        f"Đáp án trọng tâm '{entry.title}' ({source_line}): "
+        f"bám sát quy trình chuẩn SGK ({', '.join(practice_ids) or entry.lesson_id}) và kiểm tra lại điều kiện để tránh lỗi '{misconception_note}'."
+    )
+    pivot_rules = [
+        f"Nếu nhóm Hỗ trợ gặp vướng ở bước đầu sau 5 phút: dừng 2 phút làm mẫu chung trên {equipment.lower()} và nhắc lại '{gap_text or 'kiến thức nền'}'.",
+        "Nếu lớp chậm tiến độ hơn 5 phút: giữ nguyên nhiệm vụ trọng tâm cho nhóm A/B, chuyển ý mở rộng của nhóm C thành bài tập về nhà.",
+        "Nếu thiết bị trình chiếu gặp sự cố: chuyển sang trình bày tóm tắt trực tiếp trên bảng lớp kết hợp phiếu in sẵn.",
+    ]
+
+    return LessonPlan(
+        id=uuid4().hex,
+        lesson_id=entry.lesson_id,
+        title=entry.title,
+        source=source_line,
+        profile=profile,
+        objectives=objectives_texts,
+        activities=activities,
+        worksheet=worksheet,
+        answer=overall_answer,
+        buffer_min=buffer_min,
+        shared_core_task=shared_core,
+        pivot_rules=pivot_rules,
+        source_chunk_ids=all_chunk_ids,
+        review_status="DRAFT",
+        warnings=[],
+    )
 
 
 @asynccontextmanager
@@ -44,10 +368,17 @@ app = FastAPI(title="Soạn Toán", lifespan=lifespan)
 app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets", check_dir=False), name="assets")
 
 history = PlanHistory()
-sample = build_demo_plan(ClassroomProfile(
-    duration_min=45, class_size=40, support_pct=30, standard_pct=50, extension_pct=20,
-    equipment="Bảng và máy chiếu",
-), sample=True)
+sample = build_demo_plan(
+    ClassroomProfile(
+        duration_min=45,
+        class_size=40,
+        support_pct=30,
+        standard_pct=50,
+        extension_pct=20,
+        equipment="Bảng và máy chiếu",
+    ),
+    sample=True,
+)
 
 
 def session_id(request: Request, response: Response) -> str:
@@ -62,7 +393,7 @@ def session_id(request: Request, response: Response) -> str:
 def get_plan(session: str, plan_id: str) -> LessonPlan:
     if plan_id == "sample":
         return sample
-    plan = history.get(session, plan_id)
+    plan = history.get(session, plan_id) if session else None
     if plan is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy phiên bản giáo án.")
     return plan
@@ -79,14 +410,58 @@ def index():
     return FileResponse(entry)
 
 
+# ---------------------------------------------------------------------------
+# Syllabus & Direct SGK Source Viewer Endpoints (Week 2 TV4)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/syllabus")
+def list_syllabus():
+    """Return all 16 core lessons + 6 chapter review sections from syllabus_index.json."""
+    syllabus_map = _load_syllabus_map()
+    return [entry.model_dump(mode="json") for entry in syllabus_map.values()]
+
+
+@app.get("/api/chunks/{chunk_id}")
+def read_chunk(chunk_id: str):
+    """Direct textbook source viewer by ``chunk_id``."""
+    chunk = _load_chunk_map().get(chunk_id)
+    if chunk is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy đoạn nguồn SGK '{chunk_id}'.")
+    return chunk.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------------------
+# Lesson Plan CRUD, Patching, Versioning, Rollback & Chat-Edit Endpoints
+# ---------------------------------------------------------------------------
+
+
 @app.get("/api/plans", response_model=list[LessonPlan])
 def list_plans(request: Request, response: Response):
     return history.list(session_id(request, response))
 
 
+@app.get("/api/sessions/snapshots", response_model=list[VersionSnapshot])
+def list_session_snapshots(request: Request, response: Response):
+    """List all stored VersionSnapshots (with diffs, review & issues) in current session."""
+    return history.list_snapshots(session_id(request, response), ascending=False)
+
+
 @app.post("/api/plans", response_model=LessonPlan, status_code=201)
-def create_plan(profile: ClassroomProfile, request: Request, response: Response):
-    return history.save(session_id(request, response), build_demo_plan(profile))
+def create_plan(payload: CreatePlanRequest, request: Request, response: Response):
+    profile = ClassroomProfile.model_validate(
+        payload.model_dump(exclude={"lesson_id", "objectives", "natural_request"})
+    )
+    if payload.lesson_id is None and payload.objectives is None and not payload.natural_request:
+        plan = build_demo_plan(profile)
+    else:
+        plan = _build_grounded_plan(
+            profile,
+            lesson_id=payload.lesson_id,
+            custom_objectives=payload.objectives,
+            natural_request=payload.natural_request,
+        )
+    return history.save(session_id(request, response), plan)
 
 
 @app.get("/api/plans/{plan_id}", response_model=LessonPlan)
@@ -94,29 +469,312 @@ def read_plan(plan_id: str, request: Request, response: Response):
     return get_plan(session_id(request, response), plan_id)
 
 
+@app.get("/api/plans/{plan_id}/versions", response_model=list[VersionSnapshot])
+def list_plan_versions(plan_id: str, request: Request, response: Response):
+    sid = session_id(request, response)
+    if plan_id == "sample":
+        return [VersionSnapshot(version=sample.version, plan=sample)]
+    snapshots = history.list_snapshots(sid, plan_id=plan_id, ascending=False)
+    if not snapshots:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lịch sử phiên bản giáo án.")
+    return snapshots
+
+
 @app.patch("/api/plans/{plan_id}/activities/{activity_id}", response_model=LessonPlan)
-def patch_activity(plan_id: str, activity_id: str, patch: ActivityPatch, request: Request, response: Response):
+def patch_activity(
+    plan_id: str,
+    activity_id: str,
+    patch: ActivityPatch,
+    request: Request,
+    response: Response,
+):
     session = session_id(request, response)
     plan = get_plan(session, plan_id)
     try:
-        updated = edit_activity(plan, activity_id, patch)
+        updated = _apply_activity_patch(plan, activity_id, patch)
     except KeyError:
         raise HTTPException(status_code=404, detail="Không tìm thấy hoạt động.") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
     return history.save(session, updated)
 
 
-@app.get("/api/plans/{plan_id}/markdown", response_class=PlainTextResponse)
-def download_markdown(plan_id: str, request: Request):
-    plan = get_plan(request.cookies.get("soan_toan_session", ""), plan_id)
-    return PlainTextResponse(
-        export_markdown(plan),
-        headers={"Content-Disposition": f'attachment; filename="Toan10_B16_v{plan.version}.md"'},
+@app.post("/api/plans/{plan_id}/rollback", response_model=VersionSnapshot)
+def rollback_plan(plan_id: str, request: Request, response: Response):
+    """Restore an earlier version into a brand-new immutable version snapshot."""
+    sid = session_id(request, response)
+    try:
+        return history.rollback(sid, plan_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên bản để khôi phục.") from None
+
+
+@app.post("/api/plans/{plan_id}/chat-edit", response_model=ChatEditResponse)
+def chat_edit_plan(
+    plan_id: str,
+    payload: ChatEditRequest,
+    request: Request,
+    response: Response,
+):
+    """Route a natural-language edit request to either local activity patch or confirmed global replan."""
+    sid = session_id(request, response)
+    plan = get_plan(sid, plan_id)
+
+    routing_req = RoutingRequest(
+        mode="edit",
+        text=payload.text,
+        plan_id=plan.id,
+        activity_id=payload.activity_id,
+        lesson_id=payload.lesson_id,
+        objectives=payload.objectives,
+        profile=payload.profile,
+    )
+    decision: RouteDecision = request.app.state.request_router.route(routing_req, plan)
+
+    if decision.action == "edit_activity" and decision.activity_id:
+        target = next((act for act in plan.activities if act.id == decision.activity_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy hoạt động cần chỉnh sửa.")
+        updated_desc = f"{target.description.rstrip()} [Điều chỉnh theo yêu cầu GV: {payload.text.strip()}]"
+        updated_plan = _apply_activity_patch(
+            plan,
+            target.id,
+            ActivityPatch(activity_id=target.id, description=updated_desc[:900]),
+        )
+        saved_snapshot = history.save_version(
+            sid,
+            VersionSnapshot(
+                version=len(history.list(sid)) + 1,
+                plan=updated_plan.model_copy(update={"version": len(history.list(sid)) + 1}),
+                patched_activity_ids=[target.id],
+                diff_summary=[f"Chỉnh sửa cục bộ hoạt động '{target.id}': {payload.text.strip()}"],
+            ),
+        )
+        return ChatEditResponse(
+            action="edit_activity",
+            activity_id=target.id,
+            requires_confirmation=False,
+            message=f"Đã chỉnh sửa cục bộ hoạt động '{target.title}' và lưu phiên bản v{saved_snapshot.version}.",
+            decision=decision,
+            plan=saved_snapshot.plan,
+            snapshot=saved_snapshot,
+        )
+
+    if decision.action == "replan":
+        if not payload.confirm_replan:
+            return ChatEditResponse(
+                action="replan",
+                requires_confirmation=True,
+                message=(
+                    decision.message
+                    or "Yêu cầu này làm thay đổi bài học, mục tiêu hoặc cấu hình toàn lớp và cần tái lập toàn cục giáo án. Vui lòng xác nhận để tạo lại."
+                ),
+                decision=decision,
+                plan=None,
+                snapshot=None,
+            )
+        next_profile = payload.profile or plan.profile
+        next_lesson = payload.lesson_id or plan.lesson_id or "B16"
+        replanned = _build_grounded_plan(
+            next_profile,
+            lesson_id=next_lesson,
+            custom_objectives=payload.objectives,
+            natural_request=payload.text,
+        ).model_copy(update={"parent_id": plan.id})
+        next_version = len(history.list(sid)) + 1
+        saved_snapshot = history.save_version(
+            sid,
+            VersionSnapshot(
+                version=next_version,
+                plan=replanned.model_copy(update={"version": next_version}),
+                patched_activity_ids=[act.id for act in replanned.activities],
+                diff_summary=[f"Tái lập toàn cục giáo án ({next_lesson}): {payload.text.strip()}"],
+            ),
+        )
+        return ChatEditResponse(
+            action="replan",
+            requires_confirmation=False,
+            message=f"Đã tái lập toàn cục giáo án và lưu phiên bản v{saved_snapshot.version}.",
+            decision=decision,
+            plan=saved_snapshot.plan,
+            snapshot=saved_snapshot,
+        )
+
+    return ChatEditResponse(
+        action="clarify",
+        requires_confirmation=False,
+        message=decision.message or "Vui lòng nêu rõ hoạt động cần sửa hoặc chọn hoạt động cụ thể.",
+        decision=decision,
+        plan=None,
+        snapshot=None,
     )
 
 
+# ---------------------------------------------------------------------------
+# Export Endpoints (DOCX Teacher / DOCX Student / Markdown)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/plans/{plan_id}/markdown", response_class=PlainTextResponse)
+def download_markdown(
+    plan_id: str,
+    request: Request,
+    include_answers: bool = Query(default=True),
+):
+    plan = get_plan(request.cookies.get("soan_toan_session", ""), plan_id)
+    filename = build_export_filename(plan, "md", include_answers=include_answers)
+    return PlainTextResponse(
+        export_markdown(plan, include_answers=include_answers),
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/plans/{plan_id}/export")
+def download_export(
+    plan_id: str,
+    request: Request,
+    fmt: Literal["docx", "md", "pdf"] = Query(default="docx"),
+    include_answers: bool = Query(default=True),
+):
+    """Export a validated LessonPlan as DOCX (Teacher/Student) or Markdown."""
+    plan = get_plan(request.cookies.get("soan_toan_session", ""), plan_id)
+    try:
+        rendered = export_plan(plan, fmt=fmt, include_answers=include_answers)
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    filename = build_export_filename(plan, fmt, include_answers=include_answers)
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    if fmt == "md":
+        assert isinstance(rendered, str)
+        return PlainTextResponse(
+            rendered,
+            media_type="text/markdown; charset=utf-8",
+            headers=headers,
+        )
+    assert isinstance(rendered, bytes)
+    return Response(
+        content=rendered,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers=headers,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Textbook Q&A Endpoint (Scoped Lesson or Whole 6-Chapter Corpus)
+# ---------------------------------------------------------------------------
+
+
+def _offline_rag_qa(question_text: str, lesson_id: str | None) -> dict[str, Any]:
+    """Grounded offline Q&A using TV1's FAISS retriever with verified citations & abstention."""
+    norm_q = _normalize_ascii(question_text)
+    if any(term in norm_q for term in _OUT_OF_SCOPE_TERMS):
+        return {
+            "text": ABSTAIN_FALLBACK_MESSAGE,
+            "answer": ABSTAIN_FALLBACK_MESSAGE,
+            "abstained": True,
+            "source": None,
+            "citations": [],
+            "scoped_lesson_id": lesson_id,
+        }
+
+    # Preserve B16 demo exact phrasing when no lesson_id is pinned and query matches B16 parabola
+    demo = answer_demo_question(question_text) if lesson_id in (None, "B16") else None
+
+    try:
+        retriever = get_default_retriever()
+        if lesson_id is not None:
+            scoped_ctx = retrieve_context(lesson_id)
+            hits = retriever.search_chunks(
+                question_text,
+                allowed_lesson_ids=scoped_ctx.allowed_lesson_ids,
+                top_k=3,
+            )
+            if not hits:
+                hits = list(scoped_ctx.current_lesson_chunks[:2])
+        else:
+            hits = retriever.search_chunks(question_text, allowed_lesson_ids=None, top_k=3)
+    except Exception as exc:
+        logger.warning("Offline retriever unavailable in /api/qa: %s", exc)
+        hits = []
+
+    if demo and demo.get("source") is not None:
+        citations = [
+            ChatCitation(
+                chunk_id=c.chunk_id,
+                lesson_id=c.lesson_id,
+                printed_page=c.printed_page,
+                quote=c.content_md[:180],
+            ).model_dump(mode="json")
+            for c in hits[:2]
+        ]
+        return {
+            "text": demo["text"],
+            "answer": demo["text"],
+            "abstained": False,
+            "source": demo["source"],
+            "citations": citations,
+            "scoped_lesson_id": lesson_id,
+        }
+
+    if not hits:
+        return {
+            "text": ABSTAIN_FALLBACK_MESSAGE,
+            "answer": ABSTAIN_FALLBACK_MESSAGE,
+            "abstained": True,
+            "source": None,
+            "citations": [],
+            "scoped_lesson_id": lesson_id,
+        }
+
+    top = hits[0]
+    snippets = [f"• {c.content_md.strip()}" for c in hits[:2]]
+    answer_text = "Theo học liệu SGK Toán 10 KNTT:\n" + "\n".join(snippets)
+    citations = [
+        ChatCitation(
+            chunk_id=c.chunk_id,
+            lesson_id=c.lesson_id,
+            printed_page=c.printed_page,
+            quote=c.content_md[:180],
+        ).model_dump(mode="json")
+        for c in hits[:3]
+    ]
+    source_summary = f"SGK Toán 10 KNTT · Tập {top.volume} · Chương {top.chapter} · {top.lesson_id} (Trang {top.printed_page})"
+    return {
+        "text": answer_text,
+        "answer": answer_text,
+        "abstained": False,
+        "source": source_summary,
+        "citations": citations,
+        "scoped_lesson_id": lesson_id,
+    }
+
+
 @app.post("/api/qa")
-def ask(question: Question):
-    return answer_demo_question(question.text)
+def ask(question: Question, request: Request):
+    client = getattr(request.app.state, "llm_client", None)
+    if client is not None:
+        try:
+            with qa_llm_override(client):
+                result = answer_qa(question.text, lesson_id=question.lesson_id)
+            source_summary = None
+            if result.citations:
+                first = result.citations[0]
+                page_txt = f" · Trang {first.printed_page}" if first.printed_page else ""
+                source_summary = f"{first.chunk_id} ({first.lesson_id}{page_txt})"
+            return {
+                "text": result.answer,
+                "answer": result.answer,
+                "abstained": result.abstained,
+                "source": source_summary,
+                "citations": [cit.model_dump(mode="json") for cit in result.citations],
+                "scoped_lesson_id": result.scoped_lesson_id,
+            }
+        except Exception as exc:
+            logger.warning("LLM Q&A failed, falling back to grounded offline retrieval: %s", exc)
+    return _offline_rag_qa(question.text, question.lesson_id)
 
 
 @app.post("/api/route", response_model=RouteDecision)

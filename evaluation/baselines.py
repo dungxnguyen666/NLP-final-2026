@@ -848,7 +848,12 @@ def fallback_merge_patch(
         if not ap.activity_id or ap.activity_id not in by_id:
             raise ValueError(f"Unknown or missing activity_id in patch: {ap.activity_id!r}")
         target = updated_map[ap.activity_id]
-        updates = ap.model_dump(exclude_none=True, exclude={"activity_id"})
+        patch_fields = (ap.model_fields_set - {"activity_id"}) or (set(type(ap).model_fields) - {"activity_id"})
+        updates = {
+            field: getattr(ap, field)
+            for field in patch_fields
+            if getattr(ap, field) is not None
+        }
         updated_map[ap.activity_id] = target.model_copy(update=updates)
 
     new_activities = [updated_map[act.id] for act in plan.activities]
