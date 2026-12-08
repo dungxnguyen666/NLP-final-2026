@@ -756,7 +756,7 @@ def build_faiss_index(
 
     out_dir = Path(index_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    faiss.write_index(index, str(out_dir / FAISS_INDEX_FILENAME))
+    (out_dir / FAISS_INDEX_FILENAME).write_bytes(faiss.serialize_index(index).tobytes())
 
     chunk_ids = tuple(chunk.chunk_id for chunk in chunks)
     (out_dir / ID_MAP_FILENAME).write_text(
@@ -792,7 +792,7 @@ def load_faiss_index(index_dir: Path | str = DEFAULT_INDEX_DIR) -> FAISSIndexBun
     if not (faiss_path.is_file() and id_map_path.is_file() and manifest_path.is_file()):
         raise FileNotFoundError(f"Incomplete FAISS index artifacts in {in_dir}")
 
-    index = faiss.read_index(str(faiss_path))
+    index = faiss.deserialize_index(np.frombuffer(faiss_path.read_bytes(), dtype=np.uint8))
     chunk_ids = tuple(json.loads(id_map_path.read_text(encoding="utf-8")))
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if index.ntotal != len(chunk_ids):

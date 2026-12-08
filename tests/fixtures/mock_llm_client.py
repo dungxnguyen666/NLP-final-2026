@@ -133,17 +133,23 @@ class MockLLMClient:
             return schema.model_validate(spec.model_dump())
 
         if schema is PlanPatch:
+            plan = LessonPlan.model_validate_json(
+                (self._fixtures_dir / "mock_lesson_plan.json").read_text(encoding="utf-8")
+            )
+            practice = next(activity for activity in plan.activities if activity.id == "practice")
+            support, *other_tiers = practice.tiers
+            support = support.model_copy(update={"hints": [*support.hints, "Đổi dấu: -(-4) = 4."]})
             patch = PlanPatch(
                 patches=[
                     ActivityPatch(
                         activity_id="practice",
-                        description="Bổ sung ví dụ mẫu đổi dấu b = -4 trong gợi ý nhóm hỗ trợ.",
+                        tiers=[support, *other_tiers],
                     )
                 ],
                 requires_replan=False,
                 reason="Surgical patch khắc phục SCAFFOLDING_HINT_GAP ở hoạt động practice.",
             )
-            return schema.model_validate(patch.model_dump())
+            return schema.model_validate(patch.model_dump(exclude_unset=True))
 
         if schema is ActivityPatch:
             patch = ActivityPatch(
