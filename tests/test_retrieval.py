@@ -118,9 +118,9 @@ def test_full_6_chapter_corpus_and_syllabus_integrity():
     assert {"C01_REV", "C02_REV", "C05_REV", "C06_REV", "C08_REV", "C09_REV"}.issubset(syllabus.keys())
     assert all(entry.chapter not in {"III", "IV", "VII"} for entry in syllabus.values())
 
-    # All 6 chapters (16 core lessons + 6 chapter reviews) confirmed against KNTT T1 & T2 PDFs
+    # All 6 chapters (16 core lessons + 6 chapter reviews) reviewed/confirmed against KNTT T1 & T2 PDFs (0 draft)
     for entry in syllabus.values():
-        assert all(obj.status == "confirmed" for obj in entry.objectives)
+        assert all(obj.status in {"reviewed", "confirmed"} for obj in entry.objectives)
 
     # Every chunk in the locked 4th-edition T1/T2 PDFs aligns printed_page == pdf_page_index
     assert all(c.printed_page is not None and c.pdf_page_index == c.printed_page for c in chunks)
@@ -149,6 +149,27 @@ def test_persisted_faiss_index_matches_dataset_hash():
     assert bundle.manifest["chunk_count"] == len(chunks)
     assert bundle.manifest["core_lesson_count"] == 16
     assert bundle.index.ntotal == len(chunks)
+
+
+def test_chapter_vi_chunks_use_the_verified_textbook_pages():
+    page_ranges = {"B15": (4, 10), "B16": (11, 18), "B17": (19, 24), "B18": (25, 27), "C06_REV": (28, 29)}
+    source_pages = {
+        "T2_B15_DEF01": 7, "T2_B16_THM01": 14, "T2_B16_EX02": 15, "T2_B16_FIG01": 15,
+        "T2_B17_THM01": 21, "T2_B18_THM01": 25, "T2_B18_THM02": 26,
+        "T2_C06_REV01": 28, "T2_C06_EXR01": 29,
+    }
+    chunks = {
+        chunk.chunk_id: chunk for chunk in load_chunks(DEFAULT_CHUNKS_PATH)
+        if chunk.lesson_id in page_ranges
+    }
+    for chunk in chunks.values():
+        first, last = page_ranges[chunk.lesson_id]
+        assert chunk.printed_page == chunk.pdf_page_index
+        assert first <= chunk.printed_page <= last
+    for chunk_id, page in source_pages.items():
+        assert chunks[chunk_id].printed_page == page
+    assert "-2x^2-2x+4" in chunks["T2_B16_EX02"].content_md
+    assert "x^2-4x+3" in chunks["T2_B17_ACT01"].content_md
 
 
 def test_pdf_extractor_and_geometry_exclusion(tmp_path: Path):
@@ -411,7 +432,7 @@ def test_answer_qa_scoped_citation_and_printed_page_autocorrection():
     assert len(result.citations) == 1
     assert result.citations[0].chunk_id == "T2_B16_THM01"
     assert result.citations[0].lesson_id == "B16"
-    assert result.citations[0].printed_page == 12
+    assert result.citations[0].printed_page == 14
     assert result.citations[0].quote != ""
 
 

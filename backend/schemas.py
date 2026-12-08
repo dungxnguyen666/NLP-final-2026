@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from fractions import Fraction
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 SCHEMA_VERSION = "4.0.0"
 
@@ -467,6 +467,8 @@ class ReviewResult(BaseModel):
 class ActivityPatch(BaseModel):
     """Patch targeting one activity; backwards-compatible with demo UI PATCH payloads."""
 
+    model_config = ConfigDict(extra="forbid")
+
     activity_id: Identifier | None = None
     description: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=900)
@@ -499,6 +501,8 @@ class ActivityPatch(BaseModel):
 
 
 class PlanPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     patches: list[ActivityPatch] = Field(default_factory=list)
     pivot_rules: list[str] | None = None
     requires_replan: bool = False

@@ -55,17 +55,18 @@ class RequestRouter:
         if request.mode in ("qa", "create"):
             return RouteDecision(action=request.mode)
 
-        text = _normalize(request.text)
-        if request.mode == "free" and QUESTION.search(text):
-            return RouteDecision(action="qa")
-        if request.mode == "free" and NEW_PLAN.search(text):
-            return RouteDecision(action="create")
         if plan and (
             (request.lesson_id is not None and request.lesson_id != plan.lesson_id)
             or (request.objectives is not None and request.objectives != plan.objectives)
             or (request.profile is not None and request.profile != plan.profile)
         ):
             return RouteDecision(action="replan")
+
+        text = _normalize(request.text)
+        if request.mode == "free" and QUESTION.search(text):
+            return RouteDecision(action="qa")
+        if request.mode == "free" and NEW_PLAN.search(text):
+            return RouteDecision(action="create")
 
         if request.mode == "edit" or request.activity_id or EDIT.search(text):
             if plan is None:
