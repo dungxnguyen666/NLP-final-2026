@@ -1,1 +1,533 @@
-"""Tests for deterministic validation and math verification."""
+"""Unit tests for deterministic non-LLM lesson-plan validators (TV3 Step 1)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from backend.schemas import (
+    Activity,
+    ClassroomProfile,
+    CurriculumSpec,
+    LessonPlan,
+    LessonSyllabus,
+    QuadraticVertexSpec,
+    RetrievedContext,
+    TextbookChunk,
+    TierTask,
+)
+from backend.validators import map_citation_pages, run_validators
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+
+def _load_chunks() -> list[TextbookChunk]:
+    lines = (FIXTURES_DIR / "mock_chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    return [TextbookChunk.model_validate_json(line) for line in lines if line.strip()]
+
+
+def _load_b16_syllabus() -> LessonSyllabus:
+    raw = json.loads((FIXTURES_DIR / "mock_syllabus_index.json").read_text(encoding="utf-8"))
+    for entry in raw:
+        if entry["lesson_id"] == "B16":
+            return LessonSyllabus.model_validate(entry)
+    raise AssertionError("B16 syllabus fixture not found.")
+
+
+def _build_b16_spec(chunks: list[TextbookChunk] | None = None) -> CurriculumSpec:
+    chunks = chunks or _load_chunks()
+    b16 = _load_b16_syllabus()
+    allowed_ids = [c.chunk_id for c in chunks if c.lesson_id in ("B15", "B16")]
+    return CurriculumSpec(
+        lesson_id=b16.lesson_id,
+        title=b16.title,
+        periods=1,
+        duration_min=45,
+        buffer_min=5,
+        confirmed_objectives=b16.objectives,
+        prerequisite_summary=b16.prerequisite_concepts,
+        allowed_chunk_ids=allowed_ids,
+        forbidden_concepts=b16.forbidden_future_concepts,
+        time_allocation={"warmup": 5, "theory": 12, "practice": 15, "review": 8},
+    )
+
+
+def _build_b16_context(chunks: list[TextbookChunk] | None = None) -> RetrievedContext:
+    chunks = chunks or _load_chunks()
+    return RetrievedContext(
+        lesson_id="B16",
+        current_lesson_chunks=[c for c in chunks if c.lesson_id == "B16"],
+        background_chunks=[c for c in chunks if c.lesson_id == "B15"],
+        allowed_lesson_ids=["B15", "B16"],
+    )
+
+
+def _load_mock_plan() -> LessonPlan:
+    return LessonPlan.model_validate_json(
+        (FIXTURES_DIR / "mock_lesson_plan.json").read_text(encoding="utf-8")
+    )
+
+
+def _load_hard_error_scenarios() -> dict[str, dict]:
+    raw = json.loads((FIXTURES_DIR / "mock_hard_errors.json").read_text(encoding="utf-8"))
+    return {item["scenario_id"]: item for item in raw["scenarios"]}
+
+
+def _clone_plan(plan: LessonPlan) -> LessonPlan:
+    return LessonPlan.model_validate(plan.model_dump())
+
+
+def _assert_matches_expected_issue(issues, expected: dict) -> None:
+    matching = [
+        issue
+        for issue in issues
+        if issue.code == expected["code"]
+        and issue.severity == expected["severity"]
+        and issue.source == expected["source"]
+        and issue.activity_id == expected["activity_id"]
+        and issue.field_path == expected["field_path"]
+    ]
+    assert matching, (
+        f"Expected issue {(expected['severity'], expected['source'], expected['code'], expected['activity_id'], expected['field_path'])} "
+        f"not found in {[i.model_dump() for i in issues]}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Clean Fixture Baseline & Metadata Page Mapping
+# ---------------------------------------------------------------------------
+
+
+def test_mock_lesson_plan_returns_zero_issues_and_maps_metadata_pages():
+    chunks = _load_chunks()
+    plan = _load_mock_plan()
+    spec = _build_b16_spec(chunks)
+    context = _build_b16_context(chunks)
+
+    issues = run_validators(plan, spec=spec, context=context)
+    assert issues == []
+
+    page_map = map_citation_pages(plan, context)
+    assert page_map == {
+        "T2_B15_DEF01": 6,
+        "T2_B16_DEF01": 11,
+        "T2_B16_THM01": 12,
+        "T2_B16_EX01": 11,
+        "T2_B16_EX02": 13,
+        "T2_B16_ACT01": 14,
+        "T2_B16_EXR01": 15,
+    }
+
+
+def test_run_validators_without_spec_and_context_runs_cleanly():
+    plan = _load_mock_plan()
+    issues = run_validators(plan)
+    assert issues == []
+
+
+# ---------------------------------------------------------------------------
+# 2. All 5 Non-Math Scenarios from mock_hard_errors.json
+# ---------------------------------------------------------------------------
+
+
+def test_hard_error_time_overflow():
+    scenarios = _load_hard_error_scenarios()
+    scenario = scenarios["time_overflow"]
+    mutated = scenario["mutated_fields"]
+
+    plan = _clone_plan(_load_mock_plan())
+    plan.profile.duration_min = mutated["duration_min"]
+    plan.buffer_min = mutated["buffer_min"]
+    for act in plan.activities:
+        act.minutes = mutated["activity_minutes"][act.id]
+
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    issues = run_validators(plan, spec=spec, context=context)
+    _assert_matches_expected_issue(issues, scenario["expected_issue"])
+
+
+def test_hard_error_hallucinated_citation():
+    scenarios = _load_hard_error_scenarios()
+    scenario = scenarios["hallucinated_citation"]
+    mutated = scenario["mutated_fields"]
+
+    plan = _clone_plan(_load_mock_plan())
+    for act in plan.activities:
+        if act.id == mutated["activity_id"]:
+            act.source_chunk_ids = list(mutated["source_chunk_ids"])
+
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    issues = run_validators(plan, spec=spec, context=context)
+    _assert_matches_expected_issue(issues, scenario["expected_issue"])
+
+
+def test_hard_error_future_lesson_leak():
+    scenarios = _load_hard_error_scenarios()
+    scenario = scenarios["future_lesson_leak"]
+    mutated = scenario["mutated_fields"]
+
+    plan = _clone_plan(_load_mock_plan())
+    for act in plan.activities:
+        if act.id == mutated["activity_id"]:
+            act.source_chunk_ids = list(mutated["source_chunk_ids"])
+
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    issues = run_validators(plan, spec=spec, context=context)
+    _assert_matches_expected_issue(issues, scenario["expected_issue"])
+
+
+def test_hard_error_missing_extension_tier():
+    scenarios = _load_hard_error_scenarios()
+    scenario = scenarios["missing_extension_tier"]
+    mutated = scenario["mutated_fields"]
+
+    plan = _clone_plan(_load_mock_plan())
+    present = set(mutated["present_tiers"])
+    for act in plan.activities:
+        if act.id == mutated["activity_id"]:
+            act.tiers = [t for t in act.tiers if t.tier in present]
+
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    issues = run_validators(plan, spec=spec, context=context)
+    _assert_matches_expected_issue(issues, scenario["expected_issue"])
+
+
+def test_hard_error_forbidden_scope_keyword():
+    scenarios = _load_hard_error_scenarios()
+    scenario = scenarios["forbidden_scope_keyword"]
+    mutated = scenario["mutated_fields"]
+
+    plan = _clone_plan(_load_mock_plan())
+    for act in plan.activities:
+        if act.id == mutated["activity_id"]:
+            for tier in act.tiers:
+                if tier.tier == mutated["tier"]:
+                    tier.task = mutated["task_snippet"]
+
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    issues = run_validators(plan, spec=spec, context=context)
+    _assert_matches_expected_issue(issues, scenario["expected_issue"])
+    scope_issues = [i for i in issues if i.code == "SCOPE_KEYWORD_WARNING"]
+    assert all(i.severity == "major" for i in scope_issues)
+
+
+# ---------------------------------------------------------------------------
+# 3. Edge Cases Across All 6 Validator Groups
+# ---------------------------------------------------------------------------
+
+
+def test_schema_structure_catches_empty_activities_and_duplicates():
+    base = _load_mock_plan()
+
+    empty_plan = base.model_copy(update={"activities": []})
+    issues_empty = run_validators(empty_plan)
+    assert any(i.code == "EMPTY_ACTIVITIES" and i.severity == "critical" for i in issues_empty)
+
+    dup_act_plan = _clone_plan(base)
+    dup_act_plan.activities[1].id = dup_act_plan.activities[0].id
+    issues_dup_act = run_validators(dup_act_plan)
+    assert any(
+        i.code == "DUPLICATE_ACTIVITY_ID"
+        and i.severity == "critical"
+        and i.activity_id == dup_act_plan.activities[0].id
+        and i.field_path == "activities[1].id"
+        for i in issues_dup_act
+    )
+
+    dup_tier_plan = _clone_plan(base)
+    practice = dup_tier_plan.activities[2]
+    practice.tiers.append(TierTask.model_validate(practice.tiers[0].model_dump()))
+    issues_dup_tier = run_validators(dup_tier_plan)
+    assert any(
+        i.code == "DUPLICATE_TIER"
+        and i.severity == "critical"
+        and i.activity_id == "practice"
+        and i.field_path == "activities[2].tiers[3].tier"
+        for i in issues_dup_tier
+    )
+
+
+def test_time_parallel_tiers_zero_buffer_bypass_and_90min_threshold():
+    plan = _clone_plan(_load_mock_plan())
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    # Practice has 3 parallel tiers and minutes=15; total sequential = 40, buffer = 5 -> 0 issues
+    assert sum(a.minutes for a in plan.activities) == 40
+    assert len(plan.activities[2].tiers) == 3
+    assert run_validators(plan, spec=spec, context=context) == []
+
+    # Setting buffer_min=0 when total=45 must NOT bypass TIME_BUDGET_EXCEEDED
+    bypass_plan = _clone_plan(plan)
+    bypass_plan.activities[2].minutes = 20  # 5 + 12 + 20 + 8 = 45
+    bypass_plan.buffer_min = 0
+    bypass_issues = run_validators(bypass_plan, spec=spec, context=context)
+    codes = {i.code: i.severity for i in bypass_issues}
+    assert codes.get("INSUFFICIENT_BUFFER") == "major"
+    assert codes.get("TIME_BUDGET_EXCEEDED") == "critical"
+
+    # 90-minute lesson requires buffer_min >= ceil(0.1 * 90) = 9
+    plan_90 = _clone_plan(plan)
+    plan_90.profile.duration_min = 90
+    plan_90.activities[1].minutes = 30
+    plan_90.activities[2].minutes = 38  # 5 + 30 + 38 + 8 = 81
+    plan_90.buffer_min = 8
+    spec_90 = CurriculumSpec(
+        **{**spec.model_dump(), "duration_min": 90, "buffer_min": 0}
+    )
+    issues_8 = run_validators(plan_90, spec=spec_90, context=context)
+    assert any(
+        i.code == "INSUFFICIENT_BUFFER" and i.severity == "major" and i.field_path == "buffer_min"
+        for i in issues_8
+    )
+
+    plan_90.buffer_min = 9
+    assert run_validators(plan_90, spec=spec_90, context=context) == []
+
+
+def test_profile_invalid_missing_differentiation_and_stigmatizing_label():
+    base = _load_mock_plan()
+    bad_profile = ClassroomProfile.model_construct(
+        duration_min=45,
+        class_size=40,
+        support_pct=30,
+        standard_pct=50,
+        extension_pct=10,
+        equipment="Bảng lớp",
+        learning_gap="",
+        learning_gaps=[],
+        equipment_items=[],
+    )
+    invalid_profile_plan = base.model_copy(update={"profile": bad_profile})
+    issues_prof = run_validators(invalid_profile_plan)
+    assert any(i.code == "PROFILE_INVALID" and i.severity == "critical" for i in issues_prof)
+    assert any(i.code == "SCHEMA_INVALID" and i.severity == "critical" for i in issues_prof)
+
+    no_diff_plan = _clone_plan(base)
+    no_diff_plan.activities[2].tiers = []
+    issues_no_diff = run_validators(no_diff_plan)
+    assert any(
+        i.code == "MISSING_DIFFERENTIATED_ACTIVITY"
+        and i.severity == "critical"
+        and i.field_path == "activities"
+        for i in issues_no_diff
+    )
+
+    stigma_plan = _clone_plan(base)
+    stigma_plan.activities[0].teacher_action = "Chia nhóm yếu lên bảng làm bài."
+    issues_stigma = run_validators(stigma_plan)
+    assert any(
+        i.code == "STIGMATIZING_LABEL"
+        and i.severity == "major"
+        and i.activity_id == "warmup"
+        and i.field_path == "activities[0].teacher_action"
+        for i in issues_stigma
+    )
+
+
+def test_objectives_missing_uncovered_and_unknown():
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    empty_obj_plan = _clone_plan(_load_mock_plan())
+    empty_obj_plan.objectives = []
+    issues_empty = run_validators(empty_obj_plan, spec=spec, context=context)
+    assert any(
+        i.code == "MISSING_OBJECTIVES" and i.severity == "critical" and i.field_path == "objectives"
+        for i in issues_empty
+    )
+
+    uncovered_plan = _clone_plan(_load_mock_plan())
+    for act in uncovered_plan.activities:
+        act.objective_ids = [oid for oid in act.objective_ids if oid != "B16_O3"]
+    issues_uncovered = run_validators(uncovered_plan, spec=spec, context=context)
+    assert any(
+        i.code == "UNCOVERED_OBJECTIVE" and i.severity == "critical" and i.field_path == "activities"
+        for i in issues_uncovered
+    )
+
+    unknown_plan = _clone_plan(_load_mock_plan())
+    unknown_plan.activities[0].objective_ids.append("B16_O99")
+    issues_unknown = run_validators(unknown_plan, spec=spec, context=context)
+    assert any(
+        i.code == "UNKNOWN_OBJECTIVE_ID"
+        and i.severity == "major"
+        and i.activity_id == "warmup"
+        and i.field_path == "activities[0].objective_ids"
+        for i in issues_unknown
+    )
+
+
+def test_citations_at_plan_and_tier_levels_and_page_mismatch():
+    chunks = _load_chunks()
+    spec = _build_b16_spec(chunks)
+    context = _build_b16_context(chunks)
+
+    # Plan-level hallucination & tier-level out-of-scope leak
+    bad_cite_plan = _clone_plan(_load_mock_plan())
+    bad_cite_plan.source_chunk_ids.append("T2_B16_GHOST01")
+    bad_cite_plan.activities[2].tiers[0].source_chunk_ids.append("T2_B17_DEF01")
+
+    issues = run_validators(bad_cite_plan, spec=spec, context=context)
+    assert any(
+        i.code == "CITATION_NOT_FOUND"
+        and i.severity == "critical"
+        and i.activity_id is None
+        and i.field_path == "source_chunk_ids"
+        for i in issues
+    )
+    assert any(
+        i.code == "CITATION_OUT_OF_SCOPE"
+        and i.severity == "critical"
+        and i.activity_id == "practice"
+        and i.field_path == "activities[2].tiers[0].source_chunk_ids"
+        for i in issues
+    )
+
+    # Out-of-scope chunk physically present in context.background_chunks is still caught
+    leaked_ctx = RetrievedContext(
+        lesson_id="B16",
+        current_lesson_chunks=[c for c in chunks if c.lesson_id == "B16"],
+        background_chunks=[c for c in chunks if c.lesson_id in ("B15", "B17")],
+        allowed_lesson_ids=["B15", "B16"],
+    )
+    leak_plan = _clone_plan(_load_mock_plan())
+    leak_plan.activities[1].source_chunk_ids.append("T2_B17_DEF01")
+    leak_issues = run_validators(leak_plan, spec=spec, context=leaked_ctx)
+    assert any(
+        i.code == "CITATION_OUT_OF_SCOPE"
+        and i.severity == "critical"
+        and i.activity_id == "theory"
+        for i in leak_issues
+    )
+
+    # context=None falls back to spec.allowed_chunk_ids
+    spec_only_issues = run_validators(bad_cite_plan, spec=spec, context=None)
+    assert any(i.code == "CITATION_NOT_FOUND" and i.field_path == "source_chunk_ids" for i in spec_only_issues)
+    assert any(
+        i.code == "CITATION_OUT_OF_SCOPE" and i.field_path == "activities[2].tiers[0].source_chunk_ids"
+        for i in spec_only_issues
+    )
+
+    # Claimed page mismatch vs actual metadata pages
+    page_mismatch_plan = _clone_plan(_load_mock_plan())
+    page_mismatch_plan.source = "Toán 10 · Tập 2 · Bài 16 · tr. 99"
+    mismatch_issues = run_validators(page_mismatch_plan, spec=spec, context=context)
+    mismatch = [i for i in mismatch_issues if i.code == "CITATION_PAGE_MISMATCH"]
+    assert len(mismatch) == 1
+    assert mismatch[0].severity == "major"
+    assert mismatch[0].field_path == "source"
+    assert "11" in mismatch[0].suggestion and "15" in mismatch[0].suggestion
+
+    # Valid page range passes cleanly
+    valid_page_plan = _clone_plan(_load_mock_plan())
+    valid_page_plan.source = "Toán 10 · Tập 2 · Bài 16 · tr. 11-15"
+    assert run_validators(valid_page_plan, spec=spec, context=context) == []
+
+
+def test_scope_keyword_unicode_word_boundaries_and_negation_guard():
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    # Non-boundary substring must NOT trigger a false positive
+    non_boundary_plan = _clone_plan(_load_mock_plan())
+    non_boundary_plan.activities[0].description = "Ký hiệu mẫu xđạo hàmy trong thử nghiệm không phải từ khóa."
+    assert run_validators(non_boundary_plan, spec=spec, context=context) == []
+
+    # Negated prohibition ("không dùng đạo hàm") must NOT trigger a false positive
+    negated_plan = _clone_plan(_load_mock_plan())
+    negated_plan.activities[2].tiers[2].hints = ["Giải bằng tách bình phương, không dùng đạo hàm."]
+    assert run_validators(negated_plan, spec=spec, context=context) == []
+
+    # Affirmative mention must emit major (never critical)
+    affirmative_plan = _clone_plan(_load_mock_plan())
+    affirmative_plan.activities[2].tiers[2].task = "Tính đạo hàm để tìm cực trị của parabol."
+    issues = run_validators(affirmative_plan, spec=spec, context=context)
+    scope_issues = [i for i in issues if i.code == "SCOPE_KEYWORD_WARNING"]
+    assert len(scope_issues) == 1
+    assert scope_issues[0].severity == "major"
+    assert scope_issues[0].activity_id == "practice"
+    assert scope_issues[0].field_path == "activities[2].tiers[2].task"
+
+
+# ---------------------------------------------------------------------------
+# 4. Group 7: SymPy Math Verifier Integration & wrong_quadratic_vertex
+# ---------------------------------------------------------------------------
+
+
+def test_hard_error_wrong_quadratic_vertex():
+    scenarios = _load_hard_error_scenarios()
+    scenario = scenarios["wrong_quadratic_vertex"]
+    mutated = scenario["mutated_verification"]
+
+    plan = _clone_plan(_load_mock_plan())
+    plan.activities[2].tiers[0].verification = QuadraticVertexSpec.model_validate(mutated)
+
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    issues = run_validators(plan, spec=spec, context=context)
+    _assert_matches_expected_issue(issues, scenario["expected_issue"])
+
+
+def test_validators_math_error_unsupported_and_mismatch():
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    # UNSUPPORTED tier (verification=None) -> minor MATH_VERIFICATION_UNSUPPORTED
+    unsup_plan = _clone_plan(_load_mock_plan())
+    unsup_plan.activities[2].tiers[1].verification = None
+    unsup_issues = run_validators(unsup_plan, spec=spec, context=context)
+    assert any(
+        i.severity == "minor"
+        and i.source == "math_verifier"
+        and i.code == "MATH_VERIFICATION_UNSUPPORTED"
+        and i.activity_id == "practice"
+        and i.field_path == "activities[2].tiers[1].verification"
+        for i in unsup_issues
+    )
+
+    # ERROR from zero-division or invalid constructed spec -> critical MATH_VERIFICATION_ERROR
+    err_plan = _clone_plan(_load_mock_plan())
+    err_plan.activities[2].tiers[0].verification = QuadraticVertexSpec.model_construct(
+        problem_type="quadratic_vertex",
+        a=0,
+        b=2,
+        c=1,
+        expected_x=0,
+        expected_y=1,
+    )
+    err_issues = run_validators(err_plan, spec=spec, context=context)
+    assert any(
+        i.severity == "critical"
+        and i.source == "math_verifier"
+        and i.code == "MATH_VERIFICATION_ERROR"
+        and i.activity_id == "practice"
+        and i.field_path == "activities[2].tiers[0].verification"
+        for i in err_issues
+    )
+
+    # Task/spec contradiction -> minor MATH_TASK_SPEC_MISMATCH
+    mismatch_plan = _clone_plan(_load_mock_plan())
+    mismatch_plan.activities[2].tiers[0].task = "Tìm tọa độ đỉnh hàm số y = x^2 + 6x + 5."
+    mismatch_issues = run_validators(mismatch_plan, spec=spec, context=context)
+    assert any(
+        i.severity == "minor"
+        and i.source == "math_verifier"
+        and i.code == "MATH_TASK_SPEC_MISMATCH"
+        and i.activity_id == "practice"
+        and i.field_path == "activities[2].tiers[0].task"
+        for i in mismatch_issues
+    )
