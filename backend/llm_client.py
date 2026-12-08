@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 """Shared client for structured LLM responses."""
 
 import json
@@ -8,7 +7,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import perf_counter, sleep
-from typing import TypeVar
+from typing import Protocol, TypeVar, runtime_checkable
 
 import httpx
 from dotenv import dotenv_values
@@ -109,6 +108,24 @@ def _provider_code(response: httpx.Response) -> str | None:
         return None
 
 
+@runtime_checkable
+class StructuredLLMClient(Protocol):
+    """Shared contract implemented by both real LLMClient (TV2) and MockLLMClient (tests)."""
+
+    def complete(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[Schema],
+        operation: str,
+        prompt_version: str,
+        dataset_hash: str | None = None,
+    ) -> Schema:
+        """Return a Pydantic-validated structured output object."""
+        ...
+
+
 class LLMClient:
     """Share one synchronous HTTP connection pool across agents."""
 
@@ -123,29 +140,12 @@ class LLMClient:
 
     def close(self) -> None:
         self._http.close()
-=======
-"""Shared structured LLM client protocol (TV2 interface)."""
-
-from __future__ import annotations
-
-from typing import Protocol, TypeVar, runtime_checkable
-
-from pydantic import BaseModel
-
-SchemaT = TypeVar("SchemaT", bound=BaseModel)
-
-
-@runtime_checkable
-class StructuredLLMClient(Protocol):
-    """Shared contract implemented by both real LLMClient (TV2) and MockLLMClient (tests)."""
->>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
 
     def complete(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
-<<<<<<< HEAD
         schema: type[Schema],
         operation: str,
         prompt_version: str,
@@ -226,12 +226,3 @@ class StructuredLLMClient(Protocol):
                 **usage,
             }
             logger.log(logging.WARNING if error else logging.INFO, "llm_call %s", json.dumps(metrics))
-=======
-        schema: type[SchemaT],
-        operation: str,
-        prompt_version: str,
-        dataset_hash: str | None = None,
-    ) -> SchemaT:
-        """Return a Pydantic-validated structured output object."""
-        ...
->>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
