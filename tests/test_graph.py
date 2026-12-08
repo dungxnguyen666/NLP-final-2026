@@ -6,16 +6,20 @@ from backend import graph, ingest, retrieval, validators
 from backend.agents.curriculum import build_curriculum_spec
 from backend.llm_client import LLMError
 from backend.schemas import (
+    Activity,
     ActivityPatch,
+    CombinatoricsSpec,
     GraphState,
     Issue,
     LessonPlan,
     LessonSyllabus,
     PlanPatch,
+    QuadraticVertexSpec,
     RetrievedContext,
     ReviewResult,
     RoutingRequest,
     TextbookChunk,
+    TierTask,
     VersionSnapshot,
 )
 from tests.fixtures.mock_llm_client import FIXTURES_DIR, MockLLMClient
@@ -61,7 +65,7 @@ def install_mocks(monkeypatch, responses, validate):
     llm = MockLLMClient(responses)
     monkeypatch.setattr(graph, "get_llm_client", lambda: llm)
     if validate is not None:
-        monkeypatch.setattr(validators, "run_validators", validate)
+        monkeypatch.setattr(validators, "run_validators_with_math", lambda *args: (validate(*args), []))
     return llm
 
 
@@ -102,6 +106,114 @@ def test_clean_draft_exits_without_repair(monkeypatch, workflow_inputs):
     assert result.status == "VERIFIED"
     assert result.attempt == 0
     assert [call.schema_name for call in llm.calls] == ["CurriculumSpec", "LessonPlan", "ReviewResult"]
+
+
+@pytest.mark.parametrize("status", ["reviewed", "draft"])
+def test_unconfirmed_objectives_are_used_provisionally(monkeypatch, workflow_inputs, status):
+    state, spec, plan = workflow_inputs
+    syllabus = ingest.load_syllabus(ingest.DEFAULT_SYLLABUS_PATH)
+    lesson = syllabus["B16"]
+    objectives = [objective.model_copy(update={"status": status}) for objective in lesson.objectives]
+    syllabus["B16"] = lesson.model_copy(update={"objectives": objectives})
+    install_mocks(monkeypatch, [spec, plan, audited()], lambda *_: [])
+
+    result = graph.run_graph(state)
+
+    assert result.spec.confirmed_objectives == objectives
+    assert result.plan.objectives == [objective.text for objective in objectives]
+    assert result.status == result.plan.review_status == "NEEDS_REVIEW"
+    assert any("mục tiêu tạm" in warning for warning in result.plan.warnings)
+
+
+def test_empty_syllabus_asks_for_objectives_instead_of_drafting(monkeypatch, workflow_inputs):
+    state, _, _ = workflow_inputs
+    syllabus = ingest.load_syllabus(ingest.DEFAULT_SYLLABUS_PATH)
+    syllabus["B16"] = syllabus["B16"].model_copy(update={"objectives": []})
+    llm = install_mocks(monkeypatch, [], lambda *_: [])
+
+    result = graph.run_graph(state)
+
+    assert result.status == "FAILED" and result.plan is None
+    assert result.hard_issues[0].code == "OBJECTIVES_REQUIRED"
+    assert not llm.calls
+
+
+def test_real_math_results_are_saved_and_trigger_patch(monkeypatch, workflow_inputs):
+    state, spec, plan = workflow_inputs
+    spec = spec.model_copy(update={
+        "confirmed_objectives": [
+            objective.model_copy(update={"status": "confirmed"}) for objective in spec.confirmed_objectives
+        ],
+    })
+    state = state.model_copy(update={"spec": spec})
+    practice = plan.activities[2]
+    support, *other_tiers = practice.tiers
+    invalid = support.model_copy(update={"verification": support.verification.model_copy(update={"expected_x": -2})})
+    wrong_practice = practice.model_copy(update={"tiers": [invalid, *other_tiers]})
+    wrong_plan = plan.model_copy(update={"activities": [*plan.activities[:2], wrong_practice, *plan.activities[3:]]})
+    patch = PlanPatch(patches=[ActivityPatch(activity_id="practice", tiers=practice.tiers)])
+    llm = install_mocks(monkeypatch, [wrong_plan, audited(), patch, audited()], None)
+
+    result = graph.run_graph(state)
+
+    assert result.status == "VERIFIED", result.hard_issues
+    assert [call.schema_name for call in llm.calls] == ["LessonPlan", "ReviewResult", "PlanPatch", "ReviewResult"]
+    first, final = result.history
+    assert first.math_results[0].status == "FAIL"
+    assert any(issue.code == "MATH_VERIFICATION_FAILED" for issue in first.hard_issues)
+    assert len(final.math_results) == 3
+    assert all(item.status == "PASS" for item in final.math_results)
+    assert result.math_results == final.math_results
+
+
+@pytest.mark.parametrize(("lesson_id", "task", "answer", "verification", "expected_status"), [
+    ("B01", "Cho biết câu 2 < 3 có phải mệnh đề không.", "Có, đây là một mệnh đề đúng.", None, "UNSUPPORTED"),
+    (
+        "B16", "Tìm đỉnh của parabol y = -2x^2 - 2x + 4.", "Đỉnh I(-1/2; 9/2).",
+        QuadraticVertexSpec(a=-2, b=-2, c=4, expected_x="-1/2", expected_y="9/2"), "PASS",
+    ),
+    (
+        "B24", "Tính số cách chọn 2 phần tử từ 5 phần tử.", "Có 10 cách.",
+        CombinatoricsSpec(operation="C", n=5, k=2, expected_value=10), "PASS",
+    ),
+])
+def test_real_retrieval_validator_and_sympy_across_both_volumes(
+    monkeypatch, lesson_id, task, answer, verification, expected_status,
+):
+    syllabus = ingest.load_syllabus(ingest.DEFAULT_SYLLABUS_PATH)[lesson_id]
+    texts = [objective.text for objective in syllabus.objectives]
+    profile = graph.ClassroomProfile(
+        duration_min=45, class_size=40, support_pct=30, standard_pct=50, extension_pct=20,
+    )
+    context = retrieval.retrieve_context(lesson_id, profile)
+    source = context.current_lesson_chunks[0].chunk_id
+    spec = graph.CurriculumSpec(
+        lesson_id=lesson_id, title=syllabus.title, duration_min=45, buffer_min=5,
+        time_allocation={"practice": 40},
+    )
+    tiers = [
+        TierTask(tier=tier, task=task, answer=answer, source_chunk_ids=[source], verification=verification)
+        for tier in ("support", "standard", "extension")
+    ]
+    draft = LessonPlan(
+        id="draft", lesson_id=lesson_id, title=syllabus.title, source="SGK Toán 10", profile=profile,
+        objectives=texts, worksheet=[task], answer=answer, source_chunk_ids=[source],
+        activities=[Activity(
+            id="practice", phase="Luyện tập", title="Nhiệm vụ chung", minutes=40, shared_core=task,
+            objective_ids=[objective.id for objective in syllabus.objectives], source_chunk_ids=[source], tiers=tiers,
+        )],
+    )
+    install_mocks(monkeypatch, [spec, draft, audited()], None)
+    state = GraphState(
+        request=RoutingRequest(mode="create", lesson_id=lesson_id, objectives=texts), profile=profile,
+    )
+
+    result = graph.run_graph(state)
+
+    assert result.status == "VERIFIED", result.hard_issues
+    assert result.plan.lesson_id == lesson_id
+    assert source in result.retrieved_context_ids
+    assert [item.status for item in result.math_results] == [expected_status] * 3
 
 
 def test_classroom_change_retrieves_again_and_creates_new_version(monkeypatch, workflow_inputs):

@@ -9,7 +9,7 @@ from unicodedata import normalize
 from pydantic import ValidationError
 
 from .math_verifier import check_tier_spec_consistency, verify_plan_math
-from .schemas import CurriculumSpec, Issue, LessonPlan, RetrievedContext
+from .schemas import CurriculumSpec, Issue, LessonPlan, MathVerificationResult, RetrievedContext
 
 _CHUNK_LESSON_RE = re.compile(
     r"^T[12]_(?:(B\d{2})_[A-Z0-9_]+|(C\d{2}_REV)(?:_[A-Z0-9_]+|\d+[A-Z0-9_]*))$"
@@ -641,7 +641,7 @@ def _validate_scope_keywords(plan: LessonPlan, spec: CurriculumSpec | None = Non
     return issues
 
 
-def _validate_math(plan: LessonPlan) -> list[Issue]:
+def _validate_math(plan: LessonPlan, results: list[MathVerificationResult]) -> list[Issue]:
     """Group 7: Verify tier math specifications via SymPy and check task-vs-spec consistency."""
     issues: list[Issue] = []
     tier_slots = [
@@ -649,10 +649,6 @@ def _validate_math(plan: LessonPlan) -> list[Issue]:
         for i, act in enumerate(plan.activities)
         for j, tier in enumerate(act.tiers)
     ]
-    if not tier_slots:
-        return issues
-
-    results = verify_plan_math(plan)
     for (i, j, act, tier), res in zip(tier_slots, results, strict=True):
         verif_path = f"activities[{i}].tiers[{j}].verification"
         if res.status == "FAIL":
@@ -716,6 +712,16 @@ def run_validators(
     context: RetrievedContext | None = None,
 ) -> list[Issue]:
     """Run hard validators (schema, time, profile, objective, citation, scope, math)."""
+    issues, _ = run_validators_with_math(plan, spec, context)
+    return issues
+
+
+def run_validators_with_math(
+    plan: LessonPlan,
+    spec: CurriculumSpec | None = None,
+    context: RetrievedContext | None = None,
+) -> tuple[list[Issue], list[MathVerificationResult]]:
+    """Return validator findings and the same SymPy results used to derive them."""
     issues: list[Issue] = []
     issues.extend(_validate_schema_structure(plan))
     issues.extend(_validate_time(plan, spec))
@@ -723,5 +729,6 @@ def run_validators(
     issues.extend(_validate_objectives(plan, spec))
     issues.extend(_validate_citations(plan, spec, context))
     issues.extend(_validate_scope_keywords(plan, spec))
-    issues.extend(_validate_math(plan))
-    return issues
+    math_results = verify_plan_math(plan)
+    issues.extend(_validate_math(plan, math_results))
+    return issues, math_results

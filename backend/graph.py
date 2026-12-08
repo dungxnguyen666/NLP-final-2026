@@ -49,6 +49,10 @@ class _Runtime(TypedDict):
     llm: StructuredLLMClient
 
 
+class _MissingObjectives(ValueError):
+    """The lesson needs objectives supplied by the teacher before drafting."""
+
+
 def run_graph(state: GraphState) -> GraphState:
     """Run the lesson workflow with one client and keep its reviewed snapshots."""
     started = perf_counter()
@@ -102,6 +106,14 @@ def _rank(snapshot: VersionSnapshot) -> tuple[bool, int, float, int]:
 
 def _failure(stage: str, error: Exception) -> Issue:
     logger.warning("Lesson workflow %s failed (%s)", stage, type(error).__name__)
+    if isinstance(error, _MissingObjectives):
+        return Issue(
+            code="OBJECTIVES_REQUIRED",
+            severity="critical",
+            field_path="objectives",
+            evidence="Đề cương chưa có mục tiêu cho bài đã chọn.",
+            suggestion="Nhập mục tiêu bài học đã xác nhận rồi tạo giáo án.",
+        )
     return Issue(
         code=f"WORKFLOW_{stage}",
         severity="critical",
@@ -116,8 +128,12 @@ def _syllabus_spec(state: GraphState, llm: StructuredLLMClient) -> CurriculumSpe
     context = state.context
     assert context is not None
     syllabus = load_syllabus(DEFAULT_SYLLABUS_PATH)[context.lesson_id]
-    if state.request.objectives is None:
+    if not state.request.objectives:
         objectives = [objective for objective in syllabus.objectives if objective.status == "confirmed"]
+        if not objectives:
+            objectives = [objective for objective in syllabus.objectives if objective.status == "reviewed"]
+        if not objectives:
+            objectives = list(syllabus.objectives)
     else:
         by_text = {objective.text: objective for objective in syllabus.objectives}
         objectives = []
@@ -126,6 +142,8 @@ def _syllabus_spec(state: GraphState, llm: StructuredLLMClient) -> CurriculumSpe
             if objective is None:
                 objective = SyllabusObjective(id=f"{context.lesson_id}_CUSTOM_{index}", text=text, status="confirmed")
             objectives.append(objective.model_copy(update={"status": "confirmed"}))
+    if not objectives:
+        raise _MissingObjectives
     spec = curriculum.build_curriculum_spec(context, state.profile, objectives, llm=llm)
     return spec.model_copy(update={
         "title": syllabus.title,
@@ -157,10 +175,10 @@ def _prepare(state: GraphState, llm: StructuredLLMClient) -> GraphState:
 
     spec = state.spec
     requested_objectives = state.request.objectives
-    if requested_objectives is not None:
-        requested_objectives = list(dict.fromkeys(requested_objectives))
+    requested_objectives = list(dict.fromkeys(requested_objectives)) if requested_objectives else None
     if (
-        spec is None or spec.lesson_id != lesson_id or spec.duration_min != profile.duration_min or profile_changed
+        spec is None or not spec.confirmed_objectives or spec.lesson_id != lesson_id
+        or spec.duration_min != profile.duration_min or profile_changed
         or (requested_objectives is not None and requested_objectives != [
             objective.text for objective in spec.confirmed_objectives
         ])
@@ -170,7 +188,7 @@ def _prepare(state: GraphState, llm: StructuredLLMClient) -> GraphState:
 
     plan = state.plan
     if (
-        plan is None or plan.lesson_id != lesson_id or plan.profile != profile
+        plan is None or not plan.objectives or plan.lesson_id != lesson_id or plan.profile != profile
         or (requested_objectives is not None and requested_objectives != plan.objectives)
     ):
         draft = designer.draft_lesson_plan(spec, context, profile, llm=llm)
@@ -199,7 +217,7 @@ def _review(flow: _Flow, llm: StructuredLLMClient) -> _Flow:
     assert plan is not None and spec is not None and context is not None
     failure = None
     try:
-        hard_issues = validators.run_validators(plan, spec, context)
+        hard_issues, math_results = validators.run_validators_with_math(plan, spec, context)
     except NotImplementedError:
         failure = Issue(
             code="VALIDATOR_UNAVAILABLE", severity="critical",
@@ -207,10 +225,11 @@ def _review(flow: _Flow, llm: StructuredLLMClient) -> _Flow:
             suggestion="Tích hợp Validator của TV3 rồi kiểm định lại giáo án.",
         )
         hard_issues = [failure]
+        math_results = []
     review = critic.review_lesson_plan(plan, spec, context, hard_issues, llm=llm)
     changed, diff = _diff(flow["parent"], plan)
     snapshot = VersionSnapshot(
-        version=plan.version, plan=plan, hard_issues=hard_issues, review=review,
+        version=plan.version, plan=plan, hard_issues=hard_issues, math_results=math_results, review=review,
         patched_activity_ids=changed, diff_summary=diff,
     )
     return {**flow, "state": state.model_copy(update={"history": [*state.history, snapshot]}), "failure": failure}
@@ -243,10 +262,12 @@ def _finish(flow: _Flow) -> _Flow:
     if best is None:
         plan = state.plan
         issues = [failure] if failure else []
+        math_results = []
         review = None
         status = "FAILED"
     else:
         plan, issues, review = best.plan, best.hard_issues, best.review
+        math_results = best.math_results
         assert review is not None
         status = "NEEDS_REVIEW" if _blocked(issues, review) else "VERIFIED"
 
@@ -258,12 +279,16 @@ def _finish(flow: _Flow) -> _Flow:
             if failure is not None:
                 findings.append(failure)
             warnings.extend(f"{issue.code}: {issue.evidence} {issue.suggestion}" for issue in findings)
+        if state.spec and any(obj.status != "confirmed" for obj in state.spec.confirmed_objectives):
+            warnings.append("Đang dùng mục tiêu tạm từ đề cương. Giáo viên cần xác nhận mục tiêu trước khi dùng giáo án.")
+            if status == "VERIFIED":
+                status = "NEEDS_REVIEW"
         plan = plan.model_copy(update={
             "review_status": "VERIFIED" if status == "VERIFIED" else "NEEDS_REVIEW",
             "warnings": list(dict.fromkeys(warnings)),
         }, deep=True)
     return {**flow, "state": state.model_copy(update={
-        "plan": plan, "hard_issues": issues, "review": review, "status": status,
+        "plan": plan, "hard_issues": issues, "math_results": math_results, "review": review, "status": status,
     })}
 
 
