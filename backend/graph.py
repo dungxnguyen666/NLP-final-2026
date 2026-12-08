@@ -1,24 +1,315 @@
-"""Workflow orchestration, reviewed version selection (TV2 interface), and B16 demo."""
+"""Lesson generation, review and repair workflow, and the B16 demo."""
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
+from contextlib import closing
+from functools import lru_cache
+from time import perf_counter
+from typing import TypedDict
 from uuid import uuid4
 
-from .schemas import Activity, ClassroomProfile, GraphState, LessonPlan, VersionSnapshot
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+
+from . import validators
+from .agents import critic, curriculum, designer
+from .agents._shared import scope_context
+from .llm_client import LLMError, StructuredLLMClient, get_llm_client
+from .patching import merge_allowed_fields
+from .schemas import (
+    Activity,
+    ClassroomProfile,
+    CurriculumSpec,
+    GraphState,
+    Issue,
+    LessonPlan,
+    ReviewResult,
+    RunMetadata,
+    SyllabusObjective,
+    TokenUsage,
+    VersionSnapshot,
+)
 
 LESSON_TITLE = "Hàm số bậc hai"
 LESSON_SOURCE = "Toán 10 · Kết nối tri thức · Tập 2 · Chương VI · Bài 16"
+MAX_REPAIR_ATTEMPTS = 2
+logger = logging.getLogger(__name__)
+WORKFLOW_ERRORS = (ValueError, KeyError, OSError, RuntimeError)
+
+
+class _Flow(TypedDict):
+    state: GraphState
+    parent: LessonPlan | None
+    failure: Issue | None
+
+
+class _Runtime(TypedDict):
+    llm: StructuredLLMClient
 
 
 def run_graph(state: GraphState) -> GraphState:
-    """Execute the end-to-end Multi-Agent + Validator + Surgical Patch state machine."""
-    raise NotImplementedError("TV2 (feat/agents-graph) implements run_graph.")
+    """Run the lesson workflow with one client and keep its reviewed snapshots."""
+    started = perf_counter()
+    initial = state.model_copy(update={
+        "history": [], "attempt": 0, "status": "RUNNING",
+        "hard_issues": [], "math_results": [], "review": None, "token_usage": TokenUsage(),
+    })
+    try:
+        client = get_llm_client()
+    except LLMError as error:
+        return _finish({"state": initial, "parent": None, "failure": _failure("LLM", error)})["state"]
+
+    with closing(client):
+        result = _workflow().invoke(
+            {"state": initial, "parent": None, "failure": None},
+            context={"llm": client},
+        )["state"]
+        usage = getattr(client, "token_usage", TokenUsage())
+        settings = getattr(client, "settings", None)
+    metadata = (state.metadata or RunMetadata(run_id=uuid4().hex)).model_copy(update={
+        "model": getattr(settings, "model", "") or (state.metadata.model if state.metadata else ""),
+        "latency_ms": round((perf_counter() - started) * 1000),
+        "token_usage": usage,
+    })
+    return result.model_copy(update={"metadata": metadata, "token_usage": usage})
 
 
 def choose_reviewed_version(versions: Sequence[VersionSnapshot]) -> VersionSnapshot:
     """Select the best reviewed snapshot (no hard/critical -> fewest major -> higher quality)."""
-    raise NotImplementedError("TV2 (feat/agents-graph) implements choose_reviewed_version.")
+    reviewed = [snapshot for snapshot in versions if snapshot.review is not None]
+    if not reviewed:
+        raise ValueError("At least one reviewed version is required.")
+    return min(reviewed, key=_rank)
+
+
+def _blocked(hard_issues: Sequence[Issue], review: ReviewResult) -> bool:
+    return review.blocking_count > 0 or any(
+        issue.severity == "critical" for issue in (*hard_issues, *review.issues)
+    )
+
+
+def _rank(snapshot: VersionSnapshot) -> tuple[bool, int, float, int]:
+    review = snapshot.review
+    assert review is not None
+    major = {
+        (issue.code, issue.activity_id, issue.field_path)
+        for issue in (*snapshot.hard_issues, *review.issues) if issue.severity == "major"
+    }
+    return _blocked(snapshot.hard_issues, review), len(major), -review.quality_score, -snapshot.version
+
+
+def _failure(stage: str, error: Exception) -> Issue:
+    logger.warning("Lesson workflow %s failed (%s)", stage, type(error).__name__)
+    return Issue(
+        code=f"WORKFLOW_{stage}",
+        severity="critical",
+        evidence=f"Không hoàn tất được bước {stage}.",
+        suggestion="Kiểm tra cấu hình hoặc chạy lại. Nếu có bản đã đánh giá, dùng bản đó để rà soát.",
+    )
+
+
+def _syllabus_spec(state: GraphState, llm: StructuredLLMClient) -> CurriculumSpec:
+    from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
+
+    context = state.context
+    assert context is not None
+    syllabus = load_syllabus(DEFAULT_SYLLABUS_PATH)[context.lesson_id]
+    if state.request.objectives is None:
+        objectives = [objective for objective in syllabus.objectives if objective.status == "confirmed"]
+    else:
+        by_text = {objective.text: objective for objective in syllabus.objectives}
+        objectives = []
+        for index, text in enumerate(dict.fromkeys(state.request.objectives), start=1):
+            objective = by_text.get(text)
+            if objective is None:
+                objective = SyllabusObjective(id=f"{context.lesson_id}_CUSTOM_{index}", text=text, status="confirmed")
+            objectives.append(objective.model_copy(update={"status": "confirmed"}))
+    spec = curriculum.build_curriculum_spec(context, state.profile, objectives, llm=llm)
+    return spec.model_copy(update={
+        "title": syllabus.title,
+        "forbidden_concepts": list(dict.fromkeys([*syllabus.forbidden_future_concepts, *spec.forbidden_concepts])),
+    })
+
+
+def _prepare(state: GraphState, llm: StructuredLLMClient) -> GraphState:
+    from .retrieval import retrieve_context
+
+    profile = state.request.profile or state.profile
+    profile_changed = profile != state.profile or (state.plan is not None and profile != state.plan.profile)
+    lesson_id = state.request.lesson_id
+    if lesson_id is None and state.context is not None:
+        lesson_id = state.context.lesson_id
+    if lesson_id is None and state.spec is not None:
+        lesson_id = state.spec.lesson_id
+    if lesson_id is None and state.plan is not None:
+        lesson_id = state.plan.lesson_id
+    if lesson_id is None:
+        raise ValueError("A lesson ID is required to generate a plan.")
+    context = state.context
+    if context is None or context.lesson_id != lesson_id or profile_changed:
+        context = retrieve_context(lesson_id, profile)
+    context = scope_context(context)
+    state = state.model_copy(update={
+        "context": context, "profile": profile, "retrieved_context_ids": sorted(context.all_chunk_ids()),
+    })
+
+    spec = state.spec
+    requested_objectives = state.request.objectives
+    if requested_objectives is not None:
+        requested_objectives = list(dict.fromkeys(requested_objectives))
+    if (
+        spec is None or spec.lesson_id != lesson_id or spec.duration_min != profile.duration_min or profile_changed
+        or (requested_objectives is not None and requested_objectives != [
+            objective.text for objective in spec.confirmed_objectives
+        ])
+    ):
+        spec = _syllabus_spec(state, llm)
+    spec = spec.model_copy(update={"allowed_chunk_ids": sorted(set(spec.allowed_chunk_ids) & context.all_chunk_ids())})
+
+    plan = state.plan
+    if (
+        plan is None or plan.lesson_id != lesson_id or plan.profile != profile
+        or (requested_objectives is not None and requested_objectives != plan.objectives)
+    ):
+        draft = designer.draft_lesson_plan(spec, context, profile, llm=llm)
+        if plan is not None:
+            draft = draft.model_copy(update={"version": plan.version + 1, "parent_id": plan.id})
+        plan = draft
+    return state.model_copy(update={"spec": spec, "plan": plan})
+
+
+def _diff(parent: LessonPlan | None, plan: LessonPlan) -> tuple[list[str], list[str]]:
+    if parent is None:
+        return [], []
+    old = {activity.id: activity for activity in parent.activities}
+    new = {activity.id: activity for activity in plan.activities}
+    changed = [target for target in dict.fromkeys([*old, *new]) if old.get(target) != new.get(target)]
+    summary = [f"Hoạt động {target}: đã thay đổi" for target in changed]
+    before = parent.model_dump(exclude={"activities", "id", "parent_id", "review_status", "version", "warnings"})
+    after = plan.model_dump(include=set(before))
+    summary.extend(f"Giáo án: cập nhật {field}" for field, value in before.items() if value != after[field])
+    return changed, summary
+
+
+def _review(flow: _Flow, llm: StructuredLLMClient) -> _Flow:
+    state = flow["state"]
+    plan, spec, context = state.plan, state.spec, state.context
+    assert plan is not None and spec is not None and context is not None
+    failure = None
+    try:
+        hard_issues = validators.run_validators(plan, spec, context)
+    except NotImplementedError:
+        failure = Issue(
+            code="VALIDATOR_UNAVAILABLE", severity="critical",
+            evidence="Chưa có bộ Validator để chạy các kiểm định bắt buộc.",
+            suggestion="Tích hợp Validator của TV3 rồi kiểm định lại giáo án.",
+        )
+        hard_issues = [failure]
+    review = critic.review_lesson_plan(plan, spec, context, hard_issues, llm=llm)
+    changed, diff = _diff(flow["parent"], plan)
+    snapshot = VersionSnapshot(
+        version=plan.version, plan=plan, hard_issues=hard_issues, review=review,
+        patched_activity_ids=changed, diff_summary=diff,
+    )
+    return {**flow, "state": state.model_copy(update={"history": [*state.history, snapshot]}), "failure": failure}
+
+
+def _repair(flow: _Flow, llm: StructuredLLMClient) -> _Flow:
+    state = flow["state"]
+    last = state.history[-1]
+    plan, review, spec, context = last.plan, last.review, state.spec, state.context
+    assert review is not None and spec is not None and context is not None
+    state = state.model_copy(update={"attempt": state.attempt + 1})
+    try:
+        patch = designer.patch_lesson_plan(plan, review, last.hard_issues, llm=llm)
+        if patch.requires_replan:
+            candidate = designer.redraft_lesson_plan(spec, context, state.profile, [
+                *last.hard_issues, *review.issues,
+            ], llm=llm).model_copy(update={"version": plan.version + 1, "parent_id": plan.id})
+        else:
+            candidate = merge_allowed_fields(plan, patch)
+            if candidate is plan:
+                raise ValueError("Patch did not change the plan.")
+    except WORKFLOW_ERRORS as error:
+        return {**flow, "state": state, "failure": _failure("PATCH", error)}
+    return {"state": state.model_copy(update={"plan": candidate}), "parent": plan, "failure": None}
+
+
+def _finish(flow: _Flow) -> _Flow:
+    state, failure = flow["state"], flow["failure"]
+    best = choose_reviewed_version(state.history) if state.history else None
+    if best is None:
+        plan = state.plan
+        issues = [failure] if failure else []
+        review = None
+        status = "FAILED"
+    else:
+        plan, issues, review = best.plan, best.hard_issues, best.review
+        assert review is not None
+        status = "NEEDS_REVIEW" if _blocked(issues, review) else "VERIFIED"
+
+    if plan is not None:
+        warnings = list(plan.warnings)
+        if status != "VERIFIED":
+            warnings.append("Giáo án chưa qua đầy đủ kiểm định và cần giáo viên rà soát.")
+            findings = [*issues, *(review.issues if review else [])]
+            if failure is not None:
+                findings.append(failure)
+            warnings.extend(f"{issue.code}: {issue.evidence} {issue.suggestion}" for issue in findings)
+        plan = plan.model_copy(update={
+            "review_status": "VERIFIED" if status == "VERIFIED" else "NEEDS_REVIEW",
+            "warnings": list(dict.fromkeys(warnings)),
+        }, deep=True)
+    return {**flow, "state": state.model_copy(update={
+        "plan": plan, "hard_issues": issues, "review": review, "status": status,
+    })}
+
+
+@lru_cache(maxsize=1)
+def _workflow():
+    def prepare(flow: _Flow, runtime: Runtime[_Runtime]) -> _Flow:
+        try:
+            previous = flow["state"].plan
+            prepared = _prepare(flow["state"], runtime.context["llm"])
+            assert prepared.plan is not None
+            parent = previous if previous is not None and prepared.plan.id != previous.id else None
+            return {**flow, "state": prepared, "parent": parent}
+        except WORKFLOW_ERRORS as error:
+            return {**flow, "failure": _failure("DRAFT", error)}
+
+    def review(flow: _Flow, runtime: Runtime[_Runtime]) -> _Flow:
+        try:
+            return _review(flow, runtime.context["llm"])
+        except WORKFLOW_ERRORS as error:
+            return {**flow, "failure": _failure("REVIEW", error)}
+
+    def repair(flow: _Flow, runtime: Runtime[_Runtime]) -> _Flow:
+        return _repair(flow, runtime.context["llm"])
+
+    def after_review(flow: _Flow) -> str:
+        state = flow["state"]
+        if flow["failure"] is not None or state.attempt >= MAX_REPAIR_ATTEMPTS:
+            return "finish"
+        last = state.history[-1]
+        assert last.review is not None
+        return "repair" if _blocked(last.hard_issues, last.review) else "finish"
+
+    def after_draft(flow: _Flow) -> str:
+        return "review" if flow["failure"] is None else "finish"
+
+    graph = StateGraph(_Flow, context_schema=_Runtime)
+    graph.add_node("prepare", prepare)
+    graph.add_node("review", review)
+    graph.add_node("repair", repair)
+    graph.add_node("finish", _finish)
+    graph.add_edge(START, "prepare")
+    graph.add_conditional_edges("prepare", after_draft, ["review", "finish"])
+    graph.add_conditional_edges("review", after_review, ["repair", "finish"])
+    graph.add_conditional_edges("repair", after_draft, ["review", "finish"])
+    graph.add_edge("finish", END)
+    return graph.compile()
 
 
 def build_demo_plan(profile: ClassroomProfile, *, sample: bool = False) -> LessonPlan:

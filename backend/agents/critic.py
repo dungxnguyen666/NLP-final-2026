@@ -63,5 +63,5 @@ def review_lesson_plan(
     return review.model_copy(update={
         "issues": issues,
         "blocking_count": blocking_count,
-        "passed": review.passed and blocking_count == 0,
+        "passed": blocking_count == 0,
     })

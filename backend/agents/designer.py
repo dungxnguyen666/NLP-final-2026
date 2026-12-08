@@ -7,9 +7,9 @@ from collections.abc import Sequence
 from uuid import uuid4
 
 from ..llm_client import StructuredLLMClient
+from ..patching import PATCHABLE_ACTIVITY_FIELDS
 from ..schemas import (
     SCHEMA_VERSION,
-    ActivityPatch,
     ClassroomProfile,
     CurriculumSpec,
     Issue,
@@ -30,6 +30,7 @@ extension với câu hỏi sâu hơn trong phạm vi. Các nhóm làm song song,
 Ghi cách tổ chức, sản phẩm dự kiến, phiếu học sinh và đáp án riêng dành cho giáo viên.
 Với bài toán thuộc dạng kiểm chứng được, cung cấp verification phù hợp với đề và đáp án.
 Tuân thủ ngân sách thời gian, thiết bị và khái niệm bị giới hạn. Chỉ trích source_chunk_ids được cấp.
+Nếu có repair_issues, soạn lại toàn giáo án để xử lý các lỗi này trong cùng phạm vi và mục tiêu đã khóa.
 """.strip()
 
 PATCH_PROMPT = """
@@ -40,9 +41,6 @@ Khi trường là tiers, giữ đầy đủ các tầng và mọi nội dung kh�
 Chỉ sửa pivot_rules khi allow_pivot_rules là true. Không đổi mục tiêu, hồ sơ lớp hoặc nguồn ngoài phạm vi.
 Nếu phải thiết kế lại toàn cục, trả requires_replan=true, lý do và không kèm bản sửa.
 """.strip()
-
-PATCH_FIELDS = ActivityPatch.model_fields.keys() - {"activity_id"}
-
 
 def _changes_within(before, after, allowed: set[tuple[str, ...]]) -> bool:
     if before == after or () in allowed:
@@ -70,6 +68,29 @@ def draft_lesson_plan(
     llm: StructuredLLMClient | None = None,
 ) -> LessonPlan:
     """Generate a Shared Core + Tiered Scaffolding (A/B/C) LessonPlan from CurriculumSpec."""
+    return _draft(spec, context, profile, llm=llm)
+
+
+def redraft_lesson_plan(
+    spec: CurriculumSpec,
+    context: RetrievedContext,
+    profile: ClassroomProfile,
+    issues: Sequence[Issue],
+    *,
+    llm: StructuredLLMClient,
+) -> LessonPlan:
+    """Generate a fresh design with feedback from the previous review."""
+    return _draft(spec, context, profile, llm=llm, repair_issues=issues)
+
+
+def _draft(
+    spec: CurriculumSpec,
+    context: RetrievedContext,
+    profile: ClassroomProfile,
+    *,
+    llm: StructuredLLMClient | None,
+    repair_issues: Sequence[Issue] = (),
+) -> LessonPlan:
     if spec.lesson_id != context.lesson_id or spec.duration_min != profile.duration_min:
         raise ValueError("Curriculum spec must match the lesson and classroom duration.")
 
@@ -83,6 +104,7 @@ def draft_lesson_plan(
             "spec": spec.model_dump(mode="json"),
             "context": context.model_dump(mode="json"),
             "profile": profile.model_dump(mode="json"),
+            "repair_issues": [issue.model_dump(mode="json") for issue in repair_issues],
         },
         schema=LessonPlan,
         operation="lesson_draft",
@@ -131,8 +153,11 @@ def patch_lesson_plan(
             continue
         field_path = re.sub(r"^activities\[\d+\]\.", "", issue.field_path)
         path = tuple(re.sub(r"\[(\d+)\]", r".\1", field_path).split("."))
-        if path[0] in PATCH_FIELDS:
+        if path[0] in PATCHABLE_ACTIVITY_FIELDS:
             allowed_fields.setdefault(issue.activity_id, set()).add(path)
+
+    if not allowed_fields and not allow_pivot_rules:
+        return PlanPatch(requires_replan=True, reason="Các lỗi không có trường được phép sửa cục bộ.")
 
     patch = complete(
         llm,

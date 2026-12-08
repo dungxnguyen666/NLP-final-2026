@@ -92,6 +92,13 @@ def _profile_b() -> ClassroomProfile:
     )
 
 
+def _practice_hint_patch(plan: LessonPlan, hint: str) -> PlanPatch:
+    practice = next(activity for activity in plan.activities if activity.id == "practice")
+    support, *other_tiers = practice.tiers
+    updated_support = support.model_copy(update={"hints": [*support.hints, hint]})
+    return PlanPatch(patches=[ActivityPatch(activity_id="practice", tiers=[updated_support, *other_tiers])])
+
+
 def _make_judge_output(score_override: dict[str, int] | None = None, *, oos: bool = False) -> LLMJudgeOutput:
     ov = score_override or {}
     return LLMJudgeOutput(
@@ -177,26 +184,13 @@ def test_b1_b2_b3_b4_b5_execution_and_scope_behavior():
     assert [t.agent_name for t in b4_res.agent_traces] == ["curriculum", "designer_draft"]
 
     # B5: Full V4 with surgical patch + mandatory final re-review
-    b5_llm = MockLLMClient(
-        queued_responses=[
-            None,  # unused placeholder? No, MockLLMClient pops left sequentially:
-        ][1:]
-    )
     # Build explicit sequence: Curriculum -> Designer -> Critic(fail) -> Patch -> Critic(pass)
     b5_llm = MockLLMClient(
         queued_responses=[
             MockLLMClient()._default_for_schema(CurriculumSpec),
             _load_fixture_plan(),
             json.loads((FIXTURES_DIR / "mock_review_result.json").read_text(encoding="utf-8")),
-            PlanPatch(
-                patches=[
-                    ActivityPatch(
-                        activity_id="practice",
-                        description="Bổ sung ví dụ mẫu đổi dấu -(-4) = 4 cho nhóm Hỗ trợ.",
-                    )
-                ],
-                reason="Khắc phục lỗi gợi ý dấu.",
-            ),
+            _practice_hint_patch(_load_fixture_plan(), "Bổ sung ví dụ mẫu đổi dấu -(-4) = 4 cho nhóm Hỗ trợ."),
             passing_review,
         ]
     )
@@ -208,7 +202,7 @@ def test_b1_b2_b3_b4_b5_execution_and_scope_behavior():
     assert b5_res.versions[-1].review is not None
     assert b5_res.versions[-1].patched_activity_ids == ["practice"]
     assert b5_res.plan is not None
-    assert "đổi dấu -(-4) = 4" in b5_res.plan.activities[2].description
+    assert any("đổi dấu -(-4) = 4" in hint for hint in b5_res.plan.activities[2].tiers[0].hints)
 
 
 def test_b5_marks_needs_review_when_blocking_issues_persist_after_max_attempts():
@@ -224,9 +218,9 @@ def test_b5_marks_needs_review_when_blocking_issues_persist_after_max_attempts()
             MockLLMClient()._default_for_schema(CurriculumSpec),
             _load_fixture_plan(),
             failing_review,  # v0 critic
-            PlanPatch(patches=[ActivityPatch(activity_id="practice", description="Sửa lần 1")], reason="r1"),
+            _practice_hint_patch(_load_fixture_plan(), "Sửa lần 1"),
             failing_review,  # v1 critic
-            PlanPatch(patches=[ActivityPatch(activity_id="practice", description="Sửa lần 2")], reason="r2"),
+            _practice_hint_patch(_load_fixture_plan(), "Sửa lần 2"),
             failing_review,  # v2 critic (mandatory final validation & critic!)
         ]
     )
@@ -284,7 +278,7 @@ def test_compare_full_rewrite_vs_local_patch_measures_out_of_patch_mutation():
 
     local_llm = MockLLMClient(
         queued_responses=[
-            PlanPatch(patches=[ActivityPatch(activity_id="practice", description="Sửa cục bộ practice")], reason="fix"),
+            _practice_hint_patch(plan_v0, "Sửa cục bộ practice"),
             passing_review,
         ]
     )

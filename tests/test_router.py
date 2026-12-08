@@ -41,6 +41,15 @@ def test_global_changes_take_precedence_over_a_local_target(changed):
     assert decision.activity_id is None
 
 
+def test_free_chat_does_not_override_a_structured_profile_change():
+    request = RoutingRequest(
+        mode="free",
+        text="Giải thích đỉnh parabol ở phần luyện tập",
+        profile=sample.profile.model_copy(update={"class_size": 35}),
+    )
+    assert RequestRouter().route(request, sample).action == "replan"
+
+
 def test_explicit_target_validated_and_edit_without_plan_is_ambiguous():
     router = RequestRouter()
     request = RoutingRequest(mode="edit", activity_id="practice")

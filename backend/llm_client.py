@@ -8,12 +8,15 @@ import os
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Lock
 from time import perf_counter, sleep
 from typing import Protocol, TypeVar, runtime_checkable
 
 import httpx
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field, SecretStr, ValidationError
+
+from .schemas import TokenUsage
 
 logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -134,6 +137,8 @@ class LLMClient:
 
     def __init__(self, settings: LLMSettings, *, transport: httpx.BaseTransport | None = None):
         self.settings = settings
+        self._usage_lock = Lock()
+        self._token_usage = TokenUsage()
         self._http = httpx.Client(
             base_url=settings.base_url.rstrip("/") + "/",
             headers={"Authorization": f"Bearer {settings.api_key.get_secret_value()}"},
@@ -143,6 +148,11 @@ class LLMClient:
 
     def close(self) -> None:
         self._http.close()
+
+    @property
+    def token_usage(self) -> TokenUsage:
+        with self._usage_lock:
+            return self._token_usage.model_copy()
 
     def complete(
         self,
@@ -183,7 +193,10 @@ class LLMClient:
                             counts = _Usage.model_validate(payload.get("usage") or {})
                         except (AttributeError, ValidationError):
                             counts = _Usage()
-                        for field, count in counts.model_dump().items():
+                        token_counts = counts.model_dump()
+                        if counts.total_tokens is None and (counts.prompt_tokens is not None or counts.completion_tokens is not None):
+                            token_counts["total_tokens"] = (counts.prompt_tokens or 0) + (counts.completion_tokens or 0)
+                        for field, count in token_counts.items():
                             if count is not None:
                                 usage[field] = (usage[field] or 0) + count
                         choice = _ProviderResponse.model_validate(payload).choices[0]
@@ -217,6 +230,13 @@ class LLMClient:
                 delay = min(MAX_BACKOFF_SECONDS, 0.5 * (2 ** attempt))
                 sleep(max(delay, retry_after or 0))
         finally:
+            prompt_tokens = usage["prompt_tokens"] or 0
+            completion_tokens = usage["completion_tokens"] or 0
+            total_tokens = usage["total_tokens"] or 0
+            with self._usage_lock:
+                self._token_usage.prompt_tokens += prompt_tokens
+                self._token_usage.completion_tokens += completion_tokens
+                self._token_usage.total_tokens += total_tokens
             metrics = {
                 "operation": operation,
                 "model": self.settings.model,

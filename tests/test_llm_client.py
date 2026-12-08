@@ -48,7 +48,7 @@ def test_settings_read_env_file_with_process_precedence(tmp_path, monkeypatch):
 def test_retries_schema_and_rate_limit_and_logs_only_metadata(monkeypatch, caplog):
     replies = iter([
         httpx.Response(429, headers={"Retry-After": "2"}),
-        reply('{"score":"bad"}', usage={"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}),
+        reply('{"score":"bad"}', usage={"prompt_tokens": 11, "completion_tokens": 3}),
         reply('{"score":5}', usage={"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}),
     ])
     sleeps = []
@@ -67,6 +67,7 @@ def test_retries_schema_and_rate_limit_and_logs_only_metadata(monkeypatch, caplo
         transport=httpx.MockTransport(send),
     )) as client, caplog.at_level(logging.INFO, logger=module.__name__):
         assert complete(client).score == 5
+        assert client.token_usage.model_dump() == {"prompt_tokens": 22, "completion_tokens": 5, "total_tokens": 27}
 
     assert sleeps == [2, 1.0]
     record = json.loads(caplog.records[-1].getMessage().split(" ", 1)[1])
