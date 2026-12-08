@@ -1,0 +1,104 @@
+import json
+from contextlib import closing
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.api import app, sample
+from backend.llm_client import LLMClient, LLMSettings
+from backend.router import RequestRouter
+from backend.schemas import RoutingRequest
+
+
+@pytest.mark.parametrize("mode,text,action,activity_id", [
+    ("qa", "Soạn giáo án mới", "qa", None),
+    ("create", "Sửa bài cũ", "create", None),
+    ("free", "Hãy soạn giáo án cho bài 16", "create", None),
+    ("free", "Tại sao đỉnh của parabol nằm ở đó?", "qa", None),
+    ("free", "Thêm gợi ý ở phần luyện tập phân hóa", "edit_activity", "practice"),
+    ("edit", "Sửa hoạt động warmup", "edit_activity", "warmup"),
+    ("edit", "Đổi thời lượng tiết học lên 60 phút", "replan", None),
+    ("free", "Đổi lớp thành 35 học sinh", "replan", None),
+    ("edit", "Đổi sang bài 17 và bổ sung phần khởi động", "replan", None),
+    ("edit", "Đổi mục tiêu ở phần khởi động", "replan", None),
+    ("edit", "Sửa khởi động và luyện tập phân hóa", "clarify", None),
+])
+def test_deterministic_routing(mode, text, action, activity_id):
+    decision = RequestRouter().route(RoutingRequest(mode=mode, text=text), sample)
+    assert (decision.action, decision.activity_id) == (action, activity_id)
+
+
+@pytest.mark.parametrize("changed", [
+    {"lesson_id": "B17"},
+    {"objectives": ["Mục tiêu mới"]},
+    {"profile": sample.profile.model_copy(update={"duration_min": 60})},
+    {"profile": sample.profile.model_copy(update={"class_size": 35})},
+])
+def test_global_changes_take_precedence_over_a_local_target(changed):
+    decision = RequestRouter().route(RoutingRequest(mode="edit", activity_id="practice", **changed), sample)
+    assert decision.action == "replan"
+    assert decision.activity_id is None
+
+
+def test_explicit_target_validated_and_edit_without_plan_is_ambiguous():
+    router = RequestRouter()
+    request = RoutingRequest(mode="edit", activity_id="practice")
+    assert router.route(request, sample).action == "edit_activity"
+    assert router.route(request).action == "clarify"
+    assert router.route(RoutingRequest(mode="edit", activity_id="unknown"), sample).action == "clarify"
+    assert router.route(RoutingRequest(mode="edit", activity_id="practice", profile=sample.profile), sample).action == "edit_activity"
+
+
+def test_llm_only_classifies_free_chat_and_its_target_is_validated():
+    replies = iter(["not-in-plan", "practice"])
+    calls = []
+
+    def send(request):
+        calls.append(request)
+        data = json.loads(request.content)
+        supplied = json.loads(data["messages"][1]["content"])
+        assert supplied["activities"][2]["id"] == "practice"
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps({
+                "action": "edit_activity", "activity_id": next(replies),
+            })}}],
+        })
+
+    with closing(LLMClient(
+        LLMSettings(model="fake", api_key="key"), transport=httpx.MockTransport(send),
+    )) as llm:
+        router = RequestRouter(llm)
+        assert router.route(RoutingRequest(mode="qa", text="Soạn giáo án")).action == "qa"
+        assert router.route(RoutingRequest(text="Hãy soạn giáo án"), sample).action == "create"
+        assert not calls
+        assert router.route(RoutingRequest(text="Cho tôi bản khác"), sample).action == "clarify"
+        assert router.route(RoutingRequest(text="Có thể trực quan hơn không?"), sample).activity_id == "practice"
+        assert len(calls) == 2
+
+
+def test_unavailable_llm_leaves_ambiguous_requests_safe():
+    with closing(LLMClient(
+        LLMSettings(model="fake", api_key="key", max_retries=0),
+        transport=httpx.MockTransport(lambda _: httpx.Response(503)),
+    )) as llm:
+        decision = RequestRouter(llm).route(RoutingRequest(text="Có thể trực quan hơn không?"), sample)
+    assert decision.action == "clarify"
+    assert decision.activity_id is None
+
+
+def test_api_route_respects_session_and_keeps_existing_demo_flows(monkeypatch):
+    monkeypatch.setattr(LLMSettings, "from_env", classmethod(lambda cls: None))
+    with TestClient(app) as owner, TestClient(app) as other:
+        created = owner.post("/api/plans", json=sample.profile.model_dump())
+        assert created.status_code == 201
+        plan_id = created.json()["id"]
+        payload = {"mode": "edit", "plan_id": plan_id, "text": "Thêm gợi ý ở phần luyện tập phân hóa"}
+        assert owner.post("/api/route", json=payload).json()["activity_id"] == "practice"
+        assert other.post("/api/route", json=payload).status_code == 404
+        assert other.post("/api/route", json={**payload, "mode": "qa"}).json()["action"] == "qa"
+        assert owner.post("/api/route", json={**payload, "activity_id": "practice", "lesson_id": "B17"}).json()["action"] == "replan"
+        revised = owner.patch(f"/api/plans/{plan_id}/activities/practice", json={"description": "Hoạt động mới"})
+        assert revised.status_code == 200
+        assert revised.json()["activities"][2]["description"] == "Hoạt động mới"
+        assert owner.post("/api/qa", json={"text": "Đỉnh parabol"}).status_code == 200

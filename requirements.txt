@@ -1,6 +1,10 @@
 # Core web, validation & HTTP (shared across branches; compatible with origin/khanh)
 fastapi==0.165.2
 uvicorn==0.54.0
+<<<<<<< HEAD
+httpx==0.28.1
+python-dotenv==1.2.4
+=======
 pydantic==2.14.4
 httpx==0.28.1
 python-dotenv==1.2.4
@@ -21,3 +25,4 @@ pytest==9.2.0
 
 # Note: Optional heavy local embedding models (e.g., sentence-transformers / torch)
 # are installed separately by TV1 if running local CPU embeddings instead of an API.
+>>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e

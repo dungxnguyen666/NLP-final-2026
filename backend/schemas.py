@@ -1,5 +1,10 @@
 """Shared Pydantic v2 data contracts and workflow state (Step 0 baseline)."""
 
+<<<<<<< HEAD
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field, StringConstraints, model_validator
+=======
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -337,6 +342,7 @@ class MathVerificationResult(BaseModel):
 # ---------------------------------------------------------------------------
 # 3. Classroom Profile, Differentiated Tasks, Curriculum Spec & Lesson Plan
 # ---------------------------------------------------------------------------
+>>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
 
 
 class ClassroomProfile(BaseModel):
@@ -439,6 +445,7 @@ class LessonPlan(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     version: int = Field(default=0, ge=0)
     parent_id: str | None = None
+    lesson_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -507,7 +514,13 @@ class PlanPatch(BaseModel):
 
 class Question(BaseModel):
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+<<<<<<< HEAD
+
+
+Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+=======
     lesson_id: Identifier | None = None
+>>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
 
 
 class RoutingRequest(BaseModel):
@@ -516,9 +529,15 @@ class RoutingRequest(BaseModel):
     plan_id: Identifier | None = None
     activity_id: Identifier | None = None
     lesson_id: Identifier | None = None
+<<<<<<< HEAD
+    objectives: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=350)]] | None = Field(
+        default=None, max_length=20,
+    )
+=======
     objectives: list[
         Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=350)]
     ] | None = Field(default=None, max_length=20)
+>>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
     profile: ClassroomProfile | None = None
 
 
@@ -526,6 +545,8 @@ class RouteDecision(BaseModel):
     action: Literal["qa", "create", "edit_activity", "replan", "clarify"]
     activity_id: str | None = None
     message: str | None = None
+<<<<<<< HEAD
+=======
 
 
 class ChatCitation(BaseModel):
@@ -586,3 +607,4 @@ class GraphState(BaseModel):
     status: GraphStatus = "PENDING"
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     metadata: RunMetadata | None = None
+>>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e

@@ -103,6 +103,12 @@ npm.cmd --prefix frontend run dev
 
 Mở địa chỉ Vite in trong terminal (thường là `http://127.0.0.1:5173`). Vite chuyển tiếp các yêu cầu `/api` sang FastAPI để giao diện tự tải lại khi sửa mã React.
 
+### LLM client và phân luồng
+
+Để bật phân loại bằng LLM cho yêu cầu chat tự do, điền `LLM_API_KEY` và `LLM_MODEL` trong `.env` rồi khởi động lại backend. `LLM_BASE_URL` mặc định là `https://api.openai.com/v1`; có thể dùng URL gốc của API tương thích Chat Completions có JSON mode. Tùy chọn `LLM_TIMEOUT_SECONDS` và `LLM_MAX_RETRIES` mặc định là 20 giây mỗi lần gọi và 2 lần thử lại. Backend dùng luật định tuyến khi chưa cấu hình LLM. Khi chạy qua `python -m frontend.app`, xem bản ghi `llm_call` trong terminal.
+
+Thử `POST /api/route` tại `/docs` với một trong các chế độ `qa`, `create`, `edit`, `free`. Ví dụ `{"mode":"edit","plan_id":"sample","text":"Thêm gợi ý ở phần luyện tập phân hóa"}` trả về `edit_activity` với `activity_id` là `practice`. Thay đổi thiết lập cả tiết trả về `replan`. Endpoint phân luồng chỉ trả quyết định, còn các endpoint giáo án hiện vẫn chạy nội dung demo trong lúc nhóm hoàn thiện ba agent.
+
 ## Phân công theo nhánh
 
 | Thành viên | Nhánh dự kiến | Tệp phụ trách | Rà soát SGK |

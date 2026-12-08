@@ -1,6 +1,8 @@
 """Serve the React workspace and its same-origin JSON API."""
 
+import logging
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,13 +12,35 @@ from fastapi.staticfiles import StaticFiles
 
 from .exporter import export_markdown
 from .graph import build_demo_plan
+from .llm_client import LLMClient, LLMError, LLMSettings
 from .patching import edit_activity
 from .qa import answer_demo_question
-from .schemas import ActivityPatch, ClassroomProfile, LessonPlan, Question
+from .router import RequestRouter
+from .schemas import ActivityPatch, ClassroomProfile, LessonPlan, Question, RouteDecision, RoutingRequest
 from .storage import PlanHistory
 
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
-app = FastAPI(title="Soạn Toán")
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        settings = LLMSettings.from_env()
+    except LLMError as error:
+        logger.warning("Starting without LLM: %s", error.reason)
+        settings = None
+    client = LLMClient(settings) if settings else None
+    app.state.llm_client = client
+    app.state.request_router = RequestRouter(client)
+    try:
+        yield
+    finally:
+        if client:
+            client.close()
+
+
+app = FastAPI(title="Soạn Toán", lifespan=lifespan)
 app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets", check_dir=False), name="assets")
 
 history = PlanHistory()
@@ -93,3 +117,11 @@ def download_markdown(plan_id: str, request: Request):
 @app.post("/api/qa")
 def ask(question: Question):
     return answer_demo_question(question.text)
+
+
+@app.post("/api/route", response_model=RouteDecision)
+def route_request(payload: RoutingRequest, request: Request, response: Response):
+    plan = None
+    if payload.plan_id and payload.mode in ("edit", "free"):
+        plan = get_plan(session_id(request, response), payload.plan_id)
+    return request.app.state.request_router.route(payload, plan)
