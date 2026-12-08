@@ -135,3 +135,15 @@ Thử `POST /api/route` tại `/docs` với một trong các chế độ `qa`, `
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 ```
+
+## Đánh giá & Benchmark (TV5 — `feat/eval-ci`)
+
+Chạy benchmark ngoại tuyến (không tốn API) với `--mock`, chấm mù độc lập (`--with-judge`) và xuất báo cáo 10 nhóm metric:
+
+```powershell
+.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode pilot --mock --with-judge --export-human-packet --output-dir outputs/pilot_mock
+.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode qa --mock --with-judge --output-dir outputs/pilot_mock
+.\.venv\Scripts\python.exe -m evaluation.analyze_results --runs outputs/pilot_mock/runs.jsonl --judgments outputs/pilot_mock/judgments.jsonl --qa-runs outputs/pilot_mock/qa_runs.jsonl --qa-judgments outputs/pilot_mock/qa_judgments.jsonl --manifest outputs/pilot_mock/manifest.json --output-json outputs/pilot_mock/summary.json --output-md outputs/pilot_mock/summary.md
+```
+
+Các chế độ `--mode` hỗ trợ: `smoke` (16 bài + 6 ôn chương `C01_REV..C09_REV` + 3 bài 90 phút), `pilot` (24 giáo án), `main` (120 giáo án), `fallback` (60 giáo án), `full` (240 giáo án), `qa` (38 câu Q&A), `judge`. Khi chạy với LLM thật, bỏ `--mock` và cấu hình `LLM_*` (và `JUDGE_LLM_*` cho giám khảo độc lập) trong `.env`.
