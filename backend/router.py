@@ -1,11 +1,12 @@
-<<<<<<< HEAD
 """Request routing for chat, lesson creation, and editing."""
+
+from __future__ import annotations
 
 import json
 import re
 from unicodedata import combining, normalize
 
-from .llm_client import LLMClient, LLMError
+from .llm_client import LLMError, StructuredLLMClient
 from .schemas import LessonPlan, RouteDecision, RoutingRequest
 
 ROUTER_PROMPT_VERSION = "router-v1"
@@ -47,7 +48,7 @@ def _clarify(message: str) -> RouteDecision:
 
 
 class RequestRouter:
-    def __init__(self, llm: LLMClient | None = None):
+    def __init__(self, llm: StructuredLLMClient | None = None):
         self.llm = llm
 
     def route(self, request: RoutingRequest, plan: LessonPlan | None = None) -> RouteDecision:
@@ -94,7 +95,7 @@ class RequestRouter:
         return _clarify("Hãy cho biết bạn muốn hỏi đáp, tạo mới hay chỉnh giáo án.")
 
     @staticmethod
-    def _classify(llm: LLMClient, text: str, plan: LessonPlan | None) -> RouteDecision:
+    def _classify(llm: StructuredLLMClient, text: str, plan: LessonPlan | None) -> RouteDecision:
         activities = [
             {"id": activity.id, "title": activity.title, "phase": activity.phase}
             for activity in plan.activities
@@ -123,13 +124,6 @@ class RequestRouter:
         if decision.action != "edit_activity":
             return RouteDecision(action=decision.action)
         return RouteDecision(action=decision.action, activity_id=decision.activity_id)
-=======
-"""Request routing for chat, lesson creation, and editing (TV2 interface)."""
-
-from __future__ import annotations
-
-from .llm_client import StructuredLLMClient
-from .schemas import LessonPlan, RouteDecision, RoutingRequest
 
 
 def route_request(
@@ -139,5 +133,4 @@ def route_request(
     llm: StructuredLLMClient | None = None,
 ) -> RouteDecision:
     """Route a teacher request to qa, create, edit_activity, replan, or clarify."""
-    raise NotImplementedError("TV2 (feat/agents-graph) implements route_request.")
->>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
+    return RequestRouter(llm=llm).route(request, plan)
