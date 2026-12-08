@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """Shared client for structured LLM responses."""
 
 import json
@@ -122,12 +123,29 @@ class LLMClient:
 
     def close(self) -> None:
         self._http.close()
+=======
+"""Shared structured LLM client protocol (TV2 interface)."""
+
+from __future__ import annotations
+
+from typing import Protocol, TypeVar, runtime_checkable
+
+from pydantic import BaseModel
+
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+
+@runtime_checkable
+class StructuredLLMClient(Protocol):
+    """Shared contract implemented by both real LLMClient (TV2) and MockLLMClient (tests)."""
+>>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
 
     def complete(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
+<<<<<<< HEAD
         schema: type[Schema],
         operation: str,
         prompt_version: str,
@@ -208,3 +226,12 @@ class LLMClient:
                 **usage,
             }
             logger.log(logging.WARNING if error else logging.INFO, "llm_call %s", json.dumps(metrics))
+=======
+        schema: type[SchemaT],
+        operation: str,
+        prompt_version: str,
+        dataset_hash: str | None = None,
+    ) -> SchemaT:
+        """Return a Pydantic-validated structured output object."""
+        ...
+>>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e

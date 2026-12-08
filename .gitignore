@@ -6,5 +6,13 @@
 /frontend/dist/
 __pycache__/
 .pytest_cache/
+.coverage
+htmlcov/
+*.db
+*.sqlite3
+/outputs/
+/indexes/*.faiss
+/indexes/*.pkl
+/indexes/*.bin
 /data/raw_pdfs/*
 !/data/raw_pdfs/.gitkeep

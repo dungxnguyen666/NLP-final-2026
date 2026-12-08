@@ -1,8 +1,15 @@
-"""Session and lesson-plan version storage."""
+"""Session and lesson-plan version storage (TV4 interface + in-memory demo store)."""
+
+from __future__ import annotations
 
 from threading import Lock
 
-from .schemas import LessonPlan
+from .schemas import LessonPlan, VersionSnapshot
+
+
+def save_version(session_id: str, snapshot: VersionSnapshot) -> VersionSnapshot:
+    """Persist a reviewed lesson-plan snapshot (JSON in Week 1, SQLite in P1)."""
+    raise NotImplementedError("TV4 (feat/ui-export) implements save_version.")
 
 
 class PlanHistory:

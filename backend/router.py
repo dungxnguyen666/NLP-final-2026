@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """Request routing for chat, lesson creation, and editing."""
 
 import json
@@ -122,3 +123,21 @@ class RequestRouter:
         if decision.action != "edit_activity":
             return RouteDecision(action=decision.action)
         return RouteDecision(action=decision.action, activity_id=decision.activity_id)
+=======
+"""Request routing for chat, lesson creation, and editing (TV2 interface)."""
+
+from __future__ import annotations
+
+from .llm_client import StructuredLLMClient
+from .schemas import LessonPlan, RouteDecision, RoutingRequest
+
+
+def route_request(
+    request: RoutingRequest,
+    plan: LessonPlan | None = None,
+    *,
+    llm: StructuredLLMClient | None = None,
+) -> RouteDecision:
+    """Route a teacher request to qa, create, edit_activity, replan, or clarify."""
+    raise NotImplementedError("TV2 (feat/agents-graph) implements route_request.")
+>>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e

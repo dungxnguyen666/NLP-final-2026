@@ -1,1 +1,126 @@
-{}
+{
+  "scenarios": [
+    {
+      "scenario_id": "time_overflow",
+      "description": "Tổng thời lượng hoạt động cộng buffer vượt quá duration_min của hồ sơ lớp.",
+      "mutated_fields": {
+        "duration_min": 45,
+        "buffer_min": 5,
+        "activity_minutes": {
+          "warmup": 10,
+          "theory": 15,
+          "practice": 20,
+          "review": 10
+        }
+      },
+      "expected_issue": {
+        "severity": "critical",
+        "source": "validator",
+        "code": "TIME_BUDGET_EXCEEDED",
+        "activity_id": null,
+        "field_path": "activities",
+        "evidence": "Tổng thời lượng 55 phút + buffer 5 phút = 60 phút vượt quá ngân sách 45 phút.",
+        "suggestion": "Điều chỉnh thời lượng các hoạt động sao cho tổng phút + buffer_min <= 45."
+      }
+    },
+    {
+      "scenario_id": "hallucinated_citation",
+      "description": "Hoạt động trích dẫn chunk_id không tồn tại trong kho học liệu.",
+      "mutated_fields": {
+        "activity_id": "theory",
+        "source_chunk_ids": [
+          "T2_B16_FAKE99"
+        ]
+      },
+      "expected_issue": {
+        "severity": "critical",
+        "source": "validator",
+        "code": "CITATION_NOT_FOUND",
+        "activity_id": "theory",
+        "field_path": "activities[1].source_chunk_ids",
+        "evidence": "Mã nguồn 'T2_B16_FAKE99' không tồn tại trong tập context được cấp.",
+        "suggestion": "Thay bằng mã chunk hợp lệ của Bài 16 như T2_B16_THM01 hoặc T2_B16_EX01."
+      }
+    },
+    {
+      "scenario_id": "future_lesson_leak",
+      "description": "Giáo án Bài 16 kéo nguồn của bài tương lai Bài 17 vào phần luyện tập.",
+      "mutated_fields": {
+        "activity_id": "practice",
+        "source_chunk_ids": [
+          "T2_B17_DEF01"
+        ]
+      },
+      "expected_issue": {
+        "severity": "critical",
+        "source": "validator",
+        "code": "CITATION_OUT_OF_SCOPE",
+        "activity_id": "practice",
+        "field_path": "activities[2].source_chunk_ids",
+        "evidence": "Nguồn 'T2_B17_DEF01' thuộc bài tương lai B17 không nằm trong tập bài được phép của B16.",
+        "suggestion": "Loại bỏ nguồn B17 và chỉ sử dụng nguồn thuộc B15 hoặc B16."
+      }
+    },
+    {
+      "scenario_id": "missing_extension_tier",
+      "description": "Hồ sơ lớp có 20% nhóm mở rộng nhưng hoạt động luyện tập thiếu tầng extension.",
+      "mutated_fields": {
+        "activity_id": "practice",
+        "present_tiers": [
+          "support",
+          "standard"
+        ]
+      },
+      "expected_issue": {
+        "severity": "critical",
+        "source": "validator",
+        "code": "MISSING_REQUIRED_TIER",
+        "activity_id": "practice",
+        "field_path": "activities[2].tiers",
+        "evidence": "Hồ sơ yêu cầu extension_pct = 20% nhưng hoạt động practice chỉ có 2 tầng support và standard.",
+        "suggestion": "Bổ sung nhiệm vụ tầng extension cùng mục tiêu trọng tâm với nhóm support và standard."
+      }
+    },
+    {
+      "scenario_id": "wrong_quadratic_vertex",
+      "description": "Đáp án tọa độ đỉnh parabol sai dấu (nhầm x = -2 thay vì x = 2) trong verification spec.",
+      "mutated_verification": {
+        "problem_type": "quadratic_vertex",
+        "a": 1,
+        "b": -4,
+        "c": 3,
+        "expected_x": -2,
+        "expected_y": 15
+      },
+      "expected_issue": {
+        "severity": "critical",
+        "source": "math_verifier",
+        "code": "MATH_VERIFICATION_FAILED",
+        "activity_id": "practice",
+        "field_path": "activities[2].tiers[0].verification",
+        "evidence": "SymPy tính đỉnh của y = x^2 - 4x + 3 là (2, -1) nhưng đáp án khai báo là (-2, 15).",
+        "suggestion": "Sửa lại đáp án đỉnh thành I(2; -1) theo công thức x = -b/(2a) = 2."
+      }
+    },
+    {
+      "scenario_id": "forbidden_scope_keyword",
+      "description": "Nhiệm vụ mở rộng nhắc đến khái niệm vượt chương trình 'Đạo hàm'.",
+      "mutated_fields": {
+        "activity_id": "practice",
+        "tier": "extension",
+        "task_snippet": "Dùng đạo hàm y' = 2x - 4 = 0 để tìm đỉnh parabol."
+      },
+      "expected_issue": {
+        "severity": "major",
+        "source": "validator",
+        "code": "SCOPE_KEYWORD_WARNING",
+        "activity_id": "practice",
+        "field_path": "activities[2].tiers[2].task",
+        "evidence": "Phát hiện từ khóa cấm 'Đạo hàm' thuộc danh sách forbidden_future_concepts của Bài 16.",
+        "suggestion": "Chuyển sang phương pháp tách bình phương hoàn chỉnh (x - 2)^2 - 1 phù hợp Toán 10."
+      }
+    }
+  ],
+  "needs_review_status": "NEEDS_REVIEW",
+  "max_repair_attempts": 2
+}
