@@ -1,5 +1,6 @@
-<<<<<<< HEAD
-"""Shared client for structured LLM responses."""
+"""Shared structured LLM client protocol and HTTP implementation."""
+
+from __future__ import annotations
 
 import json
 import logging
@@ -8,7 +9,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import perf_counter, sleep
-from typing import TypeVar
+from typing import Protocol, TypeVar, runtime_checkable
 
 import httpx
 from dotenv import dotenv_values
@@ -19,6 +20,25 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 MAX_BACKOFF_SECONDS = 8
 Schema = TypeVar("Schema", bound=BaseModel)
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+
+@runtime_checkable
+class StructuredLLMClient(Protocol):
+    """Shared contract implemented by both real LLMClient (TV2) and MockLLMClient (tests)."""
+
+    def complete(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[SchemaT],
+        operation: str,
+        prompt_version: str,
+        dataset_hash: str | None = None,
+    ) -> SchemaT:
+        """Return a Pydantic-validated structured output object."""
+        ...
 
 
 class LLMError(RuntimeError):
@@ -123,29 +143,12 @@ class LLMClient:
 
     def close(self) -> None:
         self._http.close()
-=======
-"""Shared structured LLM client protocol (TV2 interface)."""
-
-from __future__ import annotations
-
-from typing import Protocol, TypeVar, runtime_checkable
-
-from pydantic import BaseModel
-
-SchemaT = TypeVar("SchemaT", bound=BaseModel)
-
-
-@runtime_checkable
-class StructuredLLMClient(Protocol):
-    """Shared contract implemented by both real LLMClient (TV2) and MockLLMClient (tests)."""
->>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
 
     def complete(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
-<<<<<<< HEAD
         schema: type[Schema],
         operation: str,
         prompt_version: str,
@@ -226,12 +229,11 @@ class StructuredLLMClient(Protocol):
                 **usage,
             }
             logger.log(logging.WARNING if error else logging.INFO, "llm_call %s", json.dumps(metrics))
-=======
-        schema: type[SchemaT],
-        operation: str,
-        prompt_version: str,
-        dataset_hash: str | None = None,
-    ) -> SchemaT:
-        """Return a Pydantic-validated structured output object."""
-        ...
->>>>>>> a142b9cbac15f5e3cb9f3d05eb28558f2d6c314e
+
+
+def get_llm_client(env_file: Path = ENV_FILE) -> LLMClient:
+    """Build an LLMClient from process environment or local .env settings."""
+    settings = LLMSettings.from_env(env_file)
+    if settings is None:
+        raise LLMError("missing_configuration")
+    return LLMClient(settings)
