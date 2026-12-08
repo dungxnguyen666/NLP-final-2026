@@ -6,7 +6,7 @@ from typing import TypeVar
 
 from pydantic import BaseModel
 
-from ..llm_client import LLMClient, LLMError, LLMSettings, StructuredLLMClient
+from ..llm_client import StructuredLLMClient, get_llm_client
 from ..schemas import RetrievedContext
 
 Result = TypeVar("Result", bound=BaseModel)
@@ -21,10 +21,7 @@ def complete(
     operation: str,
 ) -> Result:
     if llm is None:
-        settings = LLMSettings.from_env()
-        if settings is None:
-            raise LLMError("missing_configuration")
-        client_context = closing(LLMClient(settings))
+        client_context = closing(get_llm_client())
     else:
         client_context = nullcontext(llm)
     with client_context as client:

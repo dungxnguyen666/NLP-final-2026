@@ -1,4 +1,6 @@
-"""Shared client for structured LLM responses."""
+"""Shared structured LLM client protocol and HTTP implementation."""
+
+from __future__ import annotations
 
 import json
 import logging
@@ -18,6 +20,25 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 MAX_BACKOFF_SECONDS = 8
 Schema = TypeVar("Schema", bound=BaseModel)
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+
+@runtime_checkable
+class StructuredLLMClient(Protocol):
+    """Shared contract implemented by both real LLMClient (TV2) and MockLLMClient (tests)."""
+
+    def complete(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[SchemaT],
+        operation: str,
+        prompt_version: str,
+        dataset_hash: str | None = None,
+    ) -> SchemaT:
+        """Return a Pydantic-validated structured output object."""
+        ...
 
 
 class LLMError(RuntimeError):
@@ -106,24 +127,6 @@ def _provider_code(response: httpx.Response) -> str | None:
         return response.json()["error"]["code"]
     except (ValueError, TypeError, KeyError):
         return None
-
-
-@runtime_checkable
-class StructuredLLMClient(Protocol):
-    """Shared contract implemented by both real LLMClient (TV2) and MockLLMClient (tests)."""
-
-    def complete(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        schema: type[Schema],
-        operation: str,
-        prompt_version: str,
-        dataset_hash: str | None = None,
-    ) -> Schema:
-        """Return a Pydantic-validated structured output object."""
-        ...
 
 
 class LLMClient:
@@ -226,3 +229,11 @@ class LLMClient:
                 **usage,
             }
             logger.log(logging.WARNING if error else logging.INFO, "llm_call %s", json.dumps(metrics))
+
+
+def get_llm_client(env_file: Path = ENV_FILE) -> LLMClient:
+    """Build an LLMClient from process environment or local .env settings."""
+    settings = LLMSettings.from_env(env_file)
+    if settings is None:
+        raise LLMError("missing_configuration")
+    return LLMClient(settings)

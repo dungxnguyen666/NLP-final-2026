@@ -1,1 +1,779 @@
-{}
+[
+  {
+    "lesson_id": "B01",
+    "volume": 1,
+    "chapter": "I",
+    "track": "algebra",
+    "lesson_order": 1,
+    "title": "Mệnh đề",
+    "objectives": [
+      {
+        "id": "B01_O1",
+        "text": "Thiết lập và phát biểu được mệnh đề toán học, mệnh đề phủ định, mệnh đề đảo, mệnh đề tương đương và mệnh đề chứa biến.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B01_O2",
+        "text": "Sử dụng đúng kí hiệu phổ biến (với mọi) và tồn tại để phát biểu mệnh đề và xác định tính đúng sai của chúng.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B01_O3",
+        "text": "Phân biệt được điều kiện cần, điều kiện đủ, giả thiết và kết luận trong mệnh đề kéo theo P => Q.",
+        "status": "confirmed"
+      }
+    ],
+    "prerequisite_lessons": [],
+    "prerequisite_concepts": [
+      "Tập hợp số tự nhiên N, số nguyên Z, số hữu tỉ Q, số thực R",
+      "Tính chất chia hết, số nguyên tố, định lí hình học cơ bản ở THCS"
+    ],
+    "common_misconceptions": [
+      "Nhầm lẫn mệnh đề kéo theo P => Q với mệnh đề đảo Q => P khi kết luận tương đương",
+      "Phủ định sai lượng từ: phủ định của 'với mọi x, P(x)' phải là 'tồn tại x, không P(x)' chứ không phải 'với mọi x, không P(x)'",
+      "Coi câu hỏi, câu cảm thán hoặc mệnh đề chứa biến chưa gán giá trị là một mệnh đề có tính đúng sai cố định"
+    ],
+    "forbidden_future_concepts": [
+      "Bảng chân trị đại số Boole đại học",
+      "Đạo hàm",
+      "Tích phân",
+      "Quy nạp toán học nâng cao ngoài chương trình"
+    ]
+  },
+  {
+    "lesson_id": "B02",
+    "volume": 1,
+    "chapter": "I",
+    "track": "algebra",
+    "lesson_order": 2,
+    "title": "Tập hợp và các phép toán trên tập hợp",
+    "objectives": [
+      {
+        "id": "B02_O1",
+        "text": "Nhận biết khái niệm tập hợp, tập con, hai tập hợp bằng nhau và biểu diễn được tập hợp bằng cách liệt kê hoặc chỉ ra tính chất đặc trưng.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B02_O2",
+        "text": "Thực hiện được các phép toán giao, hợp, hiệu của hai tập hợp, phần bù của một tập con và biểu diễn các khoảng, đoạn, nửa khoảng trên trục số.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B02_O3",
+        "text": "Vận dụng biểu đồ Ven và các phép toán tập hợp để giải quyết bài toán đếm số phần tử thực tiễn.",
+        "status": "confirmed"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B01"
+    ],
+    "prerequisite_concepts": [
+      "Mệnh đề chứa biến và kí hiệu logic cơ bản ở Bài 1",
+      "Thứ tự trên trục số thực và bất đẳng thức đơn giản ở THCS"
+    ],
+    "common_misconceptions": [
+      "Nhầm kí hiệu thuộc (in) dành cho phần tử với kí hiệu tập con (subset) dành cho tập hợp",
+      "Nhầm ngoặc tròn '(' và ngoặc vuông '[' tại các đầu mút khi lấy hiệu hoặc phần bù của khoảng, đoạn trên trục số",
+      "Quên trừ đi số phần tử phần giao |A cap B| khi tính số phần tử của hợp hai tập hữu hạn |A cup B|"
+    ],
+    "forbidden_future_concepts": [
+      "Giới hạn dãy số và cận trên đúng supremum giải tích",
+      "Tôpô tập mở, tập đóng",
+      "Đạo hàm"
+    ]
+  },
+  {
+    "lesson_id": "C01_REV",
+    "volume": 1,
+    "chapter": "I",
+    "track": "algebra",
+    "lesson_order": 2,
+    "title": "Bài tập cuối chương I — Mệnh đề và tập hợp",
+    "objectives": [
+      {
+        "id": "C01_O1",
+        "text": "Hệ thống hóa cách xác định tính đúng sai, phủ định mệnh đề có lượng từ và thực hiện thành thạo phép giao, hợp, hiệu trên trục số thực.",
+        "status": "confirmed"
+      },
+      {
+        "id": "C01_O2",
+        "text": "Giải được các bài toán tổng hợp kết hợp mệnh đề chứa biến với tập nghiệm và bài toán thực tế dùng biểu đồ Ven.",
+        "status": "reviewed"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B01",
+      "B02"
+    ],
+    "prerequisite_concepts": [
+      "Mệnh đề, lượng từ với mọi / tồn tại",
+      "Các tập con của R và phép toán giao, hợp, hiệu, phần bù"
+    ],
+    "common_misconceptions": [
+      "Bỏ sót đầu mút khi lấy phần bù C_R(A) trên trục số"
+    ],
+    "forbidden_future_concepts": [
+      "Dấu của tam thức bậc hai",
+      "Đạo hàm"
+    ]
+  },
+  {
+    "lesson_id": "B03",
+    "volume": 1,
+    "chapter": "II",
+    "track": "algebra",
+    "lesson_order": 3,
+    "title": "Bất phương trình bậc nhất hai ẩn",
+    "objectives": [
+      {
+        "id": "B03_O1",
+        "text": "Nhận biết bất phương trình bậc nhất hai ẩn và kiểm tra một cặp số (x0; y0) có phải là nghiệm hay không.",
+        "status": "draft"
+      },
+      {
+        "id": "B03_O2",
+        "text": "Biểu diễn được miền nghiệm của bất phương trình bậc nhất hai ẩn trên mặt phẳng tọa độ Oxy.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B01",
+      "B02"
+    ],
+    "prerequisite_concepts": [
+      "Tập hợp điểm và hệ trục tọa độ Oxy",
+      "Đường thẳng ax + by = c trên mặt phẳng tọa độ"
+    ],
+    "common_misconceptions": [
+      "Quên phân biệt kể cả bờ (dấu <=, >=) hay bỏ bờ (dấu <, >) khi biểu diễn miền nghiệm",
+      "Thử điểm gốc O(0; 0) ngay cả khi đường thẳng bờ đi qua gốc tọa độ"
+    ],
+    "forbidden_future_concepts": [
+      "Quy hoạch tuyến tính đơn hình đại học",
+      "Đạo hàm riêng"
+    ]
+  },
+  {
+    "lesson_id": "B04",
+    "volume": 1,
+    "chapter": "II",
+    "track": "algebra",
+    "lesson_order": 4,
+    "title": "Hệ bất phương trình bậc nhất hai ẩn",
+    "objectives": [
+      {
+        "id": "B04_O1",
+        "text": "Nhận biết hệ bất phương trình bậc nhất hai ẩn và biểu diễn miền nghiệm là giao các nửa mặt phẳng trên Oxy.",
+        "status": "draft"
+      },
+      {
+        "id": "B04_O2",
+        "text": "Vận dụng tìm giá trị lớn nhất, giá trị nhỏ nhất của biểu thức F(x, y) = px + qy trên miền đa giác trong bài toán kinh tế đơn giản.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02",
+      "B03"
+    ],
+    "prerequisite_concepts": [
+      "Phép giao các tập hợp và miền nghiệm của một bất phương trình bậc nhất hai ẩn",
+      "Giải hệ hai phương trình bậc nhất hai ẩn để tìm tọa độ đỉnh miền đa giác"
+    ],
+    "common_misconceptions": [
+      "Lấy hợp thay vì lấy giao các nửa mặt phẳng nghiệm",
+      "Tính thiếu một đỉnh của miền đa giác khi so sánh giá trị F(x, y)"
+    ],
+    "forbidden_future_concepts": [
+      "Nhân tử Lagrange",
+      "Thuật toán Simplex",
+      "Đạo hàm"
+    ]
+  },
+  {
+    "lesson_id": "C02_REV",
+    "volume": 1,
+    "chapter": "II",
+    "track": "algebra",
+    "lesson_order": 4,
+    "title": "Bài tập cuối chương II — Bất phương trình và hệ bất phương trình bậc nhất hai ẩn",
+    "objectives": [
+      {
+        "id": "C02_O1",
+        "text": "Tổng hợp kĩ năng biểu diễn miền nghiệm và giải bài toán tối ưu bậc nhất hai ẩn thực tiễn.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B03",
+      "B04"
+    ],
+    "prerequisite_concepts": [
+      "Miền nghiệm nửa mặt phẳng",
+      "Đỉnh miền đa giác"
+    ],
+    "common_misconceptions": [
+      "Bỏ sót điều kiện không âm x >= 0, y >= 0 trong bài toán thực tế"
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Quy hoạch phi tuyến"
+    ]
+  },
+  {
+    "lesson_id": "B12",
+    "volume": 1,
+    "chapter": "V",
+    "track": "statistics",
+    "lesson_order": 12,
+    "title": "Số gần đúng và sai số",
+    "objectives": [
+      {
+        "id": "B12_O1",
+        "text": "Hiểu khái niệm số gần đúng, sai số tuyệt đối, độ chính xác và sai số tương đối.",
+        "status": "draft"
+      },
+      {
+        "id": "B12_O2",
+        "text": "Viết được số quy tròn của số gần đúng căn cứ vào độ chính xác d cho trước.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02"
+    ],
+    "prerequisite_concepts": [
+      "Giá trị tuyệt đối và làm tròn số thập phân ở THCS",
+      "Khoảng chứa giá trị đúng [a - d; a + d]"
+    ],
+    "common_misconceptions": [
+      "Quy tròn đến đúng hàng của d thay vì hàng lớn hơn hàng của d một bậc (ví dụ d = 0,04 phải quy tròn đến hàng phần mười)"
+    ],
+    "forbidden_future_concepts": [
+      "Khoảng tin cậy thống kê suy diễn",
+      "Phân phối chuẩn Gauss"
+    ]
+  },
+  {
+    "lesson_id": "B13",
+    "volume": 1,
+    "chapter": "V",
+    "track": "statistics",
+    "lesson_order": 13,
+    "title": "Các số đặc trưng đo xu thế trung tâm",
+    "objectives": [
+      {
+        "id": "B13_O1",
+        "text": "Tính được số trung bình, trung vị, tứ phân vị và mốt của mẫu số liệu không ghép nhóm.",
+        "status": "draft"
+      },
+      {
+        "id": "B13_O2",
+        "text": "Giải thích được ý nghĩa và lựa chọn số đặc trưng đo xu thế trung tâm phù hợp khi mẫu có giá trị ngoại lệ.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B12"
+    ],
+    "prerequisite_concepts": [
+      "Bảng tần số và trung bình cộng ở THCS",
+      "Sắp xếp dãy số liệu theo thứ tự không giảm"
+    ],
+    "common_misconceptions": [
+      "Tính trung vị hoặc tứ phân vị mà quên sắp xếp mẫu số liệu theo thứ tự không giảm",
+      "Gộp cả trung vị Q2 vào nửa dưới/nửa trên khi tìm Q1, Q3 đối với mẫu có cỡ lẻ"
+    ],
+    "forbidden_future_concepts": [
+      "Mẫu số liệu ghép nhóm lớp 11",
+      "Kiểm định giả thuyết thống kê"
+    ]
+  },
+  {
+    "lesson_id": "B14",
+    "volume": 1,
+    "chapter": "V",
+    "track": "statistics",
+    "lesson_order": 14,
+    "title": "Các số đặc trưng đo độ phân tán",
+    "objectives": [
+      {
+        "id": "B14_O1",
+        "text": "Tính được khoảng biến thiên, khoảng tứ phân vị, phương sai và độ lệch chuẩn của mẫu số liệu không ghép nhóm.",
+        "status": "draft"
+      },
+      {
+        "id": "B14_O2",
+        "text": "Phát hiện được giá trị bất thường (ngoại lệ) dựa vào khoảng tứ phân vị Q1 - 1,5*Delta_Q và Q3 + 1,5*Delta_Q.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B12",
+      "B13"
+    ],
+    "prerequisite_concepts": [
+      "Số trung bình và tứ phân vị Q1, Q3 ở Bài 13",
+      "Căn bậc hai số học"
+    ],
+    "common_misconceptions": [
+      "Nhầm công thức phương sai chia cho n - 1 với công thức SGK Toán 10 chia cho n",
+      "So sánh trực tiếp phương sai (đơn vị bình phương) với số trung bình thay vì dùng độ lệch chuẩn"
+    ],
+    "forbidden_future_concepts": [
+      "Phương sai mẫu số liệu ghép nhóm lớp 12",
+      "Phân tích phương sai ANOVA"
+    ]
+  },
+  {
+    "lesson_id": "C05_REV",
+    "volume": 1,
+    "chapter": "V",
+    "track": "statistics",
+    "lesson_order": 14,
+    "title": "Bài tập cuối chương V — Các số đặc trưng của mẫu số liệu không ghép nhóm",
+    "objectives": [
+      {
+        "id": "C05_O1",
+        "text": "Tổng hợp phân tích mẫu số liệu không ghép nhóm qua sai số, xu thế trung tâm, độ phân tán và giá trị ngoại lệ.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B12",
+      "B13",
+      "B14"
+    ],
+    "prerequisite_concepts": [
+      "Số trung bình, trung vị, tứ phân vị",
+      "Phương sai, độ lệch chuẩn"
+    ],
+    "common_misconceptions": [
+      "Quên sắp xếp mẫu trước khi tìm tứ phân vị và ngoại lệ"
+    ],
+    "forbidden_future_concepts": [
+      "Mẫu số liệu ghép nhóm",
+      "Hồi quy tuyến tính"
+    ]
+  },
+  {
+    "lesson_id": "B15",
+    "volume": 2,
+    "chapter": "VI",
+    "track": "algebra",
+    "lesson_order": 15,
+    "title": "Hàm số",
+    "objectives": [
+      {
+        "id": "B15_O1",
+        "text": "Nhận biết khái niệm hàm số, tập xác định và tập giá trị của hàm số.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B15_O2",
+        "text": "Đọc được tọa độ điểm và tính đồng biến, nghịch biến từ đồ thị hàm số.",
+        "status": "confirmed"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02"
+    ],
+    "prerequisite_concepts": [
+      "Mặt phẳng tọa độ Oxy",
+      "Tập hợp số thực và các khoảng, đoạn"
+    ],
+    "common_misconceptions": [
+      "Nhầm thứ tự hoành độ và tung độ khi đọc tọa độ điểm trên đồ thị",
+      "Kết luận hàm đồng biến mà không xét trên từng khoảng xác định"
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Giới hạn hàm số",
+      "Dấu của tam thức bậc hai"
+    ]
+  },
+  {
+    "lesson_id": "B16",
+    "volume": 2,
+    "chapter": "VI",
+    "track": "algebra",
+    "lesson_order": 16,
+    "title": "Hàm số bậc hai",
+    "objectives": [
+      {
+        "id": "B16_O1",
+        "text": "Nhận biết hàm số bậc hai và xác định đúng tọa độ đỉnh, trục đối xứng của parabol.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B16_O2",
+        "text": "Xác định chiều mở của parabol dựa vào dấu hệ số a và phác họa được đồ thị hàm số bậc hai.",
+        "status": "confirmed"
+      },
+      {
+        "id": "B16_O3",
+        "text": "Nhận xét được tính đồng biến, nghịch biến và giá trị lớn nhất/nhỏ nhất từ đồ thị parabol.",
+        "status": "reviewed"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02",
+      "B15"
+    ],
+    "prerequisite_concepts": [
+      "Hệ tọa độ Oxy",
+      "Khái niệm hàm số và đồ thị hàm số",
+      "Phương trình bậc hai một ẩn"
+    ],
+    "common_misconceptions": [
+      "Nhầm dấu trong công thức hoành độ đỉnh x = -b/(2a)",
+      "Nhầm chiều mở parabol giữa trường hợp a > 0 và a < 0"
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Tích phân",
+      "Định lí về dấu của tam thức bậc hai"
+    ]
+  },
+  {
+    "lesson_id": "B17",
+    "volume": 2,
+    "chapter": "VI",
+    "track": "algebra",
+    "lesson_order": 17,
+    "title": "Dấu của tam thức bậc hai",
+    "objectives": [
+      {
+        "id": "B17_O1",
+        "text": "Giải thích được định lí về dấu của tam thức bậc hai từ việc quan sát đồ thị hàm số bậc hai.",
+        "status": "draft"
+      },
+      {
+        "id": "B17_O2",
+        "text": "Giải được bất phương trình bậc hai một ẩn và vận dụng vào bài toán tìm điều kiện tham số đơn giản.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02",
+      "B15",
+      "B16"
+    ],
+    "prerequisite_concepts": [
+      "Đồ thị hàm số bậc hai",
+      "Nghiệm phương trình bậc hai",
+      "Biểu diễn khoảng, đoạn trên trục số"
+    ],
+    "common_misconceptions": [
+      "Nhầm quy tắc trong trái ngoài cùng khi Delta > 0",
+      "Bỏ sót nghiệm kép x = -b/(2a) khi giải bất phương trình có dấu >= hoặc <="
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Tích phân"
+    ]
+  },
+  {
+    "lesson_id": "B18",
+    "volume": 2,
+    "chapter": "VI",
+    "track": "algebra",
+    "lesson_order": 18,
+    "title": "Phương trình quy về phương trình bậc hai",
+    "objectives": [
+      {
+        "id": "B18_O1",
+        "text": "Giải được phương trình chứa căn thức dạng sqrt(ax^2 + bx + c) = sqrt(dx^2 + ex + f) và sqrt(ax^2 + bx + c) = dx + e.",
+        "status": "draft"
+      },
+      {
+        "id": "B18_O2",
+        "text": "Thực hiện đúng bước bình phương hai vế và thử lại nghiệm để loại nghiệm ngoại lai.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B16",
+      "B17"
+    ],
+    "prerequisite_concepts": [
+      "Giải phương trình bậc hai một ẩn",
+      "Điều kiện có nghĩa của căn bậc hai"
+    ],
+    "common_misconceptions": [
+      "Bình phương hai vế phương trình sqrt(f(x)) = g(x) nhưng quên thử lại nghiệm hoặc quên điều kiện g(x) >= 0"
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm khảo sát hàm vô tỉ",
+      "Số phức"
+    ]
+  },
+  {
+    "lesson_id": "C06_REV",
+    "volume": 2,
+    "chapter": "VI",
+    "track": "algebra",
+    "lesson_order": 18,
+    "title": "Bài tập cuối chương VI — Hàm số, đồ thị và ứng dụng",
+    "objectives": [
+      {
+        "id": "C06_O1",
+        "text": "Hệ thống hóa khảo sát hàm số bậc hai, xét dấu tam thức bậc hai, giải bất phương trình bậc hai và phương trình quy về bậc hai.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B15",
+      "B16",
+      "B17",
+      "B18"
+    ],
+    "prerequisite_concepts": [
+      "Đỉnh và đồ thị parabol",
+      "Định lí dấu tam thức bậc hai"
+    ],
+    "common_misconceptions": [
+      "Quên kiểm tra điều kiện a != 0 khi bài toán có tham số ở hệ số bậc hai"
+    ],
+    "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Tích phân"
+    ]
+  },
+  {
+    "lesson_id": "B23",
+    "volume": 2,
+    "chapter": "VIII",
+    "track": "algebra",
+    "lesson_order": 23,
+    "title": "Quy tắc đếm",
+    "objectives": [
+      {
+        "id": "B23_O1",
+        "text": "Vận dụng được quy tắc cộng, quy tắc nhân và sơ đồ hình cây trong các bài toán đếm đơn giản.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02"
+    ],
+    "prerequisite_concepts": [
+      "Tập hợp hữu hạn và số phần tử của hai tập rời nhau"
+    ],
+    "common_misconceptions": [
+      "Dùng quy tắc nhân thay cho quy tắc cộng khi các phương án loại trừ nhau (hoặc ngược lại khi một công việc gồm nhiều công đoạn liên tiếp)"
+    ],
+    "forbidden_future_concepts": [
+      "Hàm sinh tổ hợp",
+      "Xác suất có điều kiện công thức Bayes lớp 12"
+    ]
+  },
+  {
+    "lesson_id": "B24",
+    "volume": 2,
+    "chapter": "VIII",
+    "track": "algebra",
+    "lesson_order": 24,
+    "title": "Hoán vị, chỉnh hợp và tổ hợp",
+    "objectives": [
+      {
+        "id": "B24_O1",
+        "text": "Tính được số các hoán vị P_n, chỉnh hợp A_n^k và tổ hợp C_n^k.",
+        "status": "draft"
+      },
+      {
+        "id": "B24_O2",
+        "text": "Phân biệt chính xác bài toán có xét thứ tự (chỉnh hợp/hoán vị) với bài toán không xét thứ tự (tổ hợp).",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02",
+      "B23"
+    ],
+    "prerequisite_concepts": [
+      "Quy tắc cộng và quy tắc nhân ở Bài 23",
+      "Giai thừa n!"
+    ],
+    "common_misconceptions": [
+      "Dùng chỉnh hợp A_n^k cho bài toán chọn tập con k phần tử không phân biệt thứ tự (lẽ ra phải dùng C_n^k)"
+    ],
+    "forbidden_future_concepts": [
+      "Tổ hợp lặp đại học",
+      "Phân phối nhị thức biến ngẫu nhiên rời rạc lớp 12"
+    ]
+  },
+  {
+    "lesson_id": "B25",
+    "volume": 2,
+    "chapter": "VIII",
+    "track": "algebra",
+    "lesson_order": 25,
+    "title": "Nhị thức Newton",
+    "objectives": [
+      {
+        "id": "B25_O1",
+        "text": "Khai triển được nhị thức Newton (a + b)^n với số mũ thấp (n = 4, n = 5) bằng tam giác Pascal hoặc công thức tổ hợp.",
+        "status": "draft"
+      },
+      {
+        "id": "B25_O2",
+        "text": "Xác định được hệ số của một số hạng cụ thể trong khai triển nhị thức Newton bậc thấp.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B23",
+      "B24"
+    ],
+    "prerequisite_concepts": [
+      "Số tổ hợp C_n^k",
+      "Hằng đẳng thức (a + b)^2 và (a + b)^3 ở THCS"
+    ],
+    "common_misconceptions": [
+      "Quên lũy thừa cả hệ số đi kèm biến x (ví dụ trong (2x - 1)^4 quên tính 2^k hoặc dấu âm (-1)^(4-k))"
+    ],
+    "forbidden_future_concepts": [
+      "Chuỗi Taylor - Maclaurin",
+      "Đạo hàm cấp cao của nhị thức"
+    ]
+  },
+  {
+    "lesson_id": "C08_REV",
+    "volume": 2,
+    "chapter": "VIII",
+    "track": "algebra",
+    "lesson_order": 25,
+    "title": "Bài tập cuối chương VIII — Đại số tổ hợp",
+    "objectives": [
+      {
+        "id": "C08_O1",
+        "text": "Vận dụng phối hợp quy tắc đếm, hoán vị, chỉnh hợp, tổ hợp và khai triển nhị thức Newton.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B23",
+      "B24",
+      "B25"
+    ],
+    "prerequisite_concepts": [
+      "Quy tắc cộng, quy tắc nhân",
+      "P_n, A_n^k, C_n^k, nhị thức Newton"
+    ],
+    "common_misconceptions": [
+      "Đếm trùng lặp khi chia trường hợp không rời nhau"
+    ],
+    "forbidden_future_concepts": [
+      "Công thức Bayes",
+      "Chuỗi lũy thừa vô hạn"
+    ]
+  },
+  {
+    "lesson_id": "B26",
+    "volume": 2,
+    "chapter": "IX",
+    "track": "probability",
+    "lesson_order": 26,
+    "title": "Biến cố và định nghĩa cổ điển của xác suất",
+    "objectives": [
+      {
+        "id": "B26_O1",
+        "text": "Mô tả được không gian mẫu Omega, biến cố ngẫu nhiên và biến cố đối trong một số phép thử đơn giản.",
+        "status": "draft"
+      },
+      {
+        "id": "B26_O2",
+        "text": "Tính được xác suất của biến cố theo định nghĩa cổ điển P(A) = n(A)/n(Omega) khi các kết quả đồng khả năng.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02",
+      "B23",
+      "B24"
+    ],
+    "prerequisite_concepts": [
+      "Phép toán tập hợp (giao, hợp, phần bù)",
+      "Quy tắc đếm và tổ hợp"
+    ],
+    "common_misconceptions": [
+      "Áp dụng P(A) = n(A)/n(Omega) khi các kết quả trong không gian mẫu không đồng khả năng",
+      "Tính xác suất vượt ngoài đoạn [0; 1]"
+    ],
+    "forbidden_future_concepts": [
+      "Xác suất có điều kiện và công thức Bayes lớp 12",
+      "Biến ngẫu nhiên liên tục và hàm mật độ xác suất"
+    ]
+  },
+  {
+    "lesson_id": "B27",
+    "volume": 2,
+    "chapter": "IX",
+    "track": "probability",
+    "lesson_order": 27,
+    "title": "Thực hành tính xác suất theo định nghĩa cổ điển",
+    "objectives": [
+      {
+        "id": "B27_O1",
+        "text": "Sử dụng phương pháp tổ hợp và sơ đồ hình cây để tính xác suất trong các bài toán nhiều bước.",
+        "status": "draft"
+      },
+      {
+        "id": "B27_O2",
+        "text": "Vận dụng công thức xác suất biến cố đối P(A_bar) = 1 - P(A) để rút gọn các bài toán có cụm từ 'ít nhất một'.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B02",
+      "B23",
+      "B24",
+      "B26"
+    ],
+    "prerequisite_concepts": [
+      "Không gian mẫu và định nghĩa cổ điển của xác suất ở Bài 26",
+      "Hoán vị, chỉnh hợp, tổ hợp ở Bài 24"
+    ],
+    "common_misconceptions": [
+      "Xác định thiếu trường hợp của biến cố đối với mệnh đề 'có ít nhất một phần tử'",
+      "Dùng không nhất quán giữa có thứ tự ở n(Omega) và không thứ tự ở n(A)"
+    ],
+    "forbidden_future_concepts": [
+      "Công thức nhân xác suất cho biến cố phụ thuộc lớp 11-12",
+      "Phân phối Poisson / Chuẩn"
+    ]
+  },
+  {
+    "lesson_id": "C09_REV",
+    "volume": 2,
+    "chapter": "IX",
+    "track": "probability",
+    "lesson_order": 27,
+    "title": "Bài tập cuối chương IX & Thực hành trải nghiệm xác suất",
+    "objectives": [
+      {
+        "id": "C09_O1",
+        "text": "Tổng hợp kĩ năng mô tả biến cố, đếm bằng tổ hợp/sơ đồ cây và tính xác suất cổ điển gắn với thực nghiệm.",
+        "status": "draft"
+      }
+    ],
+    "prerequisite_lessons": [
+      "B23",
+      "B24",
+      "B26",
+      "B27"
+    ],
+    "prerequisite_concepts": [
+      "Định nghĩa cổ điển của xác suất",
+      "Biến cố đối P(A) = 1 - P(A_bar)"
+    ],
+    "common_misconceptions": [
+      "Đồng nhất tần suất thực nghiệm hữu hạn lần thử với xác suất lí thuyết"
+    ],
+    "forbidden_future_concepts": [
+      "Công thức Bayes",
+      "Luật số lớn chứng minh giải tích"
+    ]
+  }
+]

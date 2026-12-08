@@ -1,5 +1,7 @@
 """Request routing for chat, lesson creation, and editing."""
 
+from __future__ import annotations
+
 import json
 import re
 from unicodedata import combining, normalize
@@ -130,5 +132,5 @@ def route_request(
     *,
     llm: StructuredLLMClient | None = None,
 ) -> RouteDecision:
-    """Route a teacher request using the shared workflow interface."""
-    return RequestRouter(llm).route(request, plan)
+    """Route a teacher request to qa, create, edit_activity, replan, or clarify."""
+    return RequestRouter(llm=llm).route(request, plan)

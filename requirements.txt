@@ -8,8 +8,10 @@ python-dotenv==1.2.4
 # Orchestration & lightweight RAG / PDF parsing
 langgraph==1.2.25
 faiss-cpu==1.16.1
-numpy==2.5.5
+numpy==2.4.6; python_version < "3.12"
+numpy==2.5.5; python_version >= "3.12"
 pymupdf==2.2
+pyyaml==6.0.4
 
 # Verification, deterministic plotting & document export
 sympy==1.14.0
