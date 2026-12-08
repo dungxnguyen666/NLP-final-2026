@@ -1,0 +1,10 @@
+{
+  "schema_version": "4.0.0",
+  "dataset_hash": "1bc9ef97c6a27cf8639bb203453d27d766c27a5e9d13ed2c8b0161bb94345ba6",
+  "embedding_model": "deterministic-vn-math-v1-384d",
+  "dimension": 384,
+  "chunk_count": 92,
+  "lesson_count": 22,
+  "core_lesson_count": 16,
+  "review_section_count": 6
+}
