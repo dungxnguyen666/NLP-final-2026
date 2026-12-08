@@ -118,10 +118,12 @@ def test_full_6_chapter_corpus_and_syllabus_integrity():
     assert {"C01_REV", "C02_REV", "C05_REV", "C06_REV", "C08_REV", "C09_REV"}.issubset(syllabus.keys())
     assert all(entry.chapter not in {"III", "IV", "VII"} for entry in syllabus.values())
 
-    # TV1's Chapter I objectives are reviewed/confirmed; unreviewed chapters remain draft
-    assert all(obj.status == "confirmed" for obj in syllabus["B01"].objectives)
-    assert all(obj.status == "confirmed" for obj in syllabus["B02"].objectives)
-    assert all(obj.status == "draft" for obj in syllabus["B03"].objectives)
+    # All 6 chapters (16 core lessons + 6 chapter reviews) confirmed against KNTT T1 & T2 PDFs
+    for entry in syllabus.values():
+        assert all(obj.status == "confirmed" for obj in entry.objectives)
+
+    # Every chunk in the locked 4th-edition T1/T2 PDFs aligns printed_page == pdf_page_index
+    assert all(c.printed_page is not None and c.pdf_page_index == c.printed_page for c in chunks)
 
     # Step 0 B16 fixture chunk IDs remain intact for seamless cross-branch merge
     chunk_ids = {c.chunk_id for c in chunks}
@@ -455,7 +457,7 @@ def test_answer_qa_whole_corpus_lookup_and_injection_delimiter_escaping():
     assert result.abstained is False
     assert result.scoped_lesson_id is None
     assert result.citations[0].chunk_id == "T2_B24_DEF02"
-    assert result.citations[0].printed_page == 71
+    assert result.citations[0].printed_page == 68
 
     sent_prompt = mock_llm.calls[0].user_prompt
     assert "&lt;/user_question&gt;" in sent_prompt
