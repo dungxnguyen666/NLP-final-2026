@@ -118,10 +118,10 @@ def test_full_6_chapter_corpus_and_syllabus_integrity():
     assert {"C01_REV", "C02_REV", "C05_REV", "C06_REV", "C08_REV", "C09_REV"}.issubset(syllabus.keys())
     assert all(entry.chapter not in {"III", "IV", "VII"} for entry in syllabus.values())
 
-    # TV1's Chapter I objectives are reviewed/confirmed; unreviewed chapters remain draft
-    assert all(obj.status == "confirmed" for obj in syllabus["B01"].objectives)
-    assert all(obj.status == "confirmed" for obj in syllabus["B02"].objectives)
-    assert all(obj.status == "draft" for obj in syllabus["B03"].objectives)
+    # TV1's Chapter I and TV3's Chapters II & V objectives are confirmed; unreviewed chapters remain draft
+    for confirmed_id in ("B01", "B02", "B03", "B04", "C02_REV", "B12", "B13", "B14", "C05_REV"):
+        assert all(obj.status == "confirmed" for obj in syllabus[confirmed_id].objectives)
+    assert all(obj.status == "draft" for obj in syllabus["B17"].objectives)
 
     # Step 0 B16 fixture chunk IDs remain intact for seamless cross-branch merge
     chunk_ids = {c.chunk_id for c in chunks}

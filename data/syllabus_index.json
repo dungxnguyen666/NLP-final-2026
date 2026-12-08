@@ -128,12 +128,17 @@
       {
         "id": "B03_O1",
         "text": "Nhận biết bất phương trình bậc nhất hai ẩn và kiểm tra một cặp số (x0; y0) có phải là nghiệm hay không.",
-        "status": "draft"
+        "status": "confirmed"
       },
       {
         "id": "B03_O2",
-        "text": "Biểu diễn được miền nghiệm của bất phương trình bậc nhất hai ẩn trên mặt phẳng tọa độ Oxy.",
-        "status": "draft"
+        "text": "Biểu diễn được miền nghiệm của bất phương trình bậc nhất hai ẩn trên mặt phẳng tọa độ Oxy (phân biệt kể cả bờ và bỏ bờ).",
+        "status": "confirmed"
+      },
+      {
+        "id": "B03_O3",
+        "text": "Vận dụng kiến thức về bất phương trình bậc nhất hai ẩn vào giải quyết bài toán thực tiễn.",
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -145,12 +150,19 @@
       "Đường thẳng ax + by = c trên mặt phẳng tọa độ"
     ],
     "common_misconceptions": [
-      "Quên phân biệt kể cả bờ (dấu <=, >=) hay bỏ bờ (dấu <, >) khi biểu diễn miền nghiệm",
-      "Thử điểm gốc O(0; 0) ngay cả khi đường thẳng bờ đi qua gốc tọa độ"
+      "Quên phân biệt kể cả bờ (dấu <=, >= vẽ nét liền) với bỏ bờ (dấu <, > vẽ nét đứt) khi biểu diễn miền nghiệm",
+      "Thử điểm gốc O(0; 0) ngay cả khi đường thẳng bờ đi qua gốc tọa độ (c = 0)",
+      "Kết luận ngược nửa mặt phẳng chứa hoặc không chứa điểm thử M0 khi so sánh ax0 + by0 với c"
     ],
     "forbidden_future_concepts": [
-      "Quy hoạch tuyến tính đơn hình đại học",
-      "Đạo hàm riêng"
+      "Đạo hàm",
+      "Tích phân",
+      "Vectơ pháp tuyến",
+      "Phương trình tổng quát của đường thẳng",
+      "Tam thức bậc hai",
+      "Quy hoạch tuyến tính",
+      "Xác suất",
+      "Biến cố"
     ]
   },
   {
@@ -163,13 +175,13 @@
     "objectives": [
       {
         "id": "B04_O1",
-        "text": "Nhận biết hệ bất phương trình bậc nhất hai ẩn và biểu diễn miền nghiệm là giao các nửa mặt phẳng trên Oxy.",
-        "status": "draft"
+        "text": "Nhận biết hệ bất phương trình bậc nhất hai ẩn và biểu diễn được miền nghiệm là giao các nửa mặt phẳng trên mặt phẳng tọa độ Oxy.",
+        "status": "confirmed"
       },
       {
         "id": "B04_O2",
-        "text": "Vận dụng tìm giá trị lớn nhất, giá trị nhỏ nhất của biểu thức F(x, y) = px + qy trên miền đa giác trong bài toán kinh tế đơn giản.",
-        "status": "draft"
+        "text": "Vận dụng tìm giá trị lớn nhất, giá trị nhỏ nhất của biểu thức F(x; y) = ax + by trên miền đa giác bị chặn kể cả biên để giải bài toán thực tiễn.",
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -182,12 +194,18 @@
     ],
     "common_misconceptions": [
       "Lấy hợp thay vì lấy giao các nửa mặt phẳng nghiệm",
-      "Tính thiếu một đỉnh của miền đa giác khi so sánh giá trị F(x, y)"
+      "Tính thiếu một đỉnh của miền đa giác bị chặn khi so sánh giá trị F(x; y)",
+      "Quên điều kiện không âm x >= 0, y >= 0 hoặc quên kiểm tra xem các cạnh biên có thuộc miền nghiệm hay không"
     ],
     "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Tích phân",
       "Nhân tử Lagrange",
-      "Thuật toán Simplex",
-      "Đạo hàm"
+      "Thuật toán đơn hình",
+      "Simplex",
+      "Quy hoạch tuyến tính",
+      "Tam thức bậc hai",
+      "Vectơ pháp tuyến"
     ]
   },
   {
@@ -200,8 +218,8 @@
     "objectives": [
       {
         "id": "C02_O1",
-        "text": "Tổng hợp kĩ năng biểu diễn miền nghiệm và giải bài toán tối ưu bậc nhất hai ẩn thực tiễn.",
-        "status": "draft"
+        "text": "Tổng hợp kĩ năng biểu diễn miền nghiệm và giải bài toán tối ưu bậc nhất hai ẩn thực tiễn trên miền đa giác bị chặn.",
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -213,11 +231,18 @@
       "Đỉnh miền đa giác"
     ],
     "common_misconceptions": [
-      "Bỏ sót điều kiện không âm x >= 0, y >= 0 trong bài toán thực tế"
+      "Bỏ sót điều kiện không âm x >= 0, y >= 0 hoặc đơn vị đo trong bài toán thực tế",
+      "Giải sai giao điểm hai đường thẳng bờ dẫn đến sai tọa độ đỉnh miền đa giác",
+      "Nhầm phần gạch bỏ với phần miền nghiệm khi biểu diễn nhiều bất phương trình cùng lúc"
     ],
     "forbidden_future_concepts": [
       "Đạo hàm",
-      "Quy hoạch phi tuyến"
+      "Tích phân",
+      "Nhân tử Lagrange",
+      "Thuật toán đơn hình",
+      "Quy hoạch phi tuyến",
+      "Tam thức bậc hai",
+      "Vectơ pháp tuyến"
     ]
   },
   {
@@ -230,13 +255,13 @@
     "objectives": [
       {
         "id": "B12_O1",
-        "text": "Hiểu khái niệm số gần đúng, sai số tuyệt đối, độ chính xác và sai số tương đối.",
-        "status": "draft"
+        "text": "Hiểu khái niệm số gần đúng, sai số tuyệt đối, độ chính xác và xác định được sai số tương đối của số gần đúng (với a khác 0).",
+        "status": "confirmed"
       },
       {
         "id": "B12_O2",
-        "text": "Viết được số quy tròn của số gần đúng căn cứ vào độ chính xác d cho trước.",
-        "status": "draft"
+        "text": "Xác định được số quy tròn của số gần đúng với độ chính xác d cho trước (cả phần thập phân và phần số nguyên) và biết dùng máy tính cầm tay tính toán với số gần đúng.",
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -247,11 +272,19 @@
       "Khoảng chứa giá trị đúng [a - d; a + d]"
     ],
     "common_misconceptions": [
-      "Quy tròn đến đúng hàng của d thay vì hàng lớn hơn hàng của d một bậc (ví dụ d = 0,04 phải quy tròn đến hàng phần mười)"
+      "Quy tròn đến đúng hàng của d thay vì hàng lớn hơn một bậc so với hàng của chữ số khác 0 đầu tiên bên trái của d",
+      "Quên thay các chữ số sau hàng làm tròn bằng chữ số 0 khi làm tròn ở phần số nguyên",
+      "Dùng sai số tuyệt đối thay vì sai số tương đối delta_a <= d/|a| để so sánh chất lượng hai phép đo có quy mô khác nhau"
     ],
     "forbidden_future_concepts": [
-      "Khoảng tin cậy thống kê suy diễn",
-      "Phân phối chuẩn Gauss"
+      "Đạo hàm",
+      "Tích phân",
+      "Mẫu số liệu ghép nhóm",
+      "Khoảng tin cậy",
+      "Phân phối chuẩn",
+      "Kiểm định giả thuyết",
+      "Xác suất",
+      "Biến cố"
     ]
   },
   {
@@ -264,13 +297,13 @@
     "objectives": [
       {
         "id": "B13_O1",
-        "text": "Tính được số trung bình, trung vị, tứ phân vị và mốt của mẫu số liệu không ghép nhóm.",
-        "status": "draft"
+        "text": "Lựa chọn và tính được số trung bình, trung vị, tứ phân vị (Q1, Q2, Q3) và mốt của mẫu số liệu không ghép nhóm.",
+        "status": "confirmed"
       },
       {
         "id": "B13_O2",
-        "text": "Giải thích được ý nghĩa và lựa chọn số đặc trưng đo xu thế trung tâm phù hợp khi mẫu có giá trị ngoại lệ.",
-        "status": "draft"
+        "text": "Giải thích được ý nghĩa, vai trò và lựa chọn số đặc trưng đo xu thế trung tâm phù hợp khi mẫu có giá trị bất thường.",
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -282,11 +315,18 @@
     ],
     "common_misconceptions": [
       "Tính trung vị hoặc tứ phân vị mà quên sắp xếp mẫu số liệu theo thứ tự không giảm",
-      "Gộp cả trung vị Q2 vào nửa dưới/nửa trên khi tìm Q1, Q3 đối với mẫu có cỡ lẻ"
+      "Gộp cả trung vị Q2 vào nửa trái/nửa phải khi tìm Q1, Q3 đối với mẫu có cỡ lẻ",
+      "Dùng số trung bình thay cho trung vị làm đại diện khi mẫu số liệu có giá trị bất thường quá lớn hoặc quá bé"
     ],
     "forbidden_future_concepts": [
-      "Mẫu số liệu ghép nhóm lớp 11",
-      "Kiểm định giả thuyết thống kê"
+      "Đạo hàm",
+      "Tích phân",
+      "Mẫu số liệu ghép nhóm",
+      "Phân phối chuẩn",
+      "Kiểm định giả thuyết",
+      "Xác suất",
+      "Biến cố",
+      "Hồi quy tuyến tính"
     ]
   },
   {
@@ -299,13 +339,13 @@
     "objectives": [
       {
         "id": "B14_O1",
-        "text": "Tính được khoảng biến thiên, khoảng tứ phân vị, phương sai và độ lệch chuẩn của mẫu số liệu không ghép nhóm.",
-        "status": "draft"
+        "text": "Tính được và nêu được ý nghĩa của khoảng biến thiên, khoảng tứ phân vị, phương sai và độ lệch chuẩn của mẫu số liệu không ghép nhóm.",
+        "status": "confirmed"
       },
       {
         "id": "B14_O2",
-        "text": "Phát hiện được giá trị bất thường (ngoại lệ) dựa vào khoảng tứ phân vị Q1 - 1,5*Delta_Q và Q3 + 1,5*Delta_Q.",
-        "status": "draft"
+        "text": "Phát hiện được giá trị bất thường (ngoại lệ) dựa vào khoảng tứ phân vị với ngưỡng Q1 - 1,5*Delta_Q và Q3 + 1,5*Delta_Q bằng biểu đồ hộp.",
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -317,12 +357,20 @@
       "Căn bậc hai số học"
     ],
     "common_misconceptions": [
-      "Nhầm công thức phương sai chia cho n - 1 với công thức SGK Toán 10 chia cho n",
-      "So sánh trực tiếp phương sai (đơn vị bình phương) với số trung bình thay vì dùng độ lệch chuẩn"
+      "Nhầm công thức phương sai chia cho n - 1 với công thức chính thức trong SGK Toán 10 KNTT chia cho n",
+      "So sánh trực tiếp phương sai (đơn vị bình phương) với số trung bình thay vì dùng độ lệch chuẩn",
+      "Nhầm khoảng tứ phân vị Delta_Q = Q3 - Q1 với khoảng biến thiên của nửa dưới mẫu hoặc quên sắp xếp mẫu trước khi tìm Q1, Q3"
     ],
     "forbidden_future_concepts": [
-      "Phương sai mẫu số liệu ghép nhóm lớp 12",
-      "Phân tích phương sai ANOVA"
+      "Đạo hàm",
+      "Tích phân",
+      "Mẫu số liệu ghép nhóm",
+      "Phân tích phương sai",
+      "ANOVA",
+      "Phân phối chuẩn",
+      "Xác suất",
+      "Biến cố",
+      "Hồi quy tuyến tính"
     ]
   },
   {
@@ -335,8 +383,8 @@
     "objectives": [
       {
         "id": "C05_O1",
-        "text": "Tổng hợp phân tích mẫu số liệu không ghép nhóm qua sai số, xu thế trung tâm, độ phân tán và giá trị ngoại lệ.",
-        "status": "draft"
+        "text": "Tổng hợp phân tích mẫu số liệu không ghép nhóm qua quy tròn sai số, xu thế trung tâm, độ phân tán và giá trị bất thường.",
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -349,11 +397,19 @@
       "Phương sai, độ lệch chuẩn"
     ],
     "common_misconceptions": [
-      "Quên sắp xếp mẫu trước khi tìm tứ phân vị và ngoại lệ"
+      "Quên sắp xếp mẫu theo thứ tự không giảm trước khi tìm trung vị, tứ phân vị và giá trị bất thường",
+      "Quy tròn số gần đúng sai hàng so với độ chính xác d",
+      "Đánh giá độ phân tán chỉ bằng khoảng biến thiên R mà bỏ qua ảnh hưởng của giá trị bất thường"
     ],
     "forbidden_future_concepts": [
+      "Đạo hàm",
+      "Tích phân",
       "Mẫu số liệu ghép nhóm",
-      "Hồi quy tuyến tính"
+      "Phân phối chuẩn",
+      "Kiểm định giả thuyết",
+      "Hồi quy tuyến tính",
+      "Xác suất",
+      "Biến cố"
     ]
   },
   {
