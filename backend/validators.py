@@ -1,4 +1,4 @@
-"""Deterministic non-LLM lesson-plan validators (TV3 Step 1)."""
+"""Deterministic non-LLM lesson-plan validators and SymPy math bridge (TV3)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from unicodedata import normalize
 
 from pydantic import ValidationError
 
+from .math_verifier import check_tier_spec_consistency, verify_plan_math
 from .schemas import CurriculumSpec, Issue, LessonPlan, RetrievedContext
 
 _CHUNK_LESSON_RE = re.compile(
@@ -640,12 +641,81 @@ def _validate_scope_keywords(plan: LessonPlan, spec: CurriculumSpec | None = Non
     return issues
 
 
+def _validate_math(plan: LessonPlan) -> list[Issue]:
+    """Group 7: Verify tier math specifications via SymPy and check task-vs-spec consistency."""
+    issues: list[Issue] = []
+    tier_slots = [
+        (i, j, act, tier)
+        for i, act in enumerate(plan.activities)
+        for j, tier in enumerate(act.tiers)
+    ]
+    if not tier_slots:
+        return issues
+
+    results = verify_plan_math(plan)
+    for (i, j, act, tier), res in zip(tier_slots, results, strict=True):
+        verif_path = f"activities[{i}].tiers[{j}].verification"
+        if res.status == "FAIL":
+            issues.append(
+                Issue(
+                    severity="critical",
+                    source="math_verifier",
+                    code="MATH_VERIFICATION_FAILED",
+                    activity_id=act.id,
+                    field_path=verif_path,
+                    evidence=res.reason or f"Kiểm chứng toán học thất bại tại '{verif_path}'.",
+                    suggestion=(
+                        f"Cập nhật đáp án và verification theo kết quả tính chính xác: {res.computed_answer}."
+                    ),
+                )
+            )
+        elif res.status == "ERROR":
+            issues.append(
+                Issue(
+                    severity="critical",
+                    source="math_verifier",
+                    code="MATH_VERIFICATION_ERROR",
+                    activity_id=act.id,
+                    field_path=verif_path,
+                    evidence=res.reason or f"Lỗi kiểm chứng toán học tại '{verif_path}'.",
+                    suggestion="Kiểm tra lại tham số và biểu thức toán học trong verification spec.",
+                )
+            )
+        elif res.status == "UNSUPPORTED":
+            issues.append(
+                Issue(
+                    severity="minor",
+                    source="math_verifier",
+                    code="MATH_VERIFICATION_UNSUPPORTED",
+                    activity_id=act.id,
+                    field_path=verif_path,
+                    evidence=res.reason or f"Tầng '{tier.tier}' chưa có verification spec được hỗ trợ.",
+                    suggestion="Bổ sung MathVerificationSpec phù hợp nếu là dạng toán định lượng, hoặc chuyển giáo viên/Critic rà soát.",
+                )
+            )
+        elif res.status == "PASS":
+            for warning in check_tier_spec_consistency(tier):
+                issues.append(
+                    Issue(
+                        severity="minor",
+                        source="math_verifier",
+                        code="MATH_TASK_SPEC_MISMATCH",
+                        activity_id=act.id,
+                        field_path=f"activities[{i}].tiers[{j}].task",
+                        evidence=warning,
+                        suggestion="Đối chiếu lại đề bài, đáp án và tham số verification để đảm bảo nhất quán.",
+                    )
+                )
+
+    return issues
+
+
 def run_validators(
     plan: LessonPlan,
     spec: CurriculumSpec | None = None,
     context: RetrievedContext | None = None,
 ) -> list[Issue]:
-    """Run hard validators (schema, time, profile, objective, citation, scope)."""
+    """Run hard validators (schema, time, profile, objective, citation, scope, math)."""
     issues: list[Issue] = []
     issues.extend(_validate_schema_structure(plan))
     issues.extend(_validate_time(plan, spec))
@@ -653,4 +723,5 @@ def run_validators(
     issues.extend(_validate_objectives(plan, spec))
     issues.extend(_validate_citations(plan, spec, context))
     issues.extend(_validate_scope_keywords(plan, spec))
+    issues.extend(_validate_math(plan))
     return issues

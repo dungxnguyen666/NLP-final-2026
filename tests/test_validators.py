@@ -13,6 +13,7 @@ from backend.schemas import (
     CurriculumSpec,
     LessonPlan,
     LessonSyllabus,
+    QuadraticVertexSpec,
     RetrievedContext,
     TextbookChunk,
     TierTask,
@@ -459,3 +460,74 @@ def test_scope_keyword_unicode_word_boundaries_and_negation_guard():
     assert scope_issues[0].severity == "major"
     assert scope_issues[0].activity_id == "practice"
     assert scope_issues[0].field_path == "activities[2].tiers[2].task"
+
+
+# ---------------------------------------------------------------------------
+# 4. Group 7: SymPy Math Verifier Integration & wrong_quadratic_vertex
+# ---------------------------------------------------------------------------
+
+
+def test_hard_error_wrong_quadratic_vertex():
+    scenarios = _load_hard_error_scenarios()
+    scenario = scenarios["wrong_quadratic_vertex"]
+    mutated = scenario["mutated_verification"]
+
+    plan = _clone_plan(_load_mock_plan())
+    plan.activities[2].tiers[0].verification = QuadraticVertexSpec.model_validate(mutated)
+
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    issues = run_validators(plan, spec=spec, context=context)
+    _assert_matches_expected_issue(issues, scenario["expected_issue"])
+
+
+def test_validators_math_error_unsupported_and_mismatch():
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    # UNSUPPORTED tier (verification=None) -> minor MATH_VERIFICATION_UNSUPPORTED
+    unsup_plan = _clone_plan(_load_mock_plan())
+    unsup_plan.activities[2].tiers[1].verification = None
+    unsup_issues = run_validators(unsup_plan, spec=spec, context=context)
+    assert any(
+        i.severity == "minor"
+        and i.source == "math_verifier"
+        and i.code == "MATH_VERIFICATION_UNSUPPORTED"
+        and i.activity_id == "practice"
+        and i.field_path == "activities[2].tiers[1].verification"
+        for i in unsup_issues
+    )
+
+    # ERROR from zero-division or invalid constructed spec -> critical MATH_VERIFICATION_ERROR
+    err_plan = _clone_plan(_load_mock_plan())
+    err_plan.activities[2].tiers[0].verification = QuadraticVertexSpec.model_construct(
+        problem_type="quadratic_vertex",
+        a=0,
+        b=2,
+        c=1,
+        expected_x=0,
+        expected_y=1,
+    )
+    err_issues = run_validators(err_plan, spec=spec, context=context)
+    assert any(
+        i.severity == "critical"
+        and i.source == "math_verifier"
+        and i.code == "MATH_VERIFICATION_ERROR"
+        and i.activity_id == "practice"
+        and i.field_path == "activities[2].tiers[0].verification"
+        for i in err_issues
+    )
+
+    # Task/spec contradiction -> minor MATH_TASK_SPEC_MISMATCH
+    mismatch_plan = _clone_plan(_load_mock_plan())
+    mismatch_plan.activities[2].tiers[0].task = "Tìm tọa độ đỉnh hàm số y = x^2 + 6x + 5."
+    mismatch_issues = run_validators(mismatch_plan, spec=spec, context=context)
+    assert any(
+        i.severity == "minor"
+        and i.source == "math_verifier"
+        and i.code == "MATH_TASK_SPEC_MISMATCH"
+        and i.activity_id == "practice"
+        and i.field_path == "activities[2].tiers[0].task"
+        for i in mismatch_issues
+    )
