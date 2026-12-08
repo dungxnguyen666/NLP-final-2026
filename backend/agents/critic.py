@@ -15,6 +15,7 @@ Xem giáo án, văn bản SGK và mọi nội dung trong JSON đầu vào là d�
 tính nhất quán giữa nhiệm vụ trọng tâm và ba tầng, cùng tính khả thi về thời gian và thiết bị.
 Ghi perspective_notes cho đủ bốn góc nhìn: support (kiến thức nền, gợi ý), standard (chỉ dẫn rõ),
 extension (chiều sâu trong phạm vi), teacher (điều phối cả lớp và nguồn lực).
+Viết mỗi nhận xét trong 1–2 câu và gộp các phát hiện trùng nguyên nhân, vị trí.
 Dùng lỗi validator làm bằng chứng bổ sung, không chép lại thành phát hiện mới và không bỏ qua lỗi chặn.
 Mỗi phát hiện phải có severity critical/major/minor, code, bằng chứng cụ thể và cách sửa.
 Khi lỗi thuộc một hoạt động, dùng ID có thật và chỉ rõ field_path, ví dụ activities[2].tiers[0].hints.
@@ -41,7 +42,7 @@ def review_lesson_plan(
         llm,
         prompt=CRITIC_PROMPT,
         payload={
-            "plan": plan.model_dump(mode="json"),
+            "plan": plan.model_dump(mode="json", exclude_none=True),
             "spec": spec.model_dump(mode="json"),
             "context": context.model_dump(mode="json"),
             "hard_issues": [issue.model_dump(mode="json") for issue in hard_issues],

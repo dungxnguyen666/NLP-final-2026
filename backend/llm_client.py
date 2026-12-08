@@ -7,6 +7,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from math import isfinite
 from pathlib import Path
 from threading import Lock
 from time import perf_counter, sleep
@@ -22,6 +23,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 MAX_BACKOFF_SECONDS = 8
+GROQ_GPT_OSS_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
+GROQ_COMPLETION_LIMITS = {
+    "curriculum_spec": 1300,
+    "lesson_draft": 3400,
+    "lesson_review": 1600,
+    "lesson_patch": 1800,
+    "request_routing": 500,
+}
 Schema = TypeVar("Schema", bound=BaseModel)
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
@@ -59,6 +68,7 @@ class LLMSettings(BaseModel):
     base_url: str = DEFAULT_BASE_URL
     timeout_seconds: float = Field(default=20, gt=0, le=120)
     max_retries: int = Field(default=2, ge=0, le=5)
+    max_retry_wait_seconds: float = Field(default=MAX_BACKOFF_SECONDS, ge=0, le=120)
 
     @classmethod
     def from_env(cls, env_file: Path = ENV_FILE) -> "LLMSettings | None":
@@ -80,6 +90,7 @@ class LLMSettings(BaseModel):
                 base_url=value("LLM_BASE_URL", DEFAULT_BASE_URL),
                 timeout_seconds=value("LLM_TIMEOUT_SECONDS", "20"),
                 max_retries=value("LLM_MAX_RETRIES", "2"),
+                max_retry_wait_seconds=value("LLM_MAX_RETRY_WAIT_SECONDS", str(MAX_BACKOFF_SECONDS)),
             )
             url = httpx.URL(settings.base_url)
             if url.scheme not in ("https", "http") or not url.host or url.userinfo or url.query or url.fragment:
@@ -114,7 +125,8 @@ def _retry_after(response: httpx.Response) -> float | None:
     if not value:
         return None
     try:
-        return max(0, int(value))
+        delay = float(value)
+        return max(0, delay) if isfinite(delay) else None
     except ValueError:
         try:
             deadline = parsedate_to_datetime(value)
@@ -170,16 +182,21 @@ class LLMClient:
             "messages": [
                 {"role": "system", "content": (
                     f"{system_prompt}\nReturn one JSON object matching this JSON Schema:\n"
-                    f"{json.dumps(schema.model_json_schema(), ensure_ascii=False)}"
+                    f"{json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(',', ':'))}"
                 )},
                 {"role": "user", "content": user_prompt},
             ],
             "response_format": {"type": "json_object"},
         }
+        if self._http.base_url.host == "api.groq.com" and self.settings.model in GROQ_GPT_OSS_MODELS:
+            request["max_completion_tokens"] = GROQ_COMPLETION_LIMITS.get(operation, 1600)
+            request["reasoning_effort"] = "low"
         started = perf_counter()
         usage: dict[str, int | None] = dict.fromkeys(_Usage.model_fields)
         retries = 0
         error = None
+        last_rate_limit_wait = None
+        max_retry_wait = self.settings.max_retry_wait_seconds
         try:
             for attempt in range(self.settings.max_retries + 1):
                 retries = attempt
@@ -212,6 +229,8 @@ class LLMClient:
                     exhausted_quota = status == 429 and _provider_code(response) == "insufficient_quota"
                     can_retry = not exhausted_quota and (status in (408, 429) or 500 <= status <= 599)
                     retry_after = _retry_after(response) if can_retry else None
+                    if status == 429:
+                        last_rate_limit_wait = retry_after
                     error = LLMError("insufficient_quota" if exhausted_quota else "api_error", status_code=status)
                 except httpx.TimeoutException:
                     error = LLMError("timeout")
@@ -225,9 +244,9 @@ class LLMClient:
 
                 if not can_retry or attempt == self.settings.max_retries:
                     raise error
-                if retry_after is not None and retry_after > MAX_BACKOFF_SECONDS:
+                if retry_after is not None and retry_after > max_retry_wait:
                     raise error
-                delay = min(MAX_BACKOFF_SECONDS, 0.5 * (2 ** attempt))
+                delay = min(MAX_BACKOFF_SECONDS, max_retry_wait, 0.5 * (2 ** attempt))
                 sleep(max(delay, retry_after or 0))
         finally:
             prompt_tokens = usage["prompt_tokens"] or 0
@@ -246,6 +265,7 @@ class LLMClient:
                 "retries": retries,
                 "status": error.reason if error else "ok",
                 "http_status": error.status_code if error else None,
+                "rate_limit_retry_after_seconds": last_rate_limit_wait,
                 **usage,
             }
             logger.log(logging.WARNING if error else logging.INFO, "llm_call %s", json.dumps(metrics))

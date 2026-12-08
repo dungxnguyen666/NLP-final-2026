@@ -82,6 +82,38 @@ def test_retries_schema_and_rate_limit_and_logs_only_metadata(monkeypatch, caplo
     assert "private-test-key" not in caplog.text
 
 
+def test_groq_waits_for_token_window_when_configured(tmp_path, monkeypatch, caplog):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "LLM_API_KEY=fake\nLLM_MODEL=openai/gpt-oss-120b\nLLM_BASE_URL=https://api.groq.com/openai/v1\n"
+        "LLM_TIMEOUT_SECONDS=20\nLLM_MAX_RETRIES=2\nLLM_MAX_RETRY_WAIT_SECONDS=65\n",
+        encoding="utf-8",
+    )
+    for name in ("LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL", "LLM_TIMEOUT_SECONDS", "LLM_MAX_RETRIES", "LLM_MAX_RETRY_WAIT_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    replies = iter([httpx.Response(429, headers={"Retry-After": "37.5"}), reply('{"score":5}')])
+    sleeps = []
+    monkeypatch.setattr(module, "sleep", sleeps.append)
+
+    def send(request):
+        assert request.url.host == "api.groq.com"
+        assert request.extensions["timeout"]["read"] == 20
+        body = json.loads(request.content)
+        assert body["max_completion_tokens"] == 1600
+        assert body["reasoning_effort"] == "low"
+        return next(replies)
+
+    with closing(LLMClient(
+        LLMSettings.from_env(env_file), transport=httpx.MockTransport(send),
+    )) as client, caplog.at_level(logging.INFO, logger=module.__name__):
+        assert complete(client).score == 5
+
+    assert sleeps == [37.5]
+    record = json.loads(caplog.records[-1].getMessage().split(" ", 1)[1])
+    assert record["rate_limit_retry_after_seconds"] == 37.5
+    assert record["retries"] == 1
+
+
 @pytest.mark.parametrize("failure,expected_attempts,reason", [
     ("timeout", 3, "timeout"),
     ("server_error", 3, "api_error"),

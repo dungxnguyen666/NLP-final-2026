@@ -373,6 +373,11 @@
         "id": "B15_O2",
         "text": "Đọc được tọa độ điểm và tính đồng biến, nghịch biến từ đồ thị hàm số.",
         "status": "confirmed"
+      },
+      {
+        "id": "B15_O3",
+        "text": "Nhận biết quy luật hàm số qua bảng, biểu đồ hoặc công thức và dùng hàm số để mô tả tình huống thực tiễn.",
+        "status": "reviewed"
       }
     ],
     "prerequisite_lessons": [
@@ -414,6 +419,11 @@
         "id": "B16_O3",
         "text": "Nhận xét được tính đồng biến, nghịch biến và giá trị lớn nhất/nhỏ nhất từ đồ thị parabol.",
         "status": "reviewed"
+      },
+      {
+        "id": "B16_O4",
+        "text": "Lập bảng giá trị của hàm số bậc hai và vận dụng bảng hoặc đồ thị để giải quyết bài toán thực tiễn.",
+        "status": "reviewed"
       }
     ],
     "prerequisite_lessons": [
@@ -446,12 +456,12 @@
       {
         "id": "B17_O1",
         "text": "Giải thích được định lí về dấu của tam thức bậc hai từ việc quan sát đồ thị hàm số bậc hai.",
-        "status": "draft"
+        "status": "reviewed"
       },
       {
         "id": "B17_O2",
-        "text": "Giải được bất phương trình bậc hai một ẩn và vận dụng vào bài toán tìm điều kiện tham số đơn giản.",
-        "status": "draft"
+        "text": "Giải được bất phương trình bậc hai một ẩn bằng xét dấu tam thức và vận dụng để giải quyết bài toán thực tiễn.",
+        "status": "reviewed"
       }
     ],
     "prerequisite_lessons": [
@@ -484,12 +494,12 @@
       {
         "id": "B18_O1",
         "text": "Giải được phương trình chứa căn thức dạng sqrt(ax^2 + bx + c) = sqrt(dx^2 + ex + f) và sqrt(ax^2 + bx + c) = dx + e.",
-        "status": "draft"
+        "status": "reviewed"
       },
       {
         "id": "B18_O2",
-        "text": "Thực hiện đúng bước bình phương hai vế và thử lại nghiệm để loại nghiệm ngoại lai.",
-        "status": "draft"
+        "text": "Bình phương hai vế và thử nghiệm vào phương trình gốc, kiểm tra điều kiện dưới căn không âm và vế phải không âm ở dạng căn bằng biểu thức bậc nhất.",
+        "status": "reviewed"
       }
     ],
     "prerequisite_lessons": [
@@ -514,12 +524,12 @@
     "chapter": "VI",
     "track": "algebra",
     "lesson_order": 18,
-    "title": "Bài tập cuối chương VI — Hàm số, đồ thị và ứng dụng",
+    "title": "Bài tập cuối chương VI",
     "objectives": [
       {
         "id": "C06_O1",
-        "text": "Hệ thống hóa khảo sát hàm số bậc hai, xét dấu tam thức bậc hai, giải bất phương trình bậc hai và phương trình quy về bậc hai.",
-        "status": "draft"
+        "text": "Củng cố tập xác định, tập giá trị và chiều biến thiên, vẽ và vận dụng parabol, xét dấu tam thức, giải bất phương trình bậc hai và hai dạng phương trình chứa căn.",
+        "status": "reviewed"
       }
     ],
     "prerequisite_lessons": [

@@ -149,6 +149,27 @@ def test_persisted_faiss_index_matches_dataset_hash():
     assert bundle.index.ntotal == len(chunks)
 
 
+def test_chapter_vi_chunks_use_the_verified_textbook_pages():
+    page_ranges = {"B15": (4, 10), "B16": (11, 18), "B17": (19, 24), "B18": (25, 27), "C06_REV": (28, 29)}
+    source_pages = {
+        "T2_B15_DEF01": 7, "T2_B16_THM01": 14, "T2_B16_EX02": 15, "T2_B16_FIG01": 15,
+        "T2_B17_THM01": 21, "T2_B18_THM01": 25, "T2_B18_THM02": 26,
+        "T2_C06_REV01": 28, "T2_C06_EXR01": 29,
+    }
+    chunks = {
+        chunk.chunk_id: chunk for chunk in load_chunks(DEFAULT_CHUNKS_PATH)
+        if chunk.lesson_id in page_ranges
+    }
+    for chunk in chunks.values():
+        first, last = page_ranges[chunk.lesson_id]
+        assert chunk.printed_page == chunk.pdf_page_index
+        assert first <= chunk.printed_page <= last
+    for chunk_id, page in source_pages.items():
+        assert chunks[chunk_id].printed_page == page
+    assert "-2x^2-2x+4" in chunks["T2_B16_EX02"].content_md
+    assert "x^2-4x+3" in chunks["T2_B17_ACT01"].content_md
+
+
 def test_pdf_extractor_and_geometry_exclusion(tmp_path: Path):
     pdf_path = tmp_path / "sample_t1.pdf"
     doc = pymupdf.open()
@@ -409,7 +430,7 @@ def test_answer_qa_scoped_citation_and_printed_page_autocorrection():
     assert len(result.citations) == 1
     assert result.citations[0].chunk_id == "T2_B16_THM01"
     assert result.citations[0].lesson_id == "B16"
-    assert result.citations[0].printed_page == 12
+    assert result.citations[0].printed_page == 14
     assert result.citations[0].quote != ""
 
 

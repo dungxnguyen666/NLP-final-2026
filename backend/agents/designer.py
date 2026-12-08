@@ -28,8 +28,11 @@ Thiết kế một nhiệm vụ trọng tâm, cùng sản phẩm và điểm ch�
 Trong luyện tập phân hóa, dùng support với gợi ý từng bước, standard với yêu cầu rõ ràng và tự làm,
 extension với câu hỏi sâu hơn trong phạm vi. Các nhóm làm song song, không cộng thời gian của từng nhóm.
 Ghi cách tổ chức, sản phẩm dự kiến, phiếu học sinh và đáp án riêng dành cho giáo viên.
-Với bài toán thuộc dạng kiểm chứng được, cung cấp verification phù hợp với đề và đáp án.
-Tuân thủ ngân sách thời gian, thiết bị và khái niệm bị giới hạn. Chỉ trích source_chunk_ids được cấp.
+Viết ngắn gọn, mỗi chỉ dẫn 1–2 câu. Dùng các giá trị mặc định cho những trường tùy chọn không cần thiết.
+Dùng một hoạt động luyện tập chung có ba tầng. Có thể để tiers rỗng trong các hoạt động còn lại.
+Với bài toán thuộc dạng kiểm chứng được, điền verification đúng với đề và đáp án, ví dụ quadratic_vertex cho tọa độ đỉnh.
+Phân bổ minutes theo time_allocation. Kiểm tra tổng minutes của mọi hoạt động cộng buffer_min không vượt duration_min.
+Tuân thủ thiết bị và khái niệm bị giới hạn. Chỉ trích source_chunk_ids được cấp.
 Nếu có repair_issues, soạn lại toàn giáo án để xử lý các lỗi này trong cùng phạm vi và mục tiêu đã khóa.
 """.strip()
 
@@ -163,8 +166,8 @@ def patch_lesson_plan(
         llm,
         prompt=PATCH_PROMPT,
         payload={
-            "plan": plan.model_dump(mode="json"),
-            "review": review.model_dump(mode="json"),
+            "plan": plan.model_dump(mode="json", exclude_none=True),
+            "review": review.model_dump(mode="json", exclude_none=True),
             "hard_issues": [issue.model_dump(mode="json") for issue in hard_issues],
             "allowed_activity_fields": {
                 target: sorted(".".join(path) for path in paths) for target, paths in allowed_fields.items()

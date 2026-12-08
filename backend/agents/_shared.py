@@ -27,7 +27,7 @@ def complete(
     with client_context as client:
         return client.complete(
             system_prompt=prompt,
-            user_prompt=json.dumps(payload, ensure_ascii=False),
+            user_prompt=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             schema=schema,
             operation=operation,
             prompt_version=f"{operation}-v1",

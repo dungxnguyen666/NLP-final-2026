@@ -79,6 +79,19 @@ def test_curriculum_cannot_replace_confirmed_inputs(lesson_inputs):
     assert "T2_B17_DEF01" not in spec.allowed_chunk_ids
 
 
+def test_curriculum_fits_an_over_budget_allocation_to_the_locked_duration(lesson_inputs):
+    plan, syllabus, context = lesson_inputs
+    llm = MockLLMClient([CurriculumSpec(
+        lesson_id="B16", title="Hàm số bậc hai", duration_min=45, buffer_min=5,
+        time_allocation={"warmup": 5, "theory": 15, "practice": 30},
+    )])
+
+    spec = build_curriculum_spec(context, plan.profile, syllabus.objectives, llm=llm)
+
+    assert spec.time_allocation == {"warmup": 4, "theory": 12, "practice": 24}
+    assert sum(spec.time_allocation.values()) + spec.buffer_min == plan.profile.duration_min
+
+
 def test_draft_rejects_out_of_scope_citations(lesson_inputs):
     plan, syllabus, context = lesson_inputs
     spec = build_curriculum_spec(context, plan.profile, syllabus.objectives, llm=MockLLMClient())

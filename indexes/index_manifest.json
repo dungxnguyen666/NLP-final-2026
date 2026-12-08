@@ -1,9 +1,9 @@
 {
   "schema_version": "4.0.0",
-  "dataset_hash": "1bc9ef97c6a27cf8639bb203453d27d766c27a5e9d13ed2c8b0161bb94345ba6",
+  "dataset_hash": "e445a75cc984d286699ffa2c171bc87b43ea31087699d524c3a8bd3bdec6128c",
   "embedding_model": "deterministic-vn-math-v1-384d",
   "dimension": 384,
-  "chunk_count": 92,
+  "chunk_count": 95,
   "lesson_count": 22,
   "core_lesson_count": 16,
   "review_section_count": 6

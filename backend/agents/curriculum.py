@@ -17,9 +17,29 @@ Mục tiêu reviewed hoặc draft chỉ là mục tiêu tạm. Nếu danh sách 
 Tóm tắt kiến thức nền có căn cứ, nêu khái niệm ngoài phạm vi nếu xác định được từ học liệu hoặc ghi chú phạm vi,
 và không biến bài nền thành mục tiêu mới. Chỉ dùng mã chunk được cấp.
 Đề xuất số tiết phù hợp và chia thời lượng khả dụng thành các giai đoạn có số phút dương.
-Tổng thời lượng các giai đoạn không vượt duration_min trừ buffer_min. Khi chia nhiều tiết,
+Tính duration_min trừ buffer_min trước khi phân bổ. Cộng lại các giai đoạn và kiểm tra chúng không vượt kết quả đó. Khi chia nhiều tiết,
 time_allocation vẫn là phân bổ trong tổng thời lượng đã cấp. Trả về CurriculumSpec.
 """.strip()
+
+
+def _fit_time_allocation(allocation: dict[str, int], available_minutes: int) -> dict[str, int]:
+    if not allocation or any(minutes <= 0 for minutes in allocation.values()):
+        raise ValueError("Curriculum time allocation must contain positive phase durations.")
+    if len(allocation) > available_minutes:
+        raise ValueError("Curriculum time budget cannot fit all phases.")
+    total = sum(allocation.values())
+    if total <= available_minutes:
+        return allocation
+
+    # Reserve one minute per phase, then apportion the rest using integer arithmetic.
+    remaining = available_minutes - len(allocation)
+    scaled = {}
+    cumulative = 0
+    for phase, minutes in allocation.items():
+        previous = cumulative
+        cumulative += minutes
+        scaled[phase] = 1 + cumulative * remaining // total - previous * remaining // total
+    return scaled
 
 
 def build_curriculum_spec(
@@ -46,11 +66,7 @@ def build_curriculum_spec(
         schema=CurriculumSpec,
         operation="curriculum_spec",
     )
-    allocation = spec.time_allocation
-    if not allocation or any(minutes <= 0 for minutes in allocation.values()):
-        raise ValueError("Curriculum time allocation must contain positive phase durations.")
-    if sum(allocation.values()) + buffer_min > profile.duration_min:
-        raise ValueError("Curriculum time allocation exceeds the classroom time budget.")
+    allocation = _fit_time_allocation(spec.time_allocation, profile.duration_min - buffer_min)
 
     return spec.model_copy(update={
         "schema_version": SCHEMA_VERSION,
@@ -58,5 +74,6 @@ def build_curriculum_spec(
         "confirmed_objectives": objectives,
         "duration_min": profile.duration_min,
         "buffer_min": buffer_min,
+        "time_allocation": allocation,
         "allowed_chunk_ids": sorted(context.all_chunk_ids()),
     })
