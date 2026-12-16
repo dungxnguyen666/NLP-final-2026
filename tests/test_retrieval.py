@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
+import numpy as np
 import pymupdf
 import pytest
 
@@ -14,8 +16,11 @@ from backend.ingest import (
     DEFAULT_INDEX_DIR,
     DEFAULT_SYLLABUS_PATH,
     REQUIRED_CORE_LESSONS,
+    DeterministicTextEmbedder,
+    OpenAICompatibleEmbedder,
     build_faiss_index,
     compute_dataset_hash,
+    create_default_embedder,
     extract_pdf_to_markdown,
     load_chunks,
     load_faiss_index,
@@ -517,3 +522,131 @@ def test_rag_recall_at_5_and_zero_scope_leakage_on_24_gold_queries():
     assert report.case_count == 24
     assert report.scope_leakage_rate == 0.0
     assert report.recall_at_k >= 0.90
+
+
+def test_openai_embedder_batches_dimensions_and_env_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "LLM_BASE_URL=https://api.groq.com/openai/v1",
+                "LLM_API_KEY=gsk-groq-secret",
+                "OPENAI_API_KEY=sk-openai-test",
+                "EMBEDDING_MODEL=text-embedding-3-large",
+                "EMBEDDING_DIMENSIONS=1536",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for var in ("EMBEDDING_MODEL", "EMBEDDING_API_KEY", "OPENAI_API_KEY", "EMBEDDING_BASE_URL", "EMBEDDING_DIMENSIONS", "LLM_BASE_URL", "LLM_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setattr("backend.ingest.sleep", lambda _s: None)
+
+    seen_requests: list[tuple[str, str, dict]] = []
+    attempt_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempt_count
+        attempt_count += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append((str(request.url), request.headers.get("Authorization", ""), body))
+        if attempt_count == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": {"code": "rate_limit_exceeded"}})
+
+        dim = body["dimensions"]
+        # Return out-of-order indices to confirm index sorting
+        data = [
+            {
+                "index": idx,
+                "embedding": [float(idx + 1) if d == idx % dim else 0.1 for d in range(dim)],
+            }
+            for idx in reversed(range(len(body["input"])))
+        ]
+        return httpx.Response(200, json={"data": data})
+
+    embedder = OpenAICompatibleEmbedder(
+        batch_size=2,
+        max_retries=2,
+        env_file=env_file,
+        transport=httpx.MockTransport(handler),
+    )
+    assert embedder.model_name == "text-embedding-3-large-1536d"
+    vectors = embedder.encode(["Mệnh đề", "Tập hợp", "Hàm số bậc hai", "Parabol", "Tổ hợp"])
+
+    assert vectors.shape == (5, 1536)
+    assert vectors.dtype == np.float32
+    norms = np.linalg.norm(vectors, axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-5)
+
+    # First batch retried once + 2nd batch + 3rd batch = 4 HTTP calls, strictly targeting OpenAI endpoint
+    assert len(seen_requests) == 4
+    assert all(url == "https://api.openai.com/v1/embeddings" for url, _, _ in seen_requests)
+    assert all(auth == "Bearer sk-openai-test" for _, auth, _ in seen_requests)
+    assert [len(body["input"]) for _, _, body in seen_requests] == [2, 2, 2, 1]
+
+
+def test_create_default_embedder_auto_and_explicit_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for var in ("EMBEDDING_BACKEND", "EMBEDDING_API_KEY", "OPENAI_API_KEY", "EMBEDDING_MODEL", "EMBEDDING_BASE_URL", "EMBEDDING_DIMENSIONS"):
+        monkeypatch.delenv(var, raising=False)
+
+    env_no_key = tmp_path / "no_key.env"
+    env_no_key.write_text("LLM_API_KEY=gsk-only\nLLM_BASE_URL=https://api.groq.com/openai/v1\n", encoding="utf-8")
+    assert isinstance(create_default_embedder(env_file=env_no_key), DeterministicTextEmbedder)
+
+    env_with_key = tmp_path / "openai.env"
+    env_with_key.write_text("OPENAI_API_KEY=sk-test-123\n", encoding="utf-8")
+    auto_emb = create_default_embedder(env_file=env_with_key)
+    assert isinstance(auto_emb, OpenAICompatibleEmbedder)
+    assert auto_emb.model_name == "text-embedding-3-large"
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "deterministic")
+    assert isinstance(create_default_embedder(env_file=env_with_key), DeterministicTextEmbedder)
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "openai")
+    explicit_emb = create_default_embedder(env_file=env_with_key)
+    assert isinstance(explicit_emb, OpenAICompatibleEmbedder)
+
+
+def test_scoped_retriever_preserves_persisted_index_when_embedding_model_differs(tmp_path: Path):
+    class _FakeOpenAIEmbedder:
+        model_name = "text-embedding-3-large"
+        dimension = 8
+
+        def encode(self, texts):
+            arr = np.ones((len(texts), 8), dtype=np.float32)
+            for i in range(len(texts)):
+                arr[i, i % 8] += 2.0
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            return arr / norms
+
+    tmp_chunks = tmp_path / "chunks.jsonl"
+    tmp_syllabus = tmp_path / "syllabus.json"
+    tmp_index = tmp_path / "idx"
+    tmp_chunks.write_text((FIXTURES_DIR / "mock_chunks.jsonl").read_text(encoding="utf-8"), encoding="utf-8")
+    tmp_syllabus.write_text((FIXTURES_DIR / "mock_syllabus_index.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    chunks = load_chunks(tmp_chunks)
+    syllabus = load_syllabus(tmp_syllabus)
+    ds_hash = compute_dataset_hash(tmp_chunks, tmp_syllabus)
+    build_faiss_index(
+        chunks,
+        syllabus=syllabus,
+        index_dir=tmp_index,
+        embedder=_FakeOpenAIEmbedder(),
+        dataset_hash=ds_hash,
+    )
+
+    retriever = ScopedRetriever(
+        chunks_path=tmp_chunks,
+        syllabus_path=tmp_syllabus,
+        index_dir=tmp_index,
+        embedder=DeterministicTextEmbedder(),
+    )
+    ctx = retriever.retrieve("B16")
+    assert len(ctx.current_lesson_chunks) >= 1
+
+    # Persisted OpenAI index manifest on disk must NOT be clobbered by the offline fallback retriever
+    manifest = load_faiss_index(tmp_index).manifest
+    assert manifest["embedding_model"] == "text-embedding-3-large"
+    assert manifest["dimension"] == 8

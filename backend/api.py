@@ -7,6 +7,7 @@ import math
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Literal
 from unicodedata import normalize
 from uuid import uuid4
@@ -16,15 +17,18 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import validators
+from .agents import critic, designer
 from .exporter import (
     build_export_filename,
     export_markdown,
     export_plan,
     load_chunk_lookup,
 )
-from .graph import build_demo_plan
+from .graph import build_demo_plan, run_graph
 from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
 from .llm_client import LLMClient, LLMError, LLMSettings
+from .patching import merge_allowed_fields
 from .qa import (
     ABSTAIN_FALLBACK_MESSAGE,
     answer_demo_question,
@@ -38,13 +42,20 @@ from .schemas import (
     ActivityPatch,
     ChatCitation,
     ClassroomProfile,
+    CurriculumSpec,
+    GraphState,
+    Issue,
     LessonPlan,
     LessonSyllabus,
     Question,
+    ReviewResult,
     RouteDecision,
     RoutingRequest,
+    RunMetadata,
+    SyllabusObjective,
     TextbookChunk,
     TierTask,
+    TokenUsage,
     VersionSnapshot,
 )
 from .storage import PlanHistory
@@ -407,7 +418,7 @@ def index():
             "Chưa có bản build React. Chạy npm --prefix frontend run build từ thư mục gốc.",
             status_code=503,
         )
-    return FileResponse(entry)
+    return FileResponse(entry, headers={"Cache-Control": "no-cache"})
 
 
 # ---------------------------------------------------------------------------
@@ -441,17 +452,308 @@ def list_plans(request: Request, response: Response):
     return history.list(session_id(request, response))
 
 
+def _safe_dataset_hash() -> str:
+    try:
+        return get_default_retriever().dataset_hash
+    except Exception:
+        return ""
+
+
+def _persist_graph_result(
+    sid: str,
+    result: GraphState,
+    *,
+    parent_plan: LessonPlan | None = None,
+) -> tuple[LessonPlan, VersionSnapshot]:
+    """Persist GraphState history/rollback and RunMetadata into SQLite storage."""
+    if result.status == "FAILED" and result.plan is None:
+        detail = "; ".join(
+            f"{issue.code}: {issue.evidence}" for issue in result.hard_issues if issue.evidence
+        ) or "Không thể tạo giáo án từ hệ thống Multi-Agent."
+        raise HTTPException(status_code=502, detail=detail)
+
+    existing_plans = history.list(sid)
+    base_version = max((p.version for p in existing_plans), default=0)
+
+    winning_snapshot: VersionSnapshot | None = None
+    last_saved: VersionSnapshot | None = None
+    winning_id = result.plan.id if result.plan is not None else None
+
+    if result.history:
+        for idx, snap in enumerate(result.history):
+            seq_version = base_version + idx + 1
+            snap_plan = snap.plan
+            updates: dict[str, Any] = {"version": seq_version}
+            if idx == 0 and parent_plan is not None:
+                updates["parent_id"] = parent_plan.id
+            if result.plan is not None and snap_plan.id == winning_id:
+                updates["review_status"] = result.plan.review_status
+                updates["warnings"] = list(result.plan.warnings)
+            updated_plan = snap_plan.model_copy(update=updates)
+            saved_snap = history.save_version(
+                sid,
+                snap.model_copy(update={"version": seq_version, "plan": updated_plan}),
+            )
+            last_saved = saved_snap
+            if updated_plan.id == winning_id:
+                winning_snapshot = saved_snap
+
+        if winning_snapshot is None:
+            winning_snapshot = last_saved
+        assert winning_snapshot is not None and last_saved is not None
+
+        if winning_snapshot.plan.id != last_saved.plan.id:
+            rb_version = base_version + len(result.history) + 1
+            rb_plan = winning_snapshot.plan.model_copy(
+                update={
+                    "id": uuid4().hex,
+                    "parent_id": last_saved.plan.id,
+                    "version": rb_version,
+                }
+            )
+            winning_snapshot = history.save_version(
+                sid,
+                VersionSnapshot(
+                    version=rb_version,
+                    plan=rb_plan,
+                    hard_issues=list(winning_snapshot.hard_issues),
+                    math_results=list(winning_snapshot.math_results),
+                    review=winning_snapshot.review,
+                    patched_activity_ids=list(winning_snapshot.patched_activity_ids),
+                    diff_summary=[
+                        "Khôi phục phiên bản tối ưu nhất sau kiểm định (rollback tự động)."
+                    ],
+                ),
+            )
+    else:
+        assert result.plan is not None
+        seq_version = base_version + 1
+        updates = {"version": seq_version}
+        if parent_plan is not None:
+            updates["parent_id"] = parent_plan.id
+        saved_plan = result.plan.model_copy(update=updates)
+        winning_snapshot = history.save_version(
+            sid,
+            VersionSnapshot(
+                version=seq_version,
+                plan=saved_plan,
+                hard_issues=list(result.hard_issues),
+                math_results=list(result.math_results),
+                review=result.review,
+                patched_activity_ids=[],
+                diff_summary=[],
+            ),
+        )
+
+    if result.metadata is not None:
+        history.save_run_log(sid, result.metadata, plan_id=winning_snapshot.plan.id)
+
+    return winning_snapshot.plan, winning_snapshot
+
+
+def _generate_plan_via_graph(
+    sid: str,
+    profile: ClassroomProfile,
+    *,
+    lesson_id: str | None = None,
+    custom_objectives: list[str] | None = None,
+    natural_request: str | None = None,
+    parent_plan: LessonPlan | None = None,
+) -> tuple[LessonPlan, VersionSnapshot]:
+    """Run the real Multi-Agent LangGraph workflow and persist all reviewed snapshots."""
+    target_lesson_id = (lesson_id or "B16").strip()
+    state = GraphState(
+        request=RoutingRequest(
+            mode="create",
+            text=(natural_request or "").strip(),
+            lesson_id=target_lesson_id,
+            objectives=custom_objectives,
+            profile=profile,
+        ),
+        profile=profile,
+        metadata=RunMetadata(run_id=uuid4().hex, dataset_hash=_safe_dataset_hash()),
+    )
+    result = run_graph(state)
+    return _persist_graph_result(sid, result, parent_plan=parent_plan)
+
+
+def _build_local_edit_spec(plan: LessonPlan, context: Any) -> CurriculumSpec:
+    syllabus_map = _load_syllabus_map()
+    lesson_id = plan.lesson_id or context.lesson_id
+    entry = syllabus_map.get(lesson_id)
+    by_text = {obj.text: obj for obj in entry.objectives} if entry else {}
+    confirmed = []
+    for idx, text in enumerate(plan.objectives, start=1):
+        matched = by_text.get(text)
+        if matched is not None:
+            confirmed.append(matched.model_copy(update={"status": "confirmed"}))
+        else:
+            confirmed.append(
+                SyllabusObjective(id=f"{lesson_id}_OBJ_{idx}", text=text, status="confirmed")
+            )
+    return CurriculumSpec(
+        lesson_id=lesson_id,
+        title=plan.title,
+        duration_min=plan.profile.duration_min,
+        buffer_min=plan.buffer_min,
+        confirmed_objectives=confirmed,
+        allowed_chunk_ids=sorted(context.all_chunk_ids()),
+        forbidden_concepts=list(entry.forbidden_future_concepts) if entry else [],
+    )
+
+
+def _apply_ai_local_edit(
+    sid: str,
+    plan: LessonPlan,
+    target: Activity,
+    instruction: str,
+    *,
+    client: Any,
+) -> tuple[LessonPlan | None, VersionSnapshot | None, bool, str | None]:
+    """Use Designer surgical patch + Validators/SymPy + Critic on a single local activity edit."""
+    started = perf_counter()
+    usage_before = getattr(client, "token_usage", TokenUsage())
+    if not isinstance(usage_before, TokenUsage):
+        usage_before = TokenUsage()
+
+    editable_fields = (
+        "description",
+        "teacher_action",
+        "student_action",
+        "expected_product",
+        "tiers",
+        "minutes",
+    )
+    directive_issues = [
+        Issue(
+            severity="major",
+            source="critic",
+            code="TEACHER_EDIT",
+            activity_id=target.id,
+            field_path=field,
+            evidence=f"Yêu cầu chỉnh sửa cục bộ của giáo viên: {instruction}",
+            suggestion=instruction,
+        )
+        for field in editable_fields
+    ]
+    teacher_review = ReviewResult(
+        passed=False,
+        blocking_count=1,
+        quality_score=70.0,
+        issues=directive_issues,
+    )
+    patch = designer.patch_lesson_plan(plan, teacher_review, [], llm=client)
+    if patch.requires_replan:
+        return None, None, True, patch.reason
+
+    candidate = merge_allowed_fields(plan, patch)
+    if candidate is plan:
+        raise ValueError("Patch produced no changes.")
+
+    hard_issues: list[Issue] = []
+    math_results: list[Any] = []
+    review: ReviewResult | None = None
+    review_status = "VERIFIED"
+    warnings = list(candidate.warnings)
+
+    syllabus_map = _load_syllabus_map()
+    if plan.lesson_id and plan.lesson_id in syllabus_map:
+        context = retrieve_context(plan.lesson_id, plan.profile)
+        spec = _build_local_edit_spec(candidate, context)
+        hard_issues, math_results = validators.run_validators_with_math(candidate, spec, context)
+        review = critic.review_lesson_plan(candidate, spec, context, hard_issues, llm=client)
+        blocked = review.blocking_count > 0 or any(
+            issue.severity == "critical" for issue in (*hard_issues, *review.issues)
+        )
+        if blocked:
+            review_status = "NEEDS_REVIEW"
+            warnings.append("Giáo án sau chỉnh sửa cục bộ còn cảnh báo cần giáo viên rà soát.")
+            warnings.extend(
+                f"{issue.code}: {issue.evidence} {issue.suggestion}"
+                for issue in (*hard_issues, *review.issues)
+            )
+    else:
+        hard_issues, math_results = validators.run_validators_with_math(candidate, None, None)
+        if any(issue.severity == "critical" for issue in hard_issues):
+            review_status = "NEEDS_REVIEW"
+
+    existing_plans = history.list(sid)
+    next_version = max((p.version for p in existing_plans), default=0) + 1
+    final_plan = candidate.model_copy(
+        update={
+            "version": next_version,
+            "review_status": review_status,
+            "warnings": list(dict.fromkeys(warnings)),
+        }
+    )
+    saved_snapshot = history.save_version(
+        sid,
+        VersionSnapshot(
+            version=next_version,
+            plan=final_plan,
+            hard_issues=hard_issues,
+            math_results=math_results,
+            review=review,
+            patched_activity_ids=[target.id],
+            diff_summary=[f"Chỉnh sửa cục bộ AI hoạt động '{target.id}': {instruction}"],
+        ),
+    )
+
+    usage_after = getattr(client, "token_usage", TokenUsage())
+    if not isinstance(usage_after, TokenUsage):
+        usage_after = TokenUsage()
+    delta_usage = TokenUsage(
+        prompt_tokens=max(0, usage_after.prompt_tokens - usage_before.prompt_tokens),
+        completion_tokens=max(0, usage_after.completion_tokens - usage_before.completion_tokens),
+        total_tokens=max(0, usage_after.total_tokens - usage_before.total_tokens),
+    )
+    settings = getattr(client, "settings", None)
+    history.save_run_log(
+        sid,
+        RunMetadata(
+            run_id=uuid4().hex,
+            model=getattr(settings, "model", "") or "",
+            dataset_hash=_safe_dataset_hash(),
+            latency_ms=round((perf_counter() - started) * 1000),
+            token_usage=delta_usage,
+        ),
+        plan_id=saved_snapshot.plan.id,
+    )
+    return saved_snapshot.plan, saved_snapshot, False, None
+
+
 @app.get("/api/sessions/snapshots", response_model=list[VersionSnapshot])
 def list_session_snapshots(request: Request, response: Response):
     """List all stored VersionSnapshots (with diffs, review & issues) in current session."""
     return history.list_snapshots(session_id(request, response), ascending=False)
 
 
+@app.get("/api/sessions/run-logs", response_model=list[RunMetadata])
+def list_session_run_logs(
+    request: Request,
+    response: Response,
+    plan_id: str | None = Query(default=None),
+):
+    """List persisted Multi-Agent execution logs (model, latency, token usage) in current session."""
+    return history.list_run_logs(session_id(request, response), plan_id=plan_id)
+
+
 @app.post("/api/plans", response_model=LessonPlan, status_code=201)
 def create_plan(payload: CreatePlanRequest, request: Request, response: Response):
+    sid = session_id(request, response)
     profile = ClassroomProfile.model_validate(
         payload.model_dump(exclude={"lesson_id", "objectives", "natural_request"})
     )
+    if getattr(request.app.state, "llm_client", None) is not None:
+        saved_plan, _ = _generate_plan_via_graph(
+            sid,
+            profile,
+            lesson_id=payload.lesson_id,
+            custom_objectives=payload.objectives,
+            natural_request=payload.natural_request,
+        )
+        return saved_plan
+
     if payload.lesson_id is None and payload.objectives is None and not payload.natural_request:
         plan = build_demo_plan(profile)
     else:
@@ -461,7 +763,7 @@ def create_plan(payload: CreatePlanRequest, request: Request, response: Response
             custom_objectives=payload.objectives,
             natural_request=payload.natural_request,
         )
-    return history.save(session_id(request, response), plan)
+    return history.save(sid, plan)
 
 
 @app.get("/api/plans/{plan_id}", response_model=LessonPlan)
@@ -535,17 +837,54 @@ def chat_edit_plan(
         target = next((act for act in plan.activities if act.id == decision.activity_id), None)
         if target is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy hoạt động cần chỉnh sửa.")
+
+        client = getattr(request.app.state, "llm_client", None)
+        if client is not None:
+            try:
+                updated_plan, saved_snapshot, needs_replan, replan_reason = _apply_ai_local_edit(
+                    sid,
+                    plan,
+                    target,
+                    payload.text.strip(),
+                    client=client,
+                )
+                if needs_replan:
+                    replan_decision = decision.model_copy(update={"action": "replan"})
+                    return ChatEditResponse(
+                        action="replan",
+                        activity_id=target.id,
+                        requires_confirmation=True,
+                        message=replan_reason
+                        or "Yêu cầu chỉnh sửa vượt phạm vi cục bộ và cần tái lập toàn cục giáo án. Vui lòng xác nhận.",
+                        decision=replan_decision,
+                        plan=None,
+                        snapshot=None,
+                    )
+                assert updated_plan is not None and saved_snapshot is not None
+                return ChatEditResponse(
+                    action="edit_activity",
+                    activity_id=target.id,
+                    requires_confirmation=False,
+                    message=f"Đã chỉnh sửa cục bộ hoạt động '{target.title}' qua AI & kiểm định, lưu phiên bản v{saved_snapshot.version}.",
+                    decision=decision,
+                    plan=updated_plan,
+                    snapshot=saved_snapshot,
+                )
+            except (LLMError, ValueError, KeyError, RuntimeError) as exc:
+                logger.warning("AI local edit failed, falling back to deterministic patch: %s", exc)
+
         updated_desc = f"{target.description.rstrip()} [Điều chỉnh theo yêu cầu GV: {payload.text.strip()}]"
         updated_plan = _apply_activity_patch(
             plan,
             target.id,
             ActivityPatch(activity_id=target.id, description=updated_desc[:900]),
         )
+        next_version = max((p.version for p in history.list(sid)), default=0) + 1
         saved_snapshot = history.save_version(
             sid,
             VersionSnapshot(
-                version=len(history.list(sid)) + 1,
-                plan=updated_plan.model_copy(update={"version": len(history.list(sid)) + 1}),
+                version=next_version,
+                plan=updated_plan.model_copy(update={"version": next_version}),
                 patched_activity_ids=[target.id],
                 diff_summary=[f"Chỉnh sửa cục bộ hoạt động '{target.id}': {payload.text.strip()}"],
             ),
@@ -575,13 +914,31 @@ def chat_edit_plan(
             )
         next_profile = payload.profile or plan.profile
         next_lesson = payload.lesson_id or plan.lesson_id or "B16"
+        if getattr(request.app.state, "llm_client", None) is not None:
+            saved_plan, saved_snapshot = _generate_plan_via_graph(
+                sid,
+                next_profile,
+                lesson_id=next_lesson,
+                custom_objectives=payload.objectives,
+                natural_request=payload.text,
+                parent_plan=plan,
+            )
+            return ChatEditResponse(
+                action="replan",
+                requires_confirmation=False,
+                message=f"Đã tái lập toàn cục giáo án qua Multi-Agent và lưu phiên bản v{saved_snapshot.version}.",
+                decision=decision,
+                plan=saved_plan,
+                snapshot=saved_snapshot,
+            )
+
         replanned = _build_grounded_plan(
             next_profile,
             lesson_id=next_lesson,
             custom_objectives=payload.objectives,
             natural_request=payload.text,
         ).model_copy(update={"parent_id": plan.id})
-        next_version = len(history.list(sid)) + 1
+        next_version = max((p.version for p in history.list(sid)), default=0) + 1
         saved_snapshot = history.save_version(
             sid,
             VersionSnapshot(
@@ -636,7 +993,7 @@ def download_export(
     fmt: Literal["docx", "md", "pdf"] = Query(default="docx"),
     include_answers: bool = Query(default=True),
 ):
-    """Export a validated LessonPlan as DOCX (Teacher/Student) or Markdown."""
+    """Export a validated LessonPlan as DOCX, PDF (Teacher/Student), or Markdown."""
     plan = get_plan(request.cookies.get("soan_toan_session", ""), plan_id)
     try:
         rendered = export_plan(plan, fmt=fmt, include_answers=include_answers)
@@ -655,6 +1012,12 @@ def download_export(
             headers=headers,
         )
     assert isinstance(rendered, bytes)
+    if fmt == "pdf":
+        return Response(
+            content=rendered,
+            media_type="application/pdf",
+            headers=headers,
+        )
     return Response(
         content=rendered,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",

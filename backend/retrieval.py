@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -23,12 +24,15 @@ from .ingest import (
     build_faiss_index,
     compute_dataset_hash,
     create_default_embedder,
+    format_chunk_for_embedding,
     load_chunks,
     load_faiss_index,
     load_syllabus,
     normalize_vietnamese_tokens,
 )
 from .schemas import BlockType, ClassroomProfile, LessonSyllabus, RetrievedContext, TextbookChunk
+
+logger = logging.getLogger(__name__)
 
 TIER1_BLOCK_PRIORITY: dict[BlockType, int] = {
     "definition": 0,
@@ -271,20 +275,30 @@ class ScopedRetriever:
             chunk_by_id = {chunk.chunk_id: chunk for chunk in chunks}
 
             bundle: FAISSIndexBundle | None = None
+            persisted_model_mismatch = False
             if self.index_dir is not None:
                 try:
                     loaded = load_faiss_index(self.index_dir)
-                    if (
+                    same_corpus = (
                         loaded.manifest.get("dataset_hash") == current_hash
-                        and loaded.manifest.get("embedding_model") == self._embedder.model_name
                         and loaded.chunk_ids == tuple(c.chunk_id for c in chunks)
-                    ):
+                    )
+                    if same_corpus and loaded.manifest.get("embedding_model") == self._embedder.model_name:
                         bundle = loaded
+                    elif same_corpus:
+                        persisted_model_mismatch = True
+                        logger.warning(
+                            "Persisted FAISS index uses '%s' while active embedder is '%s'; "
+                            "building in-memory index without overwriting disk index. "
+                            "Run `python -m backend.ingest --build-index` to persist.",
+                            loaded.manifest.get("embedding_model"),
+                            self._embedder.model_name,
+                        )
                 except (FileNotFoundError, ValueError):
                     bundle = None
 
             if bundle is None:
-                if self.index_dir is not None:
+                if self.index_dir is not None and not persisted_model_mismatch:
                     bundle = build_faiss_index(
                         chunks,
                         syllabus=syllabus,
@@ -293,11 +307,14 @@ class ScopedRetriever:
                         dataset_hash=current_hash,
                     )
                 else:
-                    # Pure in-memory FAISS index (used when index_dir=None in ephemeral tests)
+                    # Pure in-memory FAISS index (ephemeral tests or preserving a persisted index of another model)
                     vectors = np.ascontiguousarray(
                         self._embedder.encode(
                             [
-                                f"Tập {c.volume} Chương {c.chapter} {c.lesson_id}: {c.content_md}"
+                                format_chunk_for_embedding(
+                                    c,
+                                    lesson_title=syllabus[c.lesson_id].title if c.lesson_id in syllabus else "",
+                                )
                                 for c in chunks
                             ]
                         ),

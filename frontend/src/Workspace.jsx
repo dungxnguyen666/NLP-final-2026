@@ -12,6 +12,7 @@ const previewTabs = {
   objectives: "Mục tiêu & Điều phối",
   worksheet: "Phiếu 3 tầng",
   sources: "Nguồn SGK",
+  audit: "Kiểm định",
 };
 const equipmentOptions = ["Bảng và máy chiếu", "Bảng lớp", "Phiếu học tập in sẵn"];
 const tierMeta = {
@@ -23,6 +24,23 @@ const statusLabels = {
   VERIFIED: "Đã kiểm chứng",
   DRAFT: "Bản nháp",
   NEEDS_REVIEW: "Cần rà soát",
+};
+const perspectiveLabels = {
+  support: "Nhóm A · Hỗ trợ",
+  standard: "Nhóm B · Tiêu chuẩn",
+  extension: "Nhóm C · Mở rộng",
+  teacher: "Giáo viên điều phối",
+};
+const mathStatusLabels = {
+  PASS: "PASS",
+  FAIL: "FAIL",
+  UNSUPPORTED: "Chưa hỗ trợ tự động",
+  ERROR: "Lỗi kiểm toán",
+};
+const severityLabels = {
+  critical: "Chặn",
+  major: "Quan trọng",
+  minor: "Nhẹ",
 };
 
 function Feedback({ message }) {
@@ -426,7 +444,7 @@ function ChatEditBar({ plan, onPlanUpdated }) {
   );
 }
 
-function Preview({ plan, tab, setTab, onSave, onChatUpdated, openActivity, loadError, previewRef, onOpenSource }) {
+function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, onChatUpdated, openActivity, loadError, previewRef, onOpenSource }) {
   const structuredTiers = useMemo(() => {
     if (!plan) return [];
     const list = [];
@@ -458,6 +476,19 @@ function Preview({ plan, tab, setTab, onSave, onChatUpdated, openActivity, loadE
     return out;
   }, [plan]);
 
+  const mathSummary = useMemo(() => {
+    const items = snapshot?.math_results || [];
+    if (items.length === 0) return null;
+    const passCount = items.filter((item) => item.status === "PASS").length;
+    const failCount = items.filter((item) => item.status === "FAIL" || item.status === "ERROR").length;
+    return { total: items.length, passCount, failCount };
+  }, [snapshot]);
+
+  const auditIssues = useMemo(
+    () => [...(snapshot?.hard_issues || []), ...(snapshot?.review?.issues || [])],
+    [snapshot],
+  );
+
   return (
     <section className="card preview" aria-labelledby="preview-title" ref={previewRef}>
       <header className="preview-header">
@@ -478,6 +509,12 @@ function Preview({ plan, tab, setTab, onSave, onChatUpdated, openActivity, loadE
               <a className="download" href={exportUrl(plan.id, "docx", false)}>
                 <span aria-hidden="true">↓</span> Phiếu HS
               </a>
+              <a className="download" href={exportUrl(plan.id, "pdf", true)}>
+                <span aria-hidden="true">↓</span> PDF GV
+              </a>
+              <a className="download" href={exportUrl(plan.id, "pdf", false)}>
+                <span aria-hidden="true">↓</span> PDF HS
+              </a>
               <a className="download" href={exportUrl(plan.id, "md", true)}>
                 <span aria-hidden="true">↓</span> MD
               </a>
@@ -492,6 +529,22 @@ function Preview({ plan, tab, setTab, onSave, onChatUpdated, openActivity, loadE
             <span><span aria-hidden="true">♙</span>{plan.profile.class_size} học sinh</span>
             <span><span aria-hidden="true">▤</span>{plan.activities.length} hoạt động</span>
             <span><span aria-hidden="true">◎</span>{allSources.length} nguồn SGK</span>
+          </div>
+        )}
+        {plan && (snapshot?.review || mathSummary || runLog) && (
+          <div className="telemetry-strip">
+            {runLog?.model && <span className="telemetry-chip">Model: {runLog.model}</span>}
+            {runLog?.latency_ms > 0 && <span className="telemetry-chip">Thời gian: {(runLog.latency_ms / 1000).toFixed(1)}s</span>}
+            {runLog?.token_usage?.total_tokens > 0 && <span className="telemetry-chip">Tokens: {runLog.token_usage.total_tokens}</span>}
+            {snapshot?.review && (
+              <span className="telemetry-chip">Critic: {Math.round(snapshot.review.quality_score)}/100</span>
+            )}
+            {mathSummary && (
+              <span className={`telemetry-chip ${mathSummary.failCount > 0 ? "warn" : "ok"}`}>
+                SymPy: {mathSummary.passCount}/{mathSummary.total} PASS
+              </span>
+            )}
+            {lineageCount > 1 && <span className="telemetry-chip">Chuỗi: {lineageCount} phiên bản</span>}
           </div>
         )}
         {plan && (plan.review_status === "NEEDS_REVIEW" || plan.warnings?.length > 0) && (
@@ -622,6 +675,95 @@ function Preview({ plan, tab, setTab, onSave, onChatUpdated, openActivity, loadE
             )}
           </div>
         )}
+
+        {plan && tab === "audit" && (
+          <div className="audit-panel">
+            {!snapshot?.review && (!snapshot?.math_results || snapshot.math_results.length === 0) && auditIssues.length === 0 && !runLog ? (
+              <p className="muted-note">
+                Giáo án hiện tại chưa chạy qua quy trình kiểm định Multi-Agent (hoặc đang xem bản mẫu offline). Hãy bấm Tạo giáo án khi có kết nối LLM để xem chi tiết Critic 4 góc nhìn &amp; SymPy.
+              </p>
+            ) : (
+              <>
+                <div className="audit-grid">
+                  <div className="audit-kpi">
+                    <small>Trạng thái</small>
+                    <strong>{statusLabels[plan.review_status] || plan.review_status}</strong>
+                  </div>
+                  <div className="audit-kpi">
+                    <small>Điểm Critic</small>
+                    <strong>{snapshot?.review ? `${Math.round(snapshot.review.quality_score)}/100` : "—"}</strong>
+                  </div>
+                  <div className="audit-kpi">
+                    <small>Lỗi chặn</small>
+                    <strong>{snapshot?.review ? snapshot.review.blocking_count : auditIssues.filter((i) => i.severity === "critical").length}</strong>
+                  </div>
+                  <div className="audit-kpi">
+                    <small>Phiên bản / Tokens</small>
+                    <strong>
+                      v{plan.version}
+                      {runLog?.token_usage?.total_tokens ? ` · ${runLog.token_usage.total_tokens} tok` : ""}
+                    </strong>
+                  </div>
+                </div>
+
+                {snapshot?.review?.perspective_notes && Object.keys(snapshot.review.perspective_notes).length > 0 && (
+                  <div className="audit-section">
+                    <h3>Phản biện Critic (4 góc nhìn)</h3>
+                    <div className="perspective-grid">
+                      {Object.entries(snapshot.review.perspective_notes).map(([roleKey, note]) => (
+                        <article key={roleKey} className="audit-card">
+                          <strong>{perspectiveLabels[roleKey] || roleKey}</strong>
+                          <p>{note}</p>
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {snapshot?.math_results?.length > 0 && (
+                  <div className="audit-section">
+                    <h3>Kiểm chứng toán học bằng SymPy ({snapshot.math_results.length} mục)</h3>
+                    <ul className="math-list">
+                      {snapshot.math_results.map((item, idx) => (
+                        <li key={`${item.problem_type}-${idx}`} className="math-row">
+                          <div className="math-head">
+                            <span className={`math-badge math-${item.status.toLowerCase()}`}>
+                              {mathStatusLabels[item.status] || item.status}
+                            </span>
+                            <strong>{item.problem_type}</strong>
+                            {item.tier && <small>Mức {tierMeta[item.tier]?.[0] || item.tier}</small>}
+                          </div>
+                          {item.reason && <p>{item.reason}</p>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {auditIssues.length > 0 && (
+                  <div className="audit-section">
+                    <h3>Danh sách lỗi &amp; gợi ý sửa ({auditIssues.length})</h3>
+                    <ul className="issue-list">
+                      {auditIssues.map((issue, idx) => (
+                        <li key={`${issue.code}-${idx}`} className="issue-row">
+                          <div className="math-head">
+                            <span className={`severity-pill severity-${issue.severity}`}>
+                              {severityLabels[issue.severity] || issue.severity}
+                            </span>
+                            <strong>{issue.code}</strong>
+                            {issue.activity_id && <small>Hoạt động: {issue.activity_id}</small>}
+                          </div>
+                          <p>{issue.evidence}</p>
+                          {issue.suggestion && <p className="issue-suggest">Gợi ý: {issue.suggestion}</p>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </div>
     </section>
   );
@@ -649,6 +791,9 @@ export default function Workspace({
   const [selectedObjectives, setSelectedObjectives] = useState([]);
   const [naturalRequest, setNaturalRequest] = useState("");
   const [traceSteps, setTraceSteps] = useState([]);
+  const [activeSnapshot, setActiveSnapshot] = useState(null);
+  const [activeRunLog, setActiveRunLog] = useState(null);
+  const [lineageCount, setLineageCount] = useState(0);
   const previewRef = useRef(null);
 
   useEffect(() => {
@@ -658,6 +803,31 @@ export default function Workspace({
     }
   }, [syllabus, selectedLessonId]);
 
+  async function refreshTelemetry(targetPlanId) {
+    if (!targetPlanId || targetPlanId === "sample") {
+      setActiveSnapshot(null);
+      setActiveRunLog(null);
+      setLineageCount(0);
+      return;
+    }
+    const [versionsRes, logsRes] = await Promise.allSettled([
+      api(`/api/plans/${encodeURIComponent(targetPlanId)}/versions`),
+      api(`/api/sessions/run-logs?plan_id=${encodeURIComponent(targetPlanId)}`),
+    ]);
+    if (versionsRes.status === "fulfilled" && Array.isArray(versionsRes.value)) {
+      const matched = versionsRes.value.find((snap) => snap?.plan?.id === targetPlanId) || versionsRes.value[0] || null;
+      setActiveSnapshot(matched);
+      setLineageCount(versionsRes.value.length);
+    }
+    if (logsRes.status === "fulfilled" && Array.isArray(logsRes.value)) {
+      setActiveRunLog(logsRes.value[0] || null);
+    }
+  }
+
+  useEffect(() => {
+    refreshTelemetry(plan?.id);
+  }, [plan?.id]);
+
   async function generate(event) {
     event.preventDefault();
     const sum = groups.reduce((total, [, key]) => total + Number(profile[key]), 0);
@@ -666,14 +836,22 @@ export default function Workspace({
       setMessage({ text: "Tổng tỷ lệ ba nhóm học sinh phải bằng 100%.", error: true });
       return;
     }
+    const stages = ["Scoped RAG", "Curriculum", "Designer", "Validators & SymPy", "Critic & Patch"];
+    const makeSteps = (activeIdx) =>
+      stages.map((label, idx) => ({
+        label: idx < activeIdx ? `${label} ✓` : label,
+        state: idx < activeIdx ? "done" : idx === activeIdx ? "active" : "pending",
+      }));
+
     setGenerating(true);
     setMessage(null);
-    setTraceSteps([
-      { label: "Scoped RAG…", state: "active" },
-      { label: "Syllabus", state: "pending" },
-      { label: "Thiết kế 3 tầng", state: "pending" },
-      { label: "Lưu SQLite", state: "pending" },
-    ]);
+    let stageIdx = 0;
+    setTraceSteps(makeSteps(stageIdx));
+    const timer = window.setInterval(() => {
+      stageIdx = Math.min(stageIdx + 1, stages.length - 1);
+      setTraceSteps(makeSteps(stageIdx));
+    }, 2800);
+
     try {
       const payload = {
         ...profile,
@@ -683,13 +861,15 @@ export default function Workspace({
       };
       const saved = await api("/api/plans", "POST", payload);
       setTraceSteps([
-        { label: "Scoped RAG ✓", state: "done" },
-        { label: "Syllabus ✓", state: "done" },
-        { label: "Thiết kế 3 tầng ✓", state: "done" },
-        { label: `SQLite v${saved.version} ✓`, state: "done" },
+        ...stages.map((label) => ({ label: `${label} ✓`, state: "done" })),
+        {
+          label: `v${saved.version} · ${statusLabels[saved.review_status] || saved.review_status}`,
+          state: saved.review_status === "NEEDS_REVIEW" ? "active" : "done",
+        },
       ]);
       setTab("activities");
       setPlan(saved);
+      await refreshTelemetry(saved.id);
       setMessage({ text: `Đã tạo giáo án ${saved.lesson_id || ""} — phiên bản v${saved.version}.` });
       onConnected();
       if (window.matchMedia("(max-width: 700px)").matches) {
@@ -699,6 +879,7 @@ export default function Workspace({
       setTraceSteps([]);
       setMessage({ text: error.message, error: true });
     } finally {
+      window.clearInterval(timer);
       setGenerating(false);
     }
   }
@@ -706,12 +887,14 @@ export default function Workspace({
   function saveEdit(saved, activityId) {
     setEdited({ planId: saved.id, activityId });
     setPlan(saved);
+    refreshTelemetry(saved.id);
     setMessage({ text: `Đã lưu phiên bản v${saved.version}.` });
   }
 
   function handleChatUpdated(saved, activityId, infoMsg) {
     setEdited({ planId: saved.id, activityId });
     setPlan(saved);
+    refreshTelemetry(saved.id);
     setMessage({ text: infoMsg || `Đã lưu phiên bản v${saved.version}.` });
   }
 
@@ -745,6 +928,9 @@ export default function Workspace({
         />
         <Preview
           plan={plan}
+          snapshot={activeSnapshot}
+          runLog={activeRunLog}
+          lineageCount={lineageCount}
           tab={tab}
           setTab={setTab}
           onSave={saveEdit}
