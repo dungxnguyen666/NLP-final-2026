@@ -15,7 +15,7 @@ from langgraph.runtime import Runtime
 
 from . import validators
 from .agents import critic, curriculum, designer
-from .agents._shared import scope_context
+from .agents._shared import PROMPT_VERSION_TAG, dataset_hash_context, scope_context, teacher_request_context
 from .llm_client import LLMError, StructuredLLMClient, get_llm_client
 from .patching import merge_allowed_fields
 from .schemas import (
@@ -53,9 +53,21 @@ class _MissingObjectives(ValueError):
     """The lesson needs objectives supplied by the teacher before drafting."""
 
 
+def _resolve_dataset_hash(state: GraphState) -> str:
+    if state.metadata and state.metadata.dataset_hash:
+        return state.metadata.dataset_hash
+    try:
+        from .ingest import compute_dataset_hash
+
+        return compute_dataset_hash()
+    except OSError:
+        return ""
+
+
 def run_graph(state: GraphState) -> GraphState:
     """Run the lesson workflow with one client and keep its reviewed snapshots."""
     started = perf_counter()
+    dataset_hash = _resolve_dataset_hash(state)
     initial = state.model_copy(update={
         "history": [], "attempt": 0, "status": "RUNNING",
         "hard_issues": [], "math_results": [], "review": None, "token_usage": TokenUsage(),
@@ -65,7 +77,11 @@ def run_graph(state: GraphState) -> GraphState:
     except LLMError as error:
         return _finish({"state": initial, "parent": None, "failure": _failure("LLM", error)})["state"]
 
-    with closing(client):
+    with (
+        closing(client),
+        dataset_hash_context(dataset_hash or None),
+        teacher_request_context(state.request.text),
+    ):
         result = _workflow().invoke(
             {"state": initial, "parent": None, "failure": None},
             context={"llm": client},
@@ -74,6 +90,8 @@ def run_graph(state: GraphState) -> GraphState:
         settings = getattr(client, "settings", None)
     metadata = (state.metadata or RunMetadata(run_id=uuid4().hex)).model_copy(update={
         "model": getattr(settings, "model", "") or (state.metadata.model if state.metadata else ""),
+        "prompt_version": PROMPT_VERSION_TAG,
+        "dataset_hash": dataset_hash,
         "latency_ms": round((perf_counter() - started) * 1000),
         "token_usage": usage,
     })
@@ -407,4 +425,8 @@ def build_demo_plan(profile: ClassroomProfile, *, sample: bool = False) -> Lesso
             "Vì y = (x − 2)² − 1 nên đỉnh là (2, −1), trục đối xứng là x = 2 và parabol mở lên. "
             "Đồ thị mở rộng có cùng đỉnh, cùng trục và mở xuống."
         ),
+        pivot_rules=[
+            "Nếu lớp chậm tiến độ: dùng 5 phút đệm hoặc ưu tiên hoàn thành câu Hỗ trợ trước khi chốt đỉnh.",
+            "Nếu lớp làm nhanh: giao thêm câu Mở rộng so sánh dịch chuyển đồ thị parabol.",
+        ],
     )

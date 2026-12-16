@@ -126,3 +126,174 @@ def test_patch_rejects_changes_to_unflagged_nested_fields(lesson_inputs):
 
     with pytest.raises(ValueError, match="unflagged field"):
         patch_lesson_plan(plan, review, [], llm=MockLLMClient([bad_patch]))
+
+
+def test_draft_prompt_requires_live_pivot_and_compact_context_preserves_scope(lesson_inputs):
+    from backend.agents._shared import compact_context_payload
+    from backend.agents.designer import DRAFT_PROMPT
+
+    _, _, context = lesson_inputs
+    assert "pivot_rules" in DRAFT_PROMPT
+    assert "Live Pivot" in DRAFT_PROMPT
+
+    compact = compact_context_payload(context)
+    serialized = json.dumps(compact, ensure_ascii=False)
+    assert "B17" not in serialized
+    assert "schema_version" not in serialized
+    assert "pdf_page_index" not in serialized
+    assert "source_file" not in serialized
+    assert compact["current_lesson_chunks"][0]["printed_page"] == context.current_lesson_chunks[0].printed_page
+    assert compact["current_lesson_chunks"][0]["content_md"] == context.current_lesson_chunks[0].content_md
+
+
+def test_patch_normalizes_activity_prefix_and_ignores_minor_when_critical_present(lesson_inputs):
+    plan, _, _ = lesson_inputs
+    practice = next(activity for activity in plan.activities if activity.id == "practice")
+    review = ReviewResult(
+        passed=False,
+        blocking_count=1,
+        perspective_notes=dict.fromkeys(("support", "standard", "extension", "teacher"), "OK"),
+        issues=[
+            Issue(
+                severity="critical",
+                source="critic",
+                code="HINT_GAP",
+                activity_id="practice",
+                field_path="practice.tiers[0].hints",
+                evidence="Thiếu gợi ý đổi dấu.",
+                suggestion="Thêm gợi ý.",
+            ),
+            Issue(
+                severity="minor",
+                source="math_verifier",
+                code="MATH_VERIFICATION_UNSUPPORTED",
+                activity_id="practice",
+                field_path="activities[2].tiers[1].verification",
+                evidence="Chưa có spec.",
+                suggestion="Bổ sung nếu cần.",
+            ),
+        ],
+    )
+    support, *rest = practice.tiers
+    valid_patch = PlanPatch(patches=[
+        ActivityPatch(
+            activity_id="practice",
+            tiers=[support.model_copy(update={"hints": [*support.hints, "Chú ý đổi dấu."]}), *rest],
+        )
+    ])
+    result = patch_lesson_plan(plan, review, [], llm=MockLLMClient([valid_patch]))
+    assert result.patches[0].activity_id == "practice"
+
+    unrelated_tier1 = PlanPatch(patches=[
+        ActivityPatch(
+            activity_id="practice",
+            tiers=[support, rest[0].model_copy(update={"task": "Đổi đề ngoài vùng sửa"}), *rest[1:]],
+        )
+    ])
+    with pytest.raises(ValueError, match="unflagged field"):
+        patch_lesson_plan(plan, review, [], llm=MockLLMClient([unrelated_tier1]))
+
+
+def test_patch_couples_math_verification_and_answer_and_handles_time_budget(lesson_inputs):
+    plan, _, _ = lesson_inputs
+    practice = next(activity for activity in plan.activities if activity.id == "practice")
+    support, standard, extension = practice.tiers
+    math_issue = Issue(
+        severity="critical",
+        source="math_verifier",
+        code="MATH_VERIFICATION_FAILED",
+        activity_id="practice",
+        field_path="activities[2].tiers[0].verification",
+        evidence="Sai tọa độ đỉnh.",
+        suggestion="Sửa đáp án và verification.",
+    )
+    empty_review = ReviewResult(
+        passed=False,
+        blocking_count=1,
+        perspective_notes=dict.fromkeys(("support", "standard", "extension", "teacher"), "OK"),
+    )
+    coupled_patch = PlanPatch(patches=[
+        ActivityPatch(
+            activity_id="practice",
+            tiers=[
+                support.model_copy(update={
+                    "answer": "Đỉnh I(2; -1).",
+                    "verification": support.verification.model_copy(update={"expected_x": 2}),
+                }),
+                standard,
+                extension,
+            ],
+        )
+    ])
+    patched = patch_lesson_plan(plan, empty_review, [math_issue], llm=MockLLMClient([coupled_patch]))
+    assert patched.patches[0].tiers[0].answer == "Đỉnh I(2; -1)."
+
+    cross_tier_patch = PlanPatch(patches=[
+        ActivityPatch(
+            activity_id="practice",
+            tiers=[support, standard.model_copy(update={"answer": "Sửa nhầm tầng 1"}), extension],
+        )
+    ])
+    with pytest.raises(ValueError, match="unflagged field"):
+        patch_lesson_plan(plan, empty_review, [math_issue], llm=MockLLMClient([cross_tier_patch]))
+
+    time_issue = Issue(
+        severity="critical",
+        source="validator",
+        code="TIME_BUDGET_EXCEEDED",
+        activity_id=None,
+        field_path="activities",
+        evidence="Vượt tổng phút.",
+        suggestion="Giảm phút một số hoạt động.",
+    )
+    time_patch = PlanPatch(patches=[ActivityPatch(activity_id="warmup", minutes=4)])
+    assert patch_lesson_plan(plan, empty_review, [time_issue], llm=MockLLMClient([time_patch])).patches[0].minutes == 4
+
+
+def test_critic_normalizes_vietnamese_perspective_aliases(lesson_inputs):
+    plan, syllabus, context = lesson_inputs
+    spec = build_curriculum_spec(context, plan.profile, syllabus.objectives, llm=MockLLMClient())
+    review = ReviewResult.model_construct(
+        passed=True,
+        blocking_count=0,
+        quality_score=90.0,
+        perspective_notes={
+            "Hỗ trợ": "Gợi ý rõ ràng.",
+            "Tiêu chuẩn": "Chỉ dẫn đầy đủ.",
+            "Mở rộng": "Đào sâu hợp lý.",
+            "Giáo viên": "Điều phối khả thi.",
+        },
+        issues=[],
+    )
+    result = review_lesson_plan(plan, spec, context, [], llm=MockLLMClient([review]))
+    assert set(result.perspective_notes) == {"support", "standard", "extension", "teacher"}
+    assert result.perspective_notes["support"] == "Gợi ý rõ ràng."
+
+    incomplete = ReviewResult(passed=True, perspective_notes={"support": "OK"})
+    with pytest.raises(ValueError, match="four perspectives"):
+        review_lesson_plan(plan, spec, context, [], llm=MockLLMClient([incomplete]))
+
+
+def test_patch_ignores_explicit_none_optional_fields(lesson_inputs):
+    plan, _, _ = lesson_inputs
+    review = ReviewResult(
+        passed=False,
+        blocking_count=1,
+        perspective_notes=dict.fromkeys(("support", "standard", "extension", "teacher"), "OK"),
+        issues=[
+            Issue(
+                severity="major",
+                source="critic",
+                code="DESC_CLARITY",
+                activity_id="practice",
+                field_path="description",
+                evidence="Mô tả chưa rõ.",
+                suggestion="Viết rõ hơn.",
+            )
+        ],
+    )
+    patch_with_nulls = PlanPatch(patches=[
+        ActivityPatch.model_validate({"activity_id": "practice", "description": "Mô tả mới rõ hơn.", "minutes": None})
+    ])
+    patched = patch_lesson_plan(plan, review, [], llm=MockLLMClient([patch_with_nulls]))
+    assert patched.patches[0].description == "Mô tả mới rõ hơn."
