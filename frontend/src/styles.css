@@ -275,6 +275,40 @@ textarea { resize: vertical; min-height: 58px; }
 
 .footer { display: flex; justify-content: space-between; gap: 10px; padding: 18px 0; margin-top: 15px; color: #617266; font-size: 11px; }
 
+.telemetry-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.telemetry-chip {
+  padding: 3px 9px; border-radius: 99px; border: 1px solid #dce5d7; background: #f6faf3;
+  font-size: 11px; font-weight: 700; color: #365742;
+}
+.telemetry-chip.ok { background: #e6f4ea; border-color: #c5e3cd; color: #206035; }
+.telemetry-chip.warn { background: #fff5e5; border-color: #f0d3a1; color: #8c4b0c; }
+
+.audit-panel { display: grid; gap: 16px; }
+.audit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+.audit-kpi {
+  padding: 11px 13px; border-radius: 12px; border: 1px solid #e1e9de; background: #f8fbf6;
+}
+.audit-kpi small { display: block; color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+.audit-kpi strong { font-size: 15px; color: #1d3c2b; }
+.audit-section h3 { font-size: 14px; color: #244633; margin: 0 0 9px; }
+.perspective-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.audit-card {
+  padding: 12px 13px; border-radius: 11px; border: 1px solid #e1e9de; background: #fbfdf9; font-size: 13px; line-height: 1.5;
+}
+.audit-card strong { display: block; margin-bottom: 4px; color: #254f39; font-size: 12px; }
+.math-list, .issue-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.math-row, .issue-row {
+  padding: 10px 12px; border-radius: 10px; border: 1px solid #e2e9df; background: #fafcf9; font-size: 13px; line-height: 1.45;
+}
+.math-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
+.math-head small { color: var(--muted); font-size: 11px; }
+.math-badge, .severity-pill { padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 750; }
+.math-pass { background: #e6f4ea; color: #1e6234; }
+.math-fail, .math-error, .severity-critical { background: #fcebeb; color: #9c2b2b; }
+.math-unsupported, .severity-major { background: #fff3dd; color: #8c520f; }
+.severity-minor { background: #edf3f8; color: #36566f; }
+.issue-suggest { margin-top: 4px; color: #2d6245; font-size: 12px; }
+
 @media (max-width: 1120px) {
   .shell { grid-template-columns: 194px minmax(0, 1fr); }
   .sidebar { padding-inline: 12px; }

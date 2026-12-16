@@ -181,6 +181,8 @@ export function History({ onOpen }) {
           snapshots.map((snap) => {
             const plan = snap.plan;
             const issueCount = (snap.hard_issues?.length || 0) + (snap.review?.issues?.length || 0);
+            const mathTotal = snap.math_results?.length || 0;
+            const mathPass = (snap.math_results || []).filter((item) => item.status === "PASS").length;
             return (
               <div className="history-row" key={plan.id}>
                 <div className="history-info">
@@ -190,6 +192,12 @@ export function History({ onOpen }) {
                     <span className={`status-badge status-${(plan.review_status || "draft").toLowerCase()}`}>
                       {statusLabels[plan.review_status] || plan.review_status}
                     </span>
+                    {snap.review && (
+                      <span className="telemetry-chip">Critic: {Math.round(snap.review.quality_score)}/100</span>
+                    )}
+                    {mathTotal > 0 && (
+                      <span className="telemetry-chip ok">SymPy: {mathPass}/{mathTotal} PASS</span>
+                    )}
                     {issueCount > 0 && <span className="issue-pill">{issueCount} lỗi ghi nhận</span>}
                   </div>
                   <p>
@@ -216,6 +224,8 @@ export function History({ onOpen }) {
                   </button>
                   <a className="download" href={exportUrl(plan.id, "docx", true)}>DOCX GV</a>
                   <a className="download" href={exportUrl(plan.id, "docx", false)}>Phiếu HS</a>
+                  <a className="download" href={exportUrl(plan.id, "pdf", true)}>PDF GV</a>
+                  <a className="download" href={exportUrl(plan.id, "pdf", false)}>PDF HS</a>
                 </div>
               </div>
             );
