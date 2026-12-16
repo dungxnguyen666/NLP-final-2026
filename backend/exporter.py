@@ -11,11 +11,16 @@ Design rules:
 
 from __future__ import annotations
 
+import html
 import io
+import logging
+import os
 import re
 from pathlib import Path
 from typing import Mapping, Sequence
 
+import matplotlib
+import pymupdf
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -23,15 +28,24 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Inches, Pt, RGBColor
 
+from .plotter import render_plot
 from .schemas import (
     Activity,
     ExportFormat,
+    FiniteSetSpec,
     LessonPlan,
+    LinearInequalityPointSpec,
+    MathVerificationSpec,
+    QuadraticRootsSpec,
+    QuadraticVertexSpec,
+    SampleStatsSpec,
     TextbookChunk,
     TierName,
     TierTask,
+    _parse_rational,
 )
 
+logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CHUNKS_PATH = REPO_ROOT / "data" / "chunks.jsonl"
 
@@ -57,6 +71,22 @@ REVIEW_STATUS_LABELS: dict[str, str] = {
     "VERIFIED": "ĐÃ KIỂM CHỨNG",
     "DRAFT": "BẢN NHÁP",
     "NEEDS_REVIEW": "CẦN GIÁO VIÊN RÀ SOÁT",
+}
+
+_PLOTTABLE_SPEC_TYPES = (
+    QuadraticVertexSpec,
+    QuadraticRootsSpec,
+    FiniteSetSpec,
+    SampleStatsSpec,
+    LinearInequalityPointSpec,
+)
+
+_PLOT_TYPE_LABELS: dict[str, str] = {
+    "quadratic_vertex": "Đồ thị hàm số bậc hai (Parabol)",
+    "quadratic_roots": "Đồ thị hàm số bậc hai (Parabol)",
+    "finite_set": "Biểu diễn phép toán tập hợp trên trục số",
+    "sample_stats": "Biểu đồ phân bố và hộp thống kê",
+    "linear_inequality_point": "Miền nghiệm bất phương trình bậc nhất hai ẩn",
 }
 
 _CHUNK_ID_PARSE_RE = re.compile(r"^T(?P<vol>[12])_(?P<lesson>B\d{2}|C\d{2})_(?P<kind>[A-Z]+\d{2})$")
@@ -192,15 +222,13 @@ def export_plan(
     *,
     include_answers: bool = True,
 ) -> bytes | str:
-    """Export a validated LessonPlan into Markdown or DOCX without calling an LLM."""
+    """Export a validated LessonPlan into Markdown, DOCX, or PDF without calling an LLM."""
     if fmt == "md":
         return export_markdown(plan, include_answers=include_answers)
     if fmt == "docx":
         return export_docx(plan, include_answers=include_answers)
     if fmt == "pdf":
-        raise NotImplementedError(
-            "PDF export is a P1 milestone (Week 3-4); use 'docx' or 'md' for P0."
-        )
+        return export_pdf(plan, include_answers=include_answers)
     raise ValueError(f"Unsupported export format: {fmt!r}")
 
 
@@ -425,6 +453,46 @@ def _add_plot_images(
             p_cap.runs[0].italic = True
 
 
+def _plot_dedup_key(spec: MathVerificationSpec) -> str:
+    if isinstance(spec, (QuadraticVertexSpec, QuadraticRootsSpec)):
+        coeffs = tuple(str(_parse_rational(v)) for v in (spec.a, spec.b, spec.c))
+        return f"quadratic:{coeffs}"
+    return spec.model_dump_json()
+
+
+def render_plan_plot_images(plan: LessonPlan) -> list[tuple[str, bytes]]:
+    """Render deduplicated PNG charts from verified plottable TierTask specs."""
+    rendered: list[tuple[str, bytes]] = []
+    seen_keys: set[str] = set()
+
+    for activity in plan.activities:
+        for task in activity.tiers:
+            spec = task.verification
+            if spec is None or not isinstance(spec, _PLOTTABLE_SPEC_TYPES):
+                continue
+            dedup_key = _plot_dedup_key(spec)
+            if dedup_key in seen_keys:
+                continue
+            try:
+                png_bytes = render_plot(spec)
+            except Exception as exc:
+                logger.warning(
+                    "Skipping plot for %s/%s (%s): %s",
+                    activity.id,
+                    task.tier,
+                    getattr(spec, "problem_type", type(spec).__name__),
+                    exc,
+                )
+                continue
+            seen_keys.add(dedup_key)
+            code, label = TIER_LABELS.get(task.tier, (task.tier.upper(), task.tier))
+            chart_title = _PLOT_TYPE_LABELS.get(spec.problem_type, "Đồ thị minh họa")
+            caption = f"{chart_title} — Mức {code} ({label}) · {activity.title}"
+            rendered.append((caption, png_bytes))
+
+    return rendered
+
+
 def _add_tier_worksheet_page(
     doc: Document,
     plan: LessonPlan,
@@ -526,6 +594,7 @@ def export_docx(
     include_answers: bool = True,
     chunk_lookup: Mapping[str, TextbookChunk] | None = None,
     plot_images: Sequence[Path | str | bytes | tuple[str, Path | str | bytes]] | None = None,
+    auto_render_plots: bool = True,
 ) -> bytes:
     """Export ``LessonPlan`` to a DOCX byte buffer (Teacher Edition or Student Worksheet)."""
     doc = Document()
@@ -534,6 +603,13 @@ def export_docx(
     lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
     grouped_tiers = _collect_tiered_tasks(plan)
     has_tiers = _has_structured_tiers(grouped_tiers)
+
+    if plot_images is not None:
+        resolved_plots = plot_images
+    elif include_answers and auto_render_plots:
+        resolved_plots = render_plan_plot_images(plan)
+    else:
+        resolved_plots = None
 
     if not include_answers:
         # Student Worksheet Edition: ONLY differentiated worksheets (zero teacher answers/notes)
@@ -559,7 +635,7 @@ def export_docx(
                 add_page_break_before=False,
                 for_student=True,
             )
-        _add_plot_images(doc, plot_images)
+        _add_plot_images(doc, resolved_plots)
         buffer = io.BytesIO()
         doc.save(buffer)
         return buffer.getvalue()
@@ -680,8 +756,8 @@ def export_docx(
         for rule in plan.pivot_rules:
             doc.add_paragraph(rule, style="List Bullet")
 
-    # Plot images (hook for TV3 plotter.py)
-    _add_plot_images(doc, plot_images)
+    # Plot images (explicit caller override or auto-rendered from plotter.py for Teacher Edition)
+    _add_plot_images(doc, resolved_plots)
 
     # Differentiated 3-tier worksheets (each tier on its own page via page break)
     if has_tiers:
@@ -747,3 +823,342 @@ def export_docx(
     buffer = io.BytesIO()
     doc.save(buffer)
     return buffer.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# PDF Exporter (P1 — PyMuPDF Story with bundled DejaVuSans Vietnamese + Math)
+# ---------------------------------------------------------------------------
+
+
+def _html_esc(text: str | None) -> str:
+    return html.escape(text or "", quote=True).replace("\n", "<br/>")
+
+
+def _resolve_plot_entries(
+    plan: LessonPlan,
+    *,
+    include_answers: bool,
+    plot_images: Sequence[Path | str | bytes | tuple[str, Path | str | bytes]] | None,
+    auto_render_plots: bool,
+) -> list[tuple[str, bytes]]:
+    if plot_images is not None:
+        resolved: list[tuple[str, bytes]] = []
+        for idx, item in enumerate(plot_images, start=1):
+            caption = f"Hình {idx}"
+            src: Path | str | bytes
+            if isinstance(item, tuple):
+                caption, src = item
+            else:
+                src = item
+            raw = bytes(src) if isinstance(src, (bytes, bytearray)) else Path(src).read_bytes()
+            resolved.append((caption, raw))
+        return resolved
+    if include_answers and auto_render_plots:
+        return render_plan_plot_images(plan)
+    return []
+
+
+def _build_pdf_tier_section(
+    plan: LessonPlan,
+    tier: TierName,
+    items: Sequence[tuple[Activity, TierTask]],
+    *,
+    page_break: bool,
+    for_student: bool,
+) -> str:
+    code, label = TIER_LABELS[tier]
+    cls = ' class="pb"' if page_break else ""
+    parts: list[str] = [
+        f"<div{cls}>",
+        f'<h1 class="center">PHIẾU HỌC TẬP — MỨC {_html_esc(code)} ({_html_esc(label.upper())})</h1>',
+        f'<p class="center muted">Bài học: {_html_esc(plan.title)} · {_html_esc(plan.source)}</p>',
+    ]
+    if for_student:
+        parts.append(
+            '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
+        )
+    if plan.shared_core_task:
+        parts.append(f'<p><b>Nhiệm vụ trọng tâm chung:</b> {_html_esc(plan.shared_core_task)}</p>')
+
+    for idx, (activity, task) in enumerate(items, start=1):
+        parts.append(f"<h3>Nhiệm vụ {idx}: {_html_esc(activity.title)}</h3>")
+        if activity.shared_core and activity.shared_core != plan.shared_core_task:
+            parts.append(f'<p><b>Yêu cầu chung của lớp:</b> {_html_esc(activity.shared_core)}</p>')
+        parts.append(f'<p><b>Đề bài:</b> {_html_esc(task.task)}</p>')
+        if task.hints:
+            parts.append("<p><b>Gợi ý thực hiện:</b></p><ul>")
+            parts.extend(f"<li>{_html_esc(hint)}</li>" for hint in task.hints)
+            parts.append("</ul>")
+        if for_student:
+            parts.append("<p><b>Phần trình bày bài làm của học sinh:</b></p>")
+            parts.extend(
+                '<p class="write-line">....................................................................................................................................</p>'
+                for _ in range(4)
+            )
+        elif task.expected_product:
+            parts.append(f'<p><b>Sản phẩm dự kiến:</b> {_html_esc(task.expected_product)}</p>')
+
+    parts.append("</div>")
+    return "\n".join(parts)
+
+
+def _build_pdf_html(
+    plan: LessonPlan,
+    *,
+    include_answers: bool,
+    lookup: Mapping[str, TextbookChunk],
+    plot_entries: Sequence[tuple[str, bytes]],
+) -> str:
+    grouped_tiers = _collect_tiered_tasks(plan)
+    has_tiers = _has_structured_tiers(grouped_tiers)
+
+    body_parts: list[str] = []
+    if not include_answers:
+        # Strict Student Worksheet PDF: ONLY differentiated tasks & hints (0% answers / 0% solution plots)
+        if has_tiers:
+            first = True
+            for tier in TIER_ORDER:
+                items = grouped_tiers[tier]
+                if not items:
+                    continue
+                body_parts.append(
+                    _build_pdf_tier_section(
+                        plan,
+                        tier,
+                        items,
+                        page_break=not first,
+                        for_student=True,
+                    )
+                )
+                first = False
+        else:
+            for idx, entry in enumerate(plan.worksheet):
+                cls = ' class="pb"' if idx > 0 else ""
+                if idx < len(TIER_ORDER):
+                    code, label = TIER_LABELS[TIER_ORDER[idx]]
+                    heading = f"PHIẾU HỌC TẬP — MỨC {code} ({label.upper()})"
+                else:
+                    heading = f"PHIẾU HỌC TẬP — PHẦN {idx + 1}"
+                body_parts.append(f"<div{cls}>")
+                body_parts.append(f'<h1 class="center">{_html_esc(heading)}</h1>')
+                body_parts.append(f'<p class="center muted">Bài học: {_html_esc(plan.title)} · {_html_esc(plan.source)}</p>')
+                body_parts.append(
+                    '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
+                )
+                body_parts.append(f"<p>{_html_esc(entry)}</p>")
+                body_parts.append("<p><b>Phần trình bày bài làm của học sinh:</b></p>")
+                body_parts.extend(
+                    '<p class="write-line">....................................................................................................................................</p>'
+                    for _ in range(4)
+                )
+                body_parts.append("</div>")
+    else:
+        status_label = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
+        is_warn = plan.review_status == "NEEDS_REVIEW" or bool(plan.warnings)
+        banner_cls = "banner warn" if is_warn else "banner ok"
+        banner_lines = (
+            list(plan.warnings)
+            or ["Giáo án còn lỗi chặn sau số lượt sửa tối đa; giáo viên cần rà soát kỹ trước khi lên lớp."]
+            if is_warn
+            else ["Đã kiểm tra cấu trúc, thời lượng và nguồn trích dẫn từ JSON giáo án chuẩn."]
+        )
+
+        body_parts.append(f'<h1 class="center">KẾ HOẠCH BÀI DẠY: {_html_esc(plan.title.upper())}</h1>')
+        body_parts.append(
+            f'<p class="center muted">{_html_esc(plan.source)} &nbsp;|&nbsp; Phiên bản v{plan.version}</p>'
+        )
+        body_parts.append(f'<div class="{banner_cls}"><b>TRẠNG THÁI KIỂM CHỨNG: {_html_esc(status_label)}</b><ul>')
+        body_parts.extend(f"<li>{_html_esc(line)}</li>" for line in banner_lines)
+        body_parts.append("</ul></div>")
+
+        # 1. Profile table
+        body_parts.append("<h2>1. Thông tin lớp học &amp; chuẩn bị</h2>")
+        profile_rows = [
+            ("Thời lượng tiết học", f"{plan.profile.duration_min} phút (đệm {plan.buffer_min} phút)"),
+            ("Sĩ số lớp", f"{plan.profile.class_size} học sinh"),
+            (
+                "Phân hóa 3 nhóm",
+                f"A — Hỗ trợ: {plan.profile.support_pct}% | B — Tiêu chuẩn: {plan.profile.standard_pct}% | C — Mở rộng: {plan.profile.extension_pct}%",
+            ),
+            (
+                "Thiết bị dạy học",
+                ", ".join(plan.profile.effective_equipment) if plan.profile.effective_equipment else "Bảng lớp",
+            ),
+            (
+                "Lỗ hổng kiến thức cần ôn",
+                ", ".join(plan.profile.effective_learning_gaps) if plan.profile.effective_learning_gaps else "Không có",
+            ),
+        ]
+        body_parts.append("<table><tbody>")
+        for k, v in profile_rows:
+            body_parts.append(f"<tr><th>{_html_esc(k)}</th><td>{_html_esc(v)}</td></tr>")
+        body_parts.append("</tbody></table>")
+
+        # 2. Objectives & Shared Core
+        body_parts.append("<h2>2. Mục tiêu bài học &amp; nhiệm vụ trọng tâm</h2><ul>")
+        body_parts.extend(f"<li>{_html_esc(obj)}</li>" for obj in plan.objectives)
+        body_parts.append("</ul>")
+        if plan.shared_core_task:
+            body_parts.append(f'<p><b>Nhiệm vụ trọng tâm chung (Shared Core):</b> {_html_esc(plan.shared_core_task)}</p>')
+
+        # 3. 4-column Progress table
+        body_parts.append("<h2>3. Tiến trình dạy học chi tiết</h2>")
+        body_parts.append(
+            "<table><thead><tr><th>Thời gian</th><th>Hoạt động của Giáo viên</th><th>Hoạt động của Học sinh</th><th>Sản phẩm dự kiến</th></tr></thead><tbody>"
+        )
+        for act in plan.activities:
+            time_txt = f"{act.phase}\n{act.title}\n({act.minutes} phút)"
+            gv_txt = act.teacher_action or act.description
+            hs_txt = act.student_action or "Thực hiện nhiệm vụ học tập theo hướng dẫn của giáo viên."
+            sp_txt = act.expected_product or "Hoàn thành phiếu học tập và thống nhất kết quả."
+            body_parts.append(
+                f"<tr><td><b>{_html_esc(time_txt)}</b></td><td>{_html_esc(gv_txt)}</td><td>{_html_esc(hs_txt)}</td><td>{_html_esc(sp_txt)}</td></tr>"
+            )
+        body_parts.append("</tbody></table>")
+
+        # 4. Live Pivot rules
+        if plan.pivot_rules:
+            body_parts.append("<h2>4. Phương án điều phối linh hoạt (Live Pivot)</h2><ul>")
+            body_parts.extend(f"<li>{_html_esc(rule)}</li>" for rule in plan.pivot_rules)
+            body_parts.append("</ul>")
+
+        # 5. Embedded plots (Teacher Edition)
+        if plot_entries:
+            body_parts.append("<h2>Hình vẽ / Đồ thị minh họa</h2>")
+            for idx, (caption, _) in enumerate(plot_entries, start=1):
+                body_parts.append(
+                    f'<p class="center"><img src="plot_{idx}.png" width="380"/></p>'
+                    f'<p class="center muted"><i>{_html_esc(caption)}</i></p>'
+                )
+
+        # Differentiated tier worksheets (each on a fresh page)
+        if has_tiers:
+            for tier in TIER_ORDER:
+                items = grouped_tiers[tier]
+                if not items:
+                    continue
+                body_parts.append(
+                    _build_pdf_tier_section(
+                        plan,
+                        tier,
+                        items,
+                        page_break=True,
+                        for_student=False,
+                    )
+                )
+        else:
+            for idx, entry in enumerate(plan.worksheet):
+                heading = (
+                    f"PHIẾU HỌC TẬP — MỨC {TIER_LABELS[TIER_ORDER[idx]][0]} ({TIER_LABELS[TIER_ORDER[idx]][1].upper()})"
+                    if idx < len(TIER_ORDER)
+                    else f"PHIẾU HỌC TẬP — PHẦN {idx + 1}"
+                )
+                body_parts.append('<div class="pb">')
+                body_parts.append(f'<h1 class="center">{_html_esc(heading)}</h1>')
+                body_parts.append(f'<p class="center muted">Bài học: {_html_esc(plan.title)} · {_html_esc(plan.source)}</p>')
+                body_parts.append(f"<p>{_html_esc(entry)}</p>")
+                body_parts.append("</div>")
+
+        # Separate Teacher Answer Key page
+        body_parts.append('<div class="pb">')
+        body_parts.append('<h1 class="center">ĐÁP ÁN DÀNH CHO GIÁO VIÊN</h1>')
+        if plan.answer:
+            body_parts.append(f"<h2>Đáp án trọng tâm chung</h2><p>{_html_esc(plan.answer)}</p>")
+        if has_tiers:
+            for tier in TIER_ORDER:
+                items = grouped_tiers[tier]
+                if not items:
+                    continue
+                code, label = TIER_LABELS[tier]
+                body_parts.append(f"<h2>Đáp án mức {_html_esc(code)} — {_html_esc(label)}</h2>")
+                for idx, (act, task) in enumerate(items, start=1):
+                    body_parts.append(
+                        f"<p><b>{idx}. [{_html_esc(act.title)}]</b> {_html_esc(task.answer)}</p>"
+                    )
+
+        source_ids = _collect_source_chunk_ids(plan)
+        if source_ids:
+            body_parts.append("<h2>Danh mục nguồn trích dẫn SGK</h2>")
+            body_parts.append(
+                "<table><thead><tr><th>Mã nguồn (chunk_id)</th><th>Vị trí học liệu</th><th>Trang in SGK</th></tr></thead><tbody>"
+            )
+            for cid in source_ids:
+                cid_txt, loc_txt, page_txt = _describe_source_chunk(cid, lookup)
+                body_parts.append(
+                    f"<tr><td>{_html_esc(cid_txt)}</td><td>{_html_esc(loc_txt)}</td><td>{_html_esc(page_txt)}</td></tr>"
+                )
+            body_parts.append("</tbody></table>")
+        body_parts.append("</div>")
+
+    css = """
+@font-face { font-family: 'VN'; src: url('DejaVuSans.ttf'); font-weight: normal; font-style: normal; }
+@font-face { font-family: 'VN'; src: url('DejaVuSans-Bold.ttf'); font-weight: bold; font-style: normal; }
+@font-face { font-family: 'VN'; src: url('DejaVuSans-Oblique.ttf'); font-weight: normal; font-style: italic; }
+body { font-family: 'VN', sans-serif; font-size: 9.8pt; line-height: 1.45; color: #172b23; }
+h1 { font-size: 14.5pt; color: #1b365d; margin: 0 0 6pt 0; }
+h2 { font-size: 11.8pt; color: #1f4e79; margin: 12pt 0 5pt 0; }
+h3 { font-size: 10.5pt; color: #2e5b88; margin: 9pt 0 4pt 0; }
+p { margin: 0 0 5pt 0; }
+ul { margin: 2pt 0 7pt 14pt; padding: 0; }
+li { margin: 0 0 3pt 0; }
+.center { text-align: center; }
+.muted { color: #526071; font-size: 9pt; }
+.student-line { margin: 6pt 0 8pt 0; }
+.write-line { color: #64748b; margin: 3pt 0; }
+.pb { page-break-before: always; }
+.banner { padding: 7pt 10pt; margin: 8pt 0; border: 1px solid #7ea6d8; background: #edf4fc; }
+.banner.warn { border-color: #d99b26; background: #fff4e5; }
+table { width: 100%; border-collapse: collapse; margin: 6pt 0 10pt 0; font-size: 9pt; }
+th, td { border: 1px solid #cbd5e1; padding: 5pt 6pt; text-align: left; vertical-align: top; }
+th { border-bottom: 1.5pt solid #1b365d; color: #1b365d; font-weight: bold; }
+"""
+    return f"<!doctype html><html><head><meta charset='utf-8'><style>{css}</style></head><body>{''.join(body_parts)}</body></html>"
+
+
+def export_pdf(
+    plan: LessonPlan,
+    *,
+    include_answers: bool = True,
+    chunk_lookup: Mapping[str, TextbookChunk] | None = None,
+    plot_images: Sequence[Path | str | bytes | tuple[str, Path | str | bytes]] | None = None,
+    auto_render_plots: bool = True,
+) -> bytes:
+    """Export ``LessonPlan`` to a compact A4 PDF (Vietnamese + math + embedded Teacher plots)."""
+    lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
+    plot_entries = _resolve_plot_entries(
+        plan,
+        include_answers=include_answers,
+        plot_images=plot_images,
+        auto_render_plots=auto_render_plots,
+    )
+    html_doc = _build_pdf_html(
+        plan,
+        include_answers=include_answers,
+        lookup=lookup,
+        plot_entries=plot_entries,
+    )
+
+    ttf_dir = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+    archive = pymupdf.Archive(ttf_dir)
+    for idx, (_caption, png_bytes) in enumerate(plot_entries, start=1):
+        archive.add(png_bytes, f"plot_{idx}.png")
+
+    story = pymupdf.Story(html=html_doc, archive=archive)
+    raw_buf = io.BytesIO()
+    writer = pymupdf.DocumentWriter(raw_buf)
+    rect = pymupdf.paper_rect("a4")
+    where = rect + (40, 40, -40, -40)
+    more = 1
+    while more:
+        dev = writer.begin_page(rect)
+        more, _ = story.place(where)
+        story.draw(dev)
+        writer.end_page()
+    writer.close()
+
+    doc = pymupdf.open(stream=raw_buf.getvalue(), filetype="pdf")
+    try:
+        doc.subset_fonts()
+        return doc.tobytes(garbage=4, deflate=True)
+    finally:
+        doc.close()
