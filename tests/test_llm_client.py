@@ -150,3 +150,104 @@ def test_failures_are_bounded(monkeypatch, failure, expected_attempts, reason):
     assert len(requests) == expected_attempts
     assert caught.value.reason == reason
     assert "provider-secrets" not in str(caught.value)
+
+
+def test_compact_schema_preserves_title_and_description_fields():
+    from backend.schemas import Activity, LessonPlan
+
+    compact_plan = json.loads(module._compact_json_schema(LessonPlan))
+    compact_activity = json.loads(module._compact_json_schema(Activity))
+    assert "title" not in compact_plan
+    assert "title" in compact_plan["properties"]
+    assert "description" in compact_activity["properties"]
+
+
+def test_markdown_fenced_json_and_validation_retry_hint(monkeypatch):
+    monkeypatch.setattr(module, "sleep", lambda _: None)
+    sent_bodies = []
+    replies = iter([
+        reply('{"score":"bad"}'),
+        reply('```json\n{"score": 9}\n```'),
+    ])
+
+    def send(request):
+        sent_bodies.append(json.loads(request.content))
+        return next(replies)
+
+    with closing(LLMClient(
+        LLMSettings(model="demo-model", api_key="secret-key", max_retries=1),
+        transport=httpx.MockTransport(send),
+    )) as client:
+        result = client.complete(
+            system_prompt="Return score.",
+            user_prompt="Private classroom data",
+            schema=Answer,
+            operation="test_scoring",
+            prompt_version="test-v3",
+        )
+
+    assert result.score == 9
+    assert len(sent_bodies) == 2
+    assert len(sent_bodies[1]["messages"]) == 3
+    hint_message = sent_bodies[1]["messages"][2]["content"]
+    assert "score" in hint_message
+    assert "Private classroom data" not in hint_message
+    assert "secret-key" not in hint_message
+
+
+def test_groq_lesson_draft_uses_updated_completion_limit(monkeypatch):
+    monkeypatch.setattr(module, "sleep", lambda _: None)
+    seen = []
+
+    def send(request):
+        seen.append(json.loads(request.content))
+        return reply('{"score": 7}')
+
+    with closing(LLMClient(
+        LLMSettings(
+            model="openai/gpt-oss-120b",
+            api_key="key",
+            base_url="https://api.groq.com/openai/v1",
+        ),
+        transport=httpx.MockTransport(send),
+    )) as client:
+        client.complete(
+            system_prompt="Draft",
+            user_prompt="Prompt",
+            schema=Answer,
+            operation="lesson_draft",
+            prompt_version="lesson_draft-v3",
+        )
+
+    assert seen[0]["max_completion_tokens"] == 4200
+
+
+def test_groq_json_validate_failed_retries_with_latex_hint(monkeypatch):
+    monkeypatch.setattr(module, "sleep", lambda _: None)
+    sent_bodies = []
+    replies = iter([
+        httpx.Response(400, json={"error": {"code": "json_validate_failed"}}),
+        reply('{"score":\\bad}'),
+        reply('{"score": 8}'),
+    ])
+
+    def send(request):
+        sent_bodies.append(json.loads(request.content))
+        return next(replies)
+
+    with closing(LLMClient(
+        LLMSettings(model="openai/gpt-oss-120b", api_key="key", max_retries=2),
+        transport=httpx.MockTransport(send),
+    )) as client:
+        result = client.complete(
+            system_prompt="Score",
+            user_prompt="Prompt",
+            schema=Answer,
+            operation="lesson_draft",
+            prompt_version="lesson_draft-v3",
+        )
+
+    assert result.score == 8
+    assert len(sent_bodies) == 3
+    assert "LaTeX backslashes" in sent_bodies[1]["messages"][2]["content"]
+    assert "LaTeX backslashes" in sent_bodies[2]["messages"][2]["content"]

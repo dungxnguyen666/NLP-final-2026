@@ -1,15 +1,76 @@
 """Shared structured LLM calls and source scoping for lesson agents."""
 
+from __future__ import annotations
+
 import json
-from contextlib import closing, nullcontext
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from typing import TypeVar
 
 from pydantic import BaseModel
 
 from ..llm_client import StructuredLLMClient, get_llm_client
-from ..schemas import RetrievedContext
+from ..schemas import RetrievedContext, TextbookChunk
+
+PROMPT_VERSION_TAG = "v3"
+_DATASET_HASH: ContextVar[str | None] = ContextVar("_dataset_hash", default=None)
+_TEACHER_REQUEST: ContextVar[str | None] = ContextVar("_teacher_request", default=None)
 
 Result = TypeVar("Result", bound=BaseModel)
+
+
+@contextmanager
+def dataset_hash_context(value: str | None) -> Iterator[None]:
+    """Bind a dataset hash for all agent LLM calls within the active workflow."""
+    token = _DATASET_HASH.set(value or None)
+    try:
+        yield
+    finally:
+        _DATASET_HASH.reset(token)
+
+
+@contextmanager
+def teacher_request_context(value: str | None) -> Iterator[None]:
+    """Bind the normalized teacher request for Curriculum and Designer agents."""
+    token = _TEACHER_REQUEST.set((value or "").strip() or None)
+    try:
+        yield
+    finally:
+        _TEACHER_REQUEST.reset(token)
+
+
+def current_teacher_request() -> str | None:
+    """Return the active teacher natural request if supplied."""
+    return _TEACHER_REQUEST.get()
+
+
+def _compact_chunk(chunk: TextbookChunk) -> dict[str, object]:
+    return {
+        "chunk_id": chunk.chunk_id,
+        "lesson_id": chunk.lesson_id,
+        "volume": chunk.volume,
+        "chapter": chunk.chapter,
+        "block_type": chunk.block_type,
+        "printed_page": chunk.printed_page,
+        "content_md": chunk.content_md,
+    }
+
+
+def compact_context_payload(context: RetrievedContext) -> dict[str, object]:
+    """Serialize scoped RetrievedContext without boilerplate metadata to reduce prompt tokens."""
+    scoped = scope_context(context)
+    payload: dict[str, object] = {
+        "lesson_id": scoped.lesson_id,
+        "allowed_lesson_ids": list(scoped.allowed_lesson_ids),
+        "current_lesson_chunks": [_compact_chunk(chunk) for chunk in scoped.current_lesson_chunks],
+        "background_chunks": [_compact_chunk(chunk) for chunk in scoped.background_chunks],
+    }
+    if scoped.scope_note:
+        payload["scope_note"] = scoped.scope_note
+    if scoped.truncated:
+        payload["truncated"] = True
+    return payload
 
 
 def complete(
@@ -30,7 +91,8 @@ def complete(
             user_prompt=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             schema=schema,
             operation=operation,
-            prompt_version=f"{operation}-v1",
+            prompt_version=f"{operation}-{PROMPT_VERSION_TAG}",
+            dataset_hash=_DATASET_HASH.get(),
         )
 
 

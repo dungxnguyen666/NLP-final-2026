@@ -317,3 +317,85 @@ def test_rank_prioritizes_blockers_then_major_count_then_quality(workflow_inputs
     assert graph.choose_reviewed_version(versions).version == 3
     with pytest.raises(ValueError, match="reviewed"):
         graph.choose_reviewed_version(versions[-1:])
+
+
+def test_run_graph_propagates_dataset_hash_and_prompt_version_v3(monkeypatch, workflow_inputs):
+    state, spec, plan = workflow_inputs
+    llm = install_mocks(monkeypatch, [spec, plan, audited()], lambda *_: [])
+    result = graph.run_graph(state)
+
+    assert result.metadata is not None
+    assert result.metadata.prompt_version == "v3"
+    assert result.metadata.dataset_hash
+    assert all(call.dataset_hash == result.metadata.dataset_hash for call in llm.calls)
+    assert all(call.prompt_version.endswith("-v3") for call in llm.calls)
+
+
+def test_run_graph_90min_lesson_and_coupled_math_repair(monkeypatch, workflow_inputs):
+    state, _, base_plan = workflow_inputs
+    syllabus = ingest.load_syllabus(ingest.DEFAULT_SYLLABUS_PATH)
+    objectives = [obj.model_copy(update={"status": "confirmed"}) for obj in syllabus["B16"].objectives]
+    syllabus["B16"] = syllabus["B16"].model_copy(update={"objectives": objectives})
+
+    profile_90 = base_plan.profile.model_copy(update={"duration_min": 90})
+    spec_90 = graph.CurriculumSpec(
+        lesson_id="B16",
+        title=base_plan.title,
+        periods=2,
+        duration_min=90,
+        buffer_min=9,
+        confirmed_objectives=objectives,
+        allowed_chunk_ids=sorted(state.context.all_chunk_ids()),
+        time_allocation={"warmup": 10, "theory": 25, "practice": 35, "review": 11},
+    )
+    activities_90 = [
+        base_plan.activities[0].model_copy(update={"minutes": 10}),
+        base_plan.activities[1].model_copy(update={"minutes": 25}),
+        base_plan.activities[2].model_copy(update={"minutes": 35}),
+        base_plan.activities[3].model_copy(update={"minutes": 11}),
+    ]
+    practice = activities_90[2]
+    support, *rest = practice.tiers
+    wrong_support = support.model_copy(update={
+        "answer": "Đỉnh I(-2; -1).",
+        "verification": support.verification.model_copy(update={"expected_x": -2}),
+    })
+    draft_90 = base_plan.model_copy(update={
+        "profile": profile_90,
+        "buffer_min": 9,
+        "activities": [activities_90[0], activities_90[1], practice.model_copy(update={"tiers": [wrong_support, *rest]}), activities_90[3]],
+    })
+    patch_90 = PlanPatch(patches=[
+        ActivityPatch(activity_id="practice", tiers=[support, *rest]),
+    ])
+
+    install_mocks(monkeypatch, [spec_90, draft_90, audited(), patch_90, audited()], None)
+    state_90 = GraphState(
+        request=RoutingRequest(mode="create", lesson_id="B16", profile=profile_90),
+        profile=profile_90,
+        context=state.context,
+    )
+    result = graph.run_graph(state_90)
+
+    assert result.status == "VERIFIED", result.hard_issues
+    assert result.plan is not None
+    assert result.plan.buffer_min == 9
+    assert len(result.plan.pivot_rules) >= 2
+    assert result.history[0].math_results[0].status == "FAIL"
+    assert all(item.status == "PASS" for item in result.math_results)
+
+
+def test_run_graph_forwards_teacher_natural_request_to_curriculum_and_designer(monkeypatch, workflow_inputs):
+    state, spec, plan = workflow_inputs
+    llm = install_mocks(monkeypatch, [spec, plan, audited()], lambda *_: [])
+    custom_state = state.model_copy(update={
+        "request": RoutingRequest(mode="create", lesson_id="B16", text="Ưu tiên ví dụ thực tế về parabol"),
+    })
+
+    result = graph.run_graph(custom_state)
+
+    assert result.status == "VERIFIED"
+    curriculum_payload = json.loads(llm.calls[0].user_prompt)
+    designer_payload = json.loads(llm.calls[1].user_prompt)
+    assert curriculum_payload["teacher_request"] == "Ưu tiên ví dụ thực tế về parabol"
+    assert designer_payload["teacher_request"] == "Ưu tiên ví dụ thực tế về parabol"
