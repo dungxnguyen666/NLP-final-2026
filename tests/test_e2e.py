@@ -216,3 +216,146 @@ def test_api_returns_404_for_missing_plan_and_422_for_empty_patch():
             client.patch(f"/api/plans/{v1['id']}/activities/practice", json={}).status_code == 422
         )
 
+
+# ---------------------------------------------------------------------------
+# Week 3 TV5 Additions: Full 22-Lesson Smoke, DOCX/PDF/MD Export & Chat-Edit E2E
+# ---------------------------------------------------------------------------
+
+
+def test_week3_smoke_all_22_lessons_and_90min_api_creation():
+    """Smoke-test all 16 core lessons + 6 chapter reviews + 90-min profiles through POST /api/plans."""
+    from backend.ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
+
+    syllabus = load_syllabus(DEFAULT_SYLLABUS_PATH)
+    assert len(syllabus) == 22
+
+    with TestClient(app) as client:
+        for lesson_id, entry in syllabus.items():
+            prof = PROFILES["C"] if lesson_id in ("B04", "B16", "B27") else PROFILES["B"]
+            res = client.post("/api/plans", json={**prof, "lesson_id": lesson_id})
+            assert res.status_code == 201, f"Failed creating plan for {lesson_id}: {res.text}"
+            plan = LessonPlan.model_validate(res.json())
+            assert plan.lesson_id == lesson_id
+            assert sum(act.minutes for act in plan.activities) <= prof["duration_min"]
+            # Ensure zero future-lesson chunk leakage via chunk lesson_order
+            allowed_orders = {
+                lid for lid, e in syllabus.items() if e.lesson_order <= entry.lesson_order
+            }
+            for cid in plan.source_chunk_ids:
+                # Extract Bxx or Cxx_REV token if standard format
+                parts = cid.split("_")
+                if len(parts) >= 2 and parts[1].startswith("B"):
+                    assert parts[1] in allowed_orders, f"Future leak {cid} in {lesson_id}"
+            practice = next((a for a in plan.activities if a.tiers), None)
+            assert practice is not None
+            assert {t.tier for t in practice.tiers} == {"support", "standard", "extension"}
+
+
+def test_week3_export_docx_pdf_md_integrity_and_zero_student_answer_leakage():
+    """Verify MD, DOCX, and PDF exports open cleanly and never leak answers in student mode."""
+    import io
+    import zipfile
+
+    import pymupdf
+    from docx import Document
+
+    with TestClient(app) as client:
+        created = client.post("/api/plans", json={**PROFILES["B"], "lesson_id": "B16"})
+        assert created.status_code == 201
+        plan = created.json()
+        plan_id = plan["id"]
+
+        # 1. Markdown
+        md_teacher = client.get(f"/api/plans/{plan_id}/export?fmt=md&include_answers=true")
+        md_student = client.get(f"/api/plans/{plan_id}/export?fmt=md&include_answers=false")
+        assert md_teacher.status_code == 200 and md_student.status_code == 200
+        assert plan["answer"] in md_teacher.text
+        assert plan["answer"] not in md_student.text
+
+        # 2. DOCX
+        docx_teacher = client.get(f"/api/plans/{plan_id}/export?fmt=docx&include_answers=true")
+        docx_student = client.get(f"/api/plans/{plan_id}/export?fmt=docx&include_answers=false")
+        assert docx_teacher.status_code == 200 and docx_student.status_code == 200
+        teacher_doc = Document(io.BytesIO(docx_teacher.content))
+        teacher_text = "\n".join(p.text for p in teacher_doc.paragraphs)
+        assert plan["title"] in teacher_text
+        assert plan["answer"] in teacher_text
+
+        with zipfile.ZipFile(io.BytesIO(docx_student.content), "r") as zf:
+            student_xml = zf.read("word/document.xml").decode("utf-8")
+        assert plan["answer"] not in student_xml
+        assert "đáp án" not in student_xml.lower()
+
+        # 3. PDF (P1)
+        pdf_teacher = client.get(f"/api/plans/{plan_id}/export?fmt=pdf&include_answers=true")
+        pdf_student = client.get(f"/api/plans/{plan_id}/export?fmt=pdf&include_answers=false")
+        assert pdf_teacher.status_code == 200 and pdf_student.status_code == 200
+        assert pdf_teacher.content.startswith(b"%PDF-") and pdf_student.content.startswith(b"%PDF-")
+        pdf_doc = pymupdf.open(stream=pdf_student.content, filetype="pdf")
+        try:
+            student_pdf_text = "\n".join(page.get_text() for page in pdf_doc)
+        finally:
+            pdf_doc.close()
+        assert plan["answer"] not in student_pdf_text
+        assert "đáp án" not in student_pdf_text.lower()
+
+
+def test_week3_chat_edit_replan_audit_and_qa_abstention_e2e():
+    """Verify chat-edit local vs replan confirmation, version history, and out-of-scope Q&A abstention."""
+    with TestClient(app) as client:
+        # Syllabus & direct chunk viewer
+        syl_res = client.get("/api/syllabus")
+        assert syl_res.status_code == 200 and len(syl_res.json()) == 22
+        chk_res = client.get("/api/chunks/T2_B26_THM01")
+        assert chk_res.status_code == 200 and chk_res.json()["printed_page"] == 80
+
+        v1 = client.post("/api/plans", json={**PROFILES["B"], "lesson_id": "B26"}).json()
+
+        # Local chat-edit mutates only target activity
+        local = client.post(
+            f"/api/plans/{v1['id']}/chat-edit",
+            json={"text": "Thêm ví dụ tung xúc xắc trực quan ở phần luyện tập phân hóa"},
+        )
+        assert local.status_code == 200
+        local_body = local.json()
+        assert local_body["action"] == "edit_activity"
+        assert local_body["plan"]["version"] == 2
+        assert local_body["plan"]["activities"][0] == v1["activities"][0]
+
+        # Global change asks confirmation first, then replans when confirm_replan=True
+        replan_ask = client.post(
+            f"/api/plans/{local_body['plan']['id']}/chat-edit",
+            json={"text": "Đổi sang 90 phút và đổi sang Bài 27", "lesson_id": "B27", "profile": PROFILES["C"]},
+        )
+        assert replan_ask.status_code == 200
+        assert replan_ask.json()["action"] == "replan"
+        assert replan_ask.json()["requires_confirmation"] is True
+
+        replan_go = client.post(
+            f"/api/plans/{local_body['plan']['id']}/chat-edit",
+            json={
+                "text": "Đổi sang 90 phút và đổi sang Bài 27",
+                "lesson_id": "B27",
+                "profile": PROFILES["C"],
+                "confirm_replan": True,
+            },
+        )
+        assert replan_go.status_code == 200
+        assert replan_go.json()["plan"]["lesson_id"] == "B27"
+        assert replan_go.json()["plan"]["version"] == 3
+
+        # Out-of-scope Q&A abstention across Geometry / Calculus / Bayes
+        for oos_q in (
+            "Phát biểu hệ thức lượng trong tam giác?",
+            "Công thức tích vô hướng hai vectơ là gì?",
+            "Tính tích phân của x^2 trên [0; 2]",
+            "Áp dụng công thức Bayes để tính P(A|B)",
+        ):
+            qa_res = client.post("/api/qa", json={"text": oos_q})
+            assert qa_res.status_code == 200
+            body = qa_res.json()
+            assert body["abstained"] is True
+            assert body["source"] is None
+            assert body["citations"] == []
+
+
