@@ -11,6 +11,14 @@ from backend.retrieval import configure_default_retriever
 from backend.storage import PlanHistory
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Register custom markers so optional live_api tests run cleanly with zero warnings."""
+    config.addinivalue_line(
+        "markers",
+        "live_api: optional tests requiring live external API keys (e.g. OPENAI_API_KEY / EMBEDDING_API_KEY)",
+    )
+
+
 @pytest.fixture(autouse=True)
 def _default_offline_embedding_backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Keep offline tests isolated from live OpenAI/Groq API settings and production SQLite."""
