@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from time import sleep
 from typing import Any, Protocol, Sequence, runtime_checkable
 
 import faiss
@@ -18,10 +20,15 @@ import pymupdf
 import httpx
 import numpy as np
 import yaml
+from dotenv import dotenv_values
 
 from .schemas import SCHEMA_VERSION, BlockType, LessonSyllabus, TextbookChunk
 
+logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[1]
+ENV_FILE = REPO_ROOT / ".env"
+DEFAULT_OPENAI_EMBEDDING_MODEL = "text-embedding-3-large"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_DATA_DIR = REPO_ROOT / "data"
 DEFAULT_MARKDOWN_DIR = DEFAULT_DATA_DIR / "cleaned_markdown"
 DEFAULT_ASSETS_DIR = DEFAULT_DATA_DIR / "assets"
@@ -657,8 +664,20 @@ class DeterministicTextEmbedder:
         return matrix
 
 
+def _read_env_value(name: str, default: str = "", *, env_file: Path = ENV_FILE) -> str:
+    """Read process environment first and fall back to local .env settings."""
+    if name in os.environ:
+        raw = os.environ.get(name)
+        return (raw or default).strip()
+    if env_file.is_file():
+        file_values = dotenv_values(env_file, interpolate=False)
+        if name in file_values and file_values[name] is not None:
+            return str(file_values[name]).strip()
+    return default.strip()
+
+
 class OpenAICompatibleEmbedder:
-    """HTTP client embedder for OpenAI-compatible /embeddings endpoints (e.g. BAAI/bge-m3)."""
+    """HTTP client embedder for OpenAI /embeddings and OpenAI-compatible endpoints."""
 
     def __init__(
         self,
@@ -666,51 +685,149 @@ class OpenAICompatibleEmbedder:
         model: str | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
-        timeout_seconds: float = 20.0,
+        dimensions: int | None = None,
+        timeout_seconds: float = 30.0,
+        batch_size: int = 64,
+        max_retries: int = 2,
+        env_file: Path = ENV_FILE,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._model = model or os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
-        self._api_key = api_key or os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY", "")
-        self._base_url = (base_url or os.getenv("EMBEDDING_BASE_URL") or os.getenv("LLM_BASE_URL", "")).rstrip("/")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive.")
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative.")
+
+        self._model = (model or _read_env_value("EMBEDDING_MODEL", DEFAULT_OPENAI_EMBEDDING_MODEL, env_file=env_file)).strip()
+        self._base_url = (base_url or _read_env_value("EMBEDDING_BASE_URL", DEFAULT_OPENAI_BASE_URL, env_file=env_file)).rstrip("/")
+        llm_base = _read_env_value("LLM_BASE_URL", "", env_file=env_file).rstrip("/")
+        resolved_key = (
+            api_key
+            or _read_env_value("EMBEDDING_API_KEY", env_file=env_file)
+            or _read_env_value("OPENAI_API_KEY", env_file=env_file)
+        )
+        # Only reuse LLM_API_KEY when LLM_BASE_URL points to the exact same endpoint host/prefix
+        if not resolved_key and llm_base and llm_base == self._base_url:
+            resolved_key = _read_env_value("LLM_API_KEY", env_file=env_file)
+        self._api_key = resolved_key.strip()
+
+        if dimensions is None:
+            raw_dim = _read_env_value("EMBEDDING_DIMENSIONS", env_file=env_file)
+            if raw_dim:
+                try:
+                    parsed_dim = int(raw_dim)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid EMBEDDING_DIMENSIONS: {raw_dim!r}") from exc
+                if parsed_dim <= 0:
+                    raise ValueError("EMBEDDING_DIMENSIONS must be positive.")
+                dimensions = parsed_dim
+        elif dimensions <= 0:
+            raise ValueError("dimensions must be positive.")
+
+        self._dimensions = dimensions
         self._timeout = timeout_seconds
-        self._dimension = 0
+        self._batch_size = batch_size
+        self._max_retries = max_retries
+        self._transport = transport
+        self._dimension = dimensions or 0
 
     @property
     def model_name(self) -> str:
-        return self._model
+        return f"{self._model}-{self._dimensions}d" if self._dimensions is not None else self._model
 
     @property
     def dimension(self) -> int:
         return self._dimension
 
+    @staticmethod
+    def _retry_after_seconds(resp: httpx.Response) -> float | None:
+        raw = resp.headers.get("Retry-After")
+        if not raw:
+            return None
+        try:
+            delay = float(raw)
+        except ValueError:
+            return None
+        return max(0.0, delay) if math.isfinite(delay) and delay <= 30.0 else None
+
+    @staticmethod
+    def _error_code(resp: httpx.Response) -> str | None:
+        try:
+            return resp.json().get("error", {}).get("code")
+        except (ValueError, AttributeError, TypeError):
+            return None
+
+    def _embed_batch(self, client: httpx.Client, batch: list[str]) -> list[list[float]]:
+        payload: dict[str, Any] = {"model": self._model, "input": batch}
+        if self._dimensions is not None:
+            payload["dimensions"] = self._dimensions
+
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            retry_after: float | None = None
+            can_retry = False
+            try:
+                resp = client.post(f"{self._base_url}/embeddings", json=payload)
+                if resp.is_success:
+                    body = resp.json()
+                    rows = sorted(body["data"], key=lambda item: item["index"])
+                    if len(rows) != len(batch):
+                        raise RuntimeError(
+                            f"Embedding endpoint returned {len(rows)} vectors for batch of {len(batch)}."
+                        )
+                    return [row["embedding"] for row in rows]
+
+                status = resp.status_code
+                quota_exhausted = status == 429 and self._error_code(resp) == "insufficient_quota"
+                can_retry = not quota_exhausted and (status in (408, 429) or 500 <= status <= 599)
+                retry_after = self._retry_after_seconds(resp) if can_retry else None
+                last_exc = RuntimeError(f"Embedding API failed with HTTP {status} ({self._model}).")
+            except (httpx.TimeoutException, httpx.TransportError, ValueError, KeyError, TypeError) as exc:
+                last_exc = exc
+                can_retry = isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+
+            if not can_retry or attempt == self._max_retries:
+                assert last_exc is not None
+                raise last_exc
+            delay = min(8.0, 0.5 * (2 ** attempt))
+            sleep(max(delay, retry_after or 0.0))
+
+        assert last_exc is not None
+        raise last_exc
+
     def encode(self, texts: Sequence[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, max(1, self._dimension)), dtype=np.float32)
         if not self._base_url or not self._api_key:
-            raise RuntimeError("OpenAICompatibleEmbedder requires base_url and api_key.")
-
-        headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
-        with httpx.Client(timeout=self._timeout) as client:
-            resp = client.post(
-                f"{self._base_url}/embeddings",
-                headers=headers,
-                json={"model": self._model, "input": list(texts)},
+            raise RuntimeError(
+                "OpenAICompatibleEmbedder requires EMBEDDING_API_KEY (or OPENAI_API_KEY) and EMBEDDING_BASE_URL."
             )
-            resp.raise_for_status()
-            body = resp.json()
 
-        rows = sorted(body["data"], key=lambda item: item["index"])
-        matrix = np.asarray([row["embedding"] for row in rows], dtype=np.float32)
+        items = list(texts)
+        vectors: list[list[float]] = []
+        headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
+        with httpx.Client(headers=headers, timeout=self._timeout, transport=self._transport) as client:
+            for start in range(0, len(items), self._batch_size):
+                batch = items[start : start + self._batch_size]
+                vectors.extend(self._embed_batch(client, batch))
+
+        matrix = np.asarray(vectors, dtype=np.float32)
         self._dimension = int(matrix.shape[1])
         faiss.normalize_L2(matrix)
         return matrix
 
 
-def create_default_embedder() -> TextEmbedder:
-    """Return configured API embedder when explicitly enabled, otherwise deterministic offline embedder."""
-    backend = os.getenv("EMBEDDING_BACKEND", "deterministic").strip().lower()
-    if backend == "api":
-        return OpenAICompatibleEmbedder()
-    return DeterministicTextEmbedder()
+def create_default_embedder(*, env_file: Path = ENV_FILE) -> TextEmbedder:
+    """Return OpenAI API embedder when enabled/keyed, otherwise deterministic offline embedder."""
+    backend = _read_env_value("EMBEDDING_BACKEND", "auto", env_file=env_file).lower()
+    if backend == "deterministic":
+        return DeterministicTextEmbedder()
+    if backend in ("openai", "api"):
+        return OpenAICompatibleEmbedder(env_file=env_file)
+    if backend in ("auto", ""):
+        if _read_env_value("EMBEDDING_API_KEY", env_file=env_file) or _read_env_value("OPENAI_API_KEY", env_file=env_file):
+            return OpenAICompatibleEmbedder(env_file=env_file)
+        return DeterministicTextEmbedder()
+    raise ValueError(f"Unsupported EMBEDDING_BACKEND: {backend!r}")
 
 
 @dataclass(frozen=True)
@@ -756,7 +873,7 @@ def build_faiss_index(
 
     out_dir = Path(index_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    faiss.write_index(index, str(out_dir / FAISS_INDEX_FILENAME))
+    (out_dir / FAISS_INDEX_FILENAME).write_bytes(faiss.serialize_index(index).tobytes())
 
     chunk_ids = tuple(chunk.chunk_id for chunk in chunks)
     (out_dir / ID_MAP_FILENAME).write_text(
@@ -792,7 +909,7 @@ def load_faiss_index(index_dir: Path | str = DEFAULT_INDEX_DIR) -> FAISSIndexBun
     if not (faiss_path.is_file() and id_map_path.is_file() and manifest_path.is_file()):
         raise FileNotFoundError(f"Incomplete FAISS index artifacts in {in_dir}")
 
-    index = faiss.read_index(str(faiss_path))
+    index = faiss.deserialize_index(np.frombuffer(faiss_path.read_bytes(), dtype=np.uint8))
     chunk_ids = tuple(json.loads(id_map_path.read_text(encoding="utf-8")))
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if index.ntotal != len(chunk_ids):

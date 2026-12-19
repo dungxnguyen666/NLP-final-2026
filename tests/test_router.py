@@ -41,6 +41,15 @@ def test_global_changes_take_precedence_over_a_local_target(changed):
     assert decision.activity_id is None
 
 
+def test_free_chat_does_not_override_a_structured_profile_change():
+    request = RoutingRequest(
+        mode="free",
+        text="Giải thích đỉnh parabol ở phần luyện tập",
+        profile=sample.profile.model_copy(update={"class_size": 35}),
+    )
+    assert RequestRouter().route(request, sample).action == "replan"
+
+
 def test_explicit_target_validated_and_edit_without_plan_is_ambiguous():
     router = RequestRouter()
     request = RoutingRequest(mode="edit", activity_id="practice")
@@ -102,3 +111,47 @@ def test_api_route_respects_session_and_keeps_existing_demo_flows(monkeypatch):
         assert revised.status_code == 200
         assert revised.json()["activities"][2]["description"] == "Hoạt động mới"
         assert owner.post("/api/qa", json={"text": "Đỉnh parabol"}).status_code == 200
+
+
+def test_week3_tier_hint_and_la_gi_question_routing():
+    from backend.schemas import LessonPlan
+    from tests.fixtures.mock_llm_client import FIXTURES_DIR
+
+    rich_plan = LessonPlan.model_validate_json((FIXTURES_DIR / "mock_lesson_plan.json").read_text(encoding="utf-8"))
+    router = RequestRouter()
+
+    edit_decision = router.route(
+        RoutingRequest(mode="free", text="Thêm ví dụ trực quan cho nhóm cơ bản"),
+        rich_plan,
+    )
+    assert edit_decision.action == "edit_activity"
+    assert edit_decision.activity_id == "practice"
+
+    qa_decision = router.route(
+        RoutingRequest(mode="free", text="Hàm số bậc hai là gì?"),
+        rich_plan,
+    )
+    assert qa_decision.action == "qa"
+    assert qa_decision.activity_id is None
+
+
+def test_router_matches_vietnamese_phase_stems_on_llm_generated_plans():
+    from backend.schemas import Activity, LessonPlan
+    from tests.fixtures.mock_llm_client import FIXTURES_DIR
+
+    base = LessonPlan.model_validate_json((FIXTURES_DIR / "mock_lesson_plan.json").read_text(encoding="utf-8"))
+    llm_plan = base.model_copy(update={
+        "activities": [
+            Activity(id="act01_intro", phase="Khởi động & ôn tập", title="Mở đầu bài học", minutes=10),
+            Activity(id="act02_practice", phase="Luyện tập và củng cố", title="Giải bài tập", minutes=25),
+        ]
+    })
+    router = RequestRouter()
+
+    intro_edit = router.route(RoutingRequest(mode="edit", text="Sửa phần khởi động thêm ví dụ"), llm_plan)
+    assert intro_edit.action == "edit_activity"
+    assert intro_edit.activity_id == "act01_intro"
+
+    practice_edit = router.route(RoutingRequest(mode="edit", text="Chỉnh phần luyện tập ngắn lại"), llm_plan)
+    assert practice_edit.action == "edit_activity"
+    assert practice_edit.activity_id == "act02_practice"

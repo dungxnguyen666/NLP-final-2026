@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api } from "./api";
 import Workspace from "./Workspace";
-import { Chat, History } from "./SupportingViews";
+import { Chat, History, SourceModal } from "./SupportingViews";
 import "./styles.css";
 
 const pages = {
@@ -42,7 +42,7 @@ function Sidebar({ page }) {
       </nav>
       <div className="sidebar-bottom">
         <span className="book-mark" aria-hidden="true">10</span>
-        <div><strong>Toán 10</strong><small>Kết nối tri thức</small></div>
+        <div><strong>Toán 10 · 2 Tập</strong><small>Kết nối tri thức (16 bài)</small></div>
       </div>
     </aside>
   );
@@ -52,9 +52,12 @@ function App() {
   const [page, setPage] = useState(currentPage);
   const [connection, setConnection] = useState("loading");
   const [loadError, setLoadError] = useState("");
+  const [syllabus, setSyllabus] = useState([]);
+  const [selectedLessonId, setSelectedLessonId] = useState("B16");
   const [plan, setPlan] = useState(null);
   const [profile, setProfile] = useState(defaultProfile);
   const [tab, setTab] = useState("activities");
+  const [activeChunkId, setActiveChunkId] = useState(null);
 
   useEffect(() => {
     function navigate() { setPage(currentPage()); }
@@ -66,11 +69,16 @@ function App() {
     let active = true;
     async function load() {
       try {
-        const versions = await api("/api/plans");
+        const [syllabusList, versions] = await Promise.all([
+          api("/api/syllabus").catch(() => []),
+          api("/api/plans"),
+        ]);
         const next = versions[0] || await api("/api/plans/sample");
         if (!active) return;
+        setSyllabus(Array.isArray(syllabusList) ? syllabusList : []);
         setPlan(next);
         setProfile(next.profile);
+        if (next.lesson_id) setSelectedLessonId(next.lesson_id);
         setConnection("ready");
       } catch (error) {
         if (!active) return;
@@ -85,6 +93,7 @@ function App() {
   function openPlan(next) {
     setPlan(next);
     setProfile(next.profile);
+    if (next.lesson_id) setSelectedLessonId(next.lesson_id);
     setTab("activities");
     window.location.hash = "workspace";
   }
@@ -102,14 +111,40 @@ function App() {
             <div className="breadcrumb"><span>Không gian làm việc</span><span aria-hidden="true">/</span><strong>{pages[page][0]}</strong></div>
             <span className={`connection ${connection}`} aria-live="polite"><span />{connectionLabels[connection]}</span>
           </header>
-          <Workspace visible={page === "workspace"} plan={plan} setPlan={setPlan} profile={profile} setProfile={setProfile}
-            tab={tab} setTab={setTab} loading={connection === "loading"} loadError={loadError}
-            onConnected={() => setConnection("ready")} />
-          <Chat visible={page === "chat"} />
-          {page === "history" && connection !== "loading" && <History onOpen={openPlan} />}
-          <footer className="footer"><span>Soạn Toán</span><span>Bản demo · Bài 16</span></footer>
+          <Workspace
+            visible={page === "workspace"}
+            syllabus={syllabus}
+            selectedLessonId={selectedLessonId}
+            setSelectedLessonId={setSelectedLessonId}
+            plan={plan}
+            setPlan={setPlan}
+            profile={profile}
+            setProfile={setProfile}
+            tab={tab}
+            setTab={setTab}
+            loading={connection === "loading"}
+            loadError={loadError}
+            onConnected={() => setConnection("ready")}
+            onOpenSource={setActiveChunkId}
+          />
+          <Chat
+            visible={page === "chat"}
+            syllabus={syllabus}
+            defaultLessonId={selectedLessonId}
+            onOpenSource={setActiveChunkId}
+          />
+          {page === "history" && connection !== "loading" && (
+            <History onOpen={openPlan} onOpenSource={setActiveChunkId} />
+          )}
+          <footer className="footer">
+            <span>Soạn Toán · Toán 10 KNTT</span>
+            <span>16 bài chính &amp; 6 mục ôn chương · Lưu trữ SQLite</span>
+          </footer>
         </main>
       </div>
+      {activeChunkId && (
+        <SourceModal chunkId={activeChunkId} onClose={() => setActiveChunkId(null)} />
+      )}
     </>
   );
 }

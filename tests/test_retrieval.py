@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
+import numpy as np
 import pymupdf
 import pytest
 
@@ -14,8 +16,11 @@ from backend.ingest import (
     DEFAULT_INDEX_DIR,
     DEFAULT_SYLLABUS_PATH,
     REQUIRED_CORE_LESSONS,
+    DeterministicTextEmbedder,
+    OpenAICompatibleEmbedder,
     build_faiss_index,
     compute_dataset_hash,
+    create_default_embedder,
     extract_pdf_to_markdown,
     load_chunks,
     load_faiss_index,
@@ -118,10 +123,12 @@ def test_full_6_chapter_corpus_and_syllabus_integrity():
     assert {"C01_REV", "C02_REV", "C05_REV", "C06_REV", "C08_REV", "C09_REV"}.issubset(syllabus.keys())
     assert all(entry.chapter not in {"III", "IV", "VII"} for entry in syllabus.values())
 
-    # TV1's Chapter I objectives are reviewed/confirmed; unreviewed chapters remain draft
-    assert all(obj.status == "confirmed" for obj in syllabus["B01"].objectives)
-    assert all(obj.status == "confirmed" for obj in syllabus["B02"].objectives)
-    assert all(obj.status == "draft" for obj in syllabus["B03"].objectives)
+    # All 6 chapters (16 core lessons + 6 chapter reviews) reviewed/confirmed against KNTT T1 & T2 PDFs (0 draft)
+    for entry in syllabus.values():
+        assert all(obj.status in {"reviewed", "confirmed"} for obj in entry.objectives)
+
+    # Every chunk in the locked 4th-edition T1/T2 PDFs aligns printed_page == pdf_page_index
+    assert all(c.printed_page is not None and c.pdf_page_index == c.printed_page for c in chunks)
 
     # Step 0 B16 fixture chunk IDs remain intact for seamless cross-branch merge
     chunk_ids = {c.chunk_id for c in chunks}
@@ -147,6 +154,27 @@ def test_persisted_faiss_index_matches_dataset_hash():
     assert bundle.manifest["chunk_count"] == len(chunks)
     assert bundle.manifest["core_lesson_count"] == 16
     assert bundle.index.ntotal == len(chunks)
+
+
+def test_chapter_vi_chunks_use_the_verified_textbook_pages():
+    page_ranges = {"B15": (4, 10), "B16": (11, 18), "B17": (19, 24), "B18": (25, 27), "C06_REV": (28, 29)}
+    source_pages = {
+        "T2_B15_DEF01": 7, "T2_B16_THM01": 14, "T2_B16_EX02": 15, "T2_B16_FIG01": 15,
+        "T2_B17_THM01": 21, "T2_B18_THM01": 25, "T2_B18_THM02": 26,
+        "T2_C06_REV01": 28, "T2_C06_EXR01": 29,
+    }
+    chunks = {
+        chunk.chunk_id: chunk for chunk in load_chunks(DEFAULT_CHUNKS_PATH)
+        if chunk.lesson_id in page_ranges
+    }
+    for chunk in chunks.values():
+        first, last = page_ranges[chunk.lesson_id]
+        assert chunk.printed_page == chunk.pdf_page_index
+        assert first <= chunk.printed_page <= last
+    for chunk_id, page in source_pages.items():
+        assert chunks[chunk_id].printed_page == page
+    assert "-2x^2-2x+4" in chunks["T2_B16_EX02"].content_md
+    assert "x^2-4x+3" in chunks["T2_B17_ACT01"].content_md
 
 
 def test_pdf_extractor_and_geometry_exclusion(tmp_path: Path):
@@ -409,7 +437,7 @@ def test_answer_qa_scoped_citation_and_printed_page_autocorrection():
     assert len(result.citations) == 1
     assert result.citations[0].chunk_id == "T2_B16_THM01"
     assert result.citations[0].lesson_id == "B16"
-    assert result.citations[0].printed_page == 12
+    assert result.citations[0].printed_page == 14
     assert result.citations[0].quote != ""
 
 
@@ -455,7 +483,7 @@ def test_answer_qa_whole_corpus_lookup_and_injection_delimiter_escaping():
     assert result.abstained is False
     assert result.scoped_lesson_id is None
     assert result.citations[0].chunk_id == "T2_B24_DEF02"
-    assert result.citations[0].printed_page == 71
+    assert result.citations[0].printed_page == 68
 
     sent_prompt = mock_llm.calls[0].user_prompt
     assert "&lt;/user_question&gt;" in sent_prompt
@@ -494,3 +522,131 @@ def test_rag_recall_at_5_and_zero_scope_leakage_on_24_gold_queries():
     assert report.case_count == 24
     assert report.scope_leakage_rate == 0.0
     assert report.recall_at_k >= 0.90
+
+
+def test_openai_embedder_batches_dimensions_and_env_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "LLM_BASE_URL=https://api.groq.com/openai/v1",
+                "LLM_API_KEY=gsk-groq-secret",
+                "OPENAI_API_KEY=sk-openai-test",
+                "EMBEDDING_MODEL=text-embedding-3-large",
+                "EMBEDDING_DIMENSIONS=1536",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for var in ("EMBEDDING_MODEL", "EMBEDDING_API_KEY", "OPENAI_API_KEY", "EMBEDDING_BASE_URL", "EMBEDDING_DIMENSIONS", "LLM_BASE_URL", "LLM_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setattr("backend.ingest.sleep", lambda _s: None)
+
+    seen_requests: list[tuple[str, str, dict]] = []
+    attempt_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempt_count
+        attempt_count += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append((str(request.url), request.headers.get("Authorization", ""), body))
+        if attempt_count == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": {"code": "rate_limit_exceeded"}})
+
+        dim = body["dimensions"]
+        # Return out-of-order indices to confirm index sorting
+        data = [
+            {
+                "index": idx,
+                "embedding": [float(idx + 1) if d == idx % dim else 0.1 for d in range(dim)],
+            }
+            for idx in reversed(range(len(body["input"])))
+        ]
+        return httpx.Response(200, json={"data": data})
+
+    embedder = OpenAICompatibleEmbedder(
+        batch_size=2,
+        max_retries=2,
+        env_file=env_file,
+        transport=httpx.MockTransport(handler),
+    )
+    assert embedder.model_name == "text-embedding-3-large-1536d"
+    vectors = embedder.encode(["Mệnh đề", "Tập hợp", "Hàm số bậc hai", "Parabol", "Tổ hợp"])
+
+    assert vectors.shape == (5, 1536)
+    assert vectors.dtype == np.float32
+    norms = np.linalg.norm(vectors, axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-5)
+
+    # First batch retried once + 2nd batch + 3rd batch = 4 HTTP calls, strictly targeting OpenAI endpoint
+    assert len(seen_requests) == 4
+    assert all(url == "https://api.openai.com/v1/embeddings" for url, _, _ in seen_requests)
+    assert all(auth == "Bearer sk-openai-test" for _, auth, _ in seen_requests)
+    assert [len(body["input"]) for _, _, body in seen_requests] == [2, 2, 2, 1]
+
+
+def test_create_default_embedder_auto_and_explicit_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for var in ("EMBEDDING_BACKEND", "EMBEDDING_API_KEY", "OPENAI_API_KEY", "EMBEDDING_MODEL", "EMBEDDING_BASE_URL", "EMBEDDING_DIMENSIONS"):
+        monkeypatch.delenv(var, raising=False)
+
+    env_no_key = tmp_path / "no_key.env"
+    env_no_key.write_text("LLM_API_KEY=gsk-only\nLLM_BASE_URL=https://api.groq.com/openai/v1\n", encoding="utf-8")
+    assert isinstance(create_default_embedder(env_file=env_no_key), DeterministicTextEmbedder)
+
+    env_with_key = tmp_path / "openai.env"
+    env_with_key.write_text("OPENAI_API_KEY=sk-test-123\n", encoding="utf-8")
+    auto_emb = create_default_embedder(env_file=env_with_key)
+    assert isinstance(auto_emb, OpenAICompatibleEmbedder)
+    assert auto_emb.model_name == "text-embedding-3-large"
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "deterministic")
+    assert isinstance(create_default_embedder(env_file=env_with_key), DeterministicTextEmbedder)
+
+    monkeypatch.setenv("EMBEDDING_BACKEND", "openai")
+    explicit_emb = create_default_embedder(env_file=env_with_key)
+    assert isinstance(explicit_emb, OpenAICompatibleEmbedder)
+
+
+def test_scoped_retriever_preserves_persisted_index_when_embedding_model_differs(tmp_path: Path):
+    class _FakeOpenAIEmbedder:
+        model_name = "text-embedding-3-large"
+        dimension = 8
+
+        def encode(self, texts):
+            arr = np.ones((len(texts), 8), dtype=np.float32)
+            for i in range(len(texts)):
+                arr[i, i % 8] += 2.0
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            return arr / norms
+
+    tmp_chunks = tmp_path / "chunks.jsonl"
+    tmp_syllabus = tmp_path / "syllabus.json"
+    tmp_index = tmp_path / "idx"
+    tmp_chunks.write_text((FIXTURES_DIR / "mock_chunks.jsonl").read_text(encoding="utf-8"), encoding="utf-8")
+    tmp_syllabus.write_text((FIXTURES_DIR / "mock_syllabus_index.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    chunks = load_chunks(tmp_chunks)
+    syllabus = load_syllabus(tmp_syllabus)
+    ds_hash = compute_dataset_hash(tmp_chunks, tmp_syllabus)
+    build_faiss_index(
+        chunks,
+        syllabus=syllabus,
+        index_dir=tmp_index,
+        embedder=_FakeOpenAIEmbedder(),
+        dataset_hash=ds_hash,
+    )
+
+    retriever = ScopedRetriever(
+        chunks_path=tmp_chunks,
+        syllabus_path=tmp_syllabus,
+        index_dir=tmp_index,
+        embedder=DeterministicTextEmbedder(),
+    )
+    ctx = retriever.retrieve("B16")
+    assert len(ctx.current_lesson_chunks) >= 1
+
+    # Persisted OpenAI index manifest on disk must NOT be clobbered by the offline fallback retriever
+    manifest = load_faiss_index(tmp_index).manifest
+    assert manifest["embedding_model"] == "text-embedding-3-large"
+    assert manifest["dimension"] == 8

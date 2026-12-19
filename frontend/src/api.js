@@ -3,7 +3,7 @@ export async function api(path, method = "GET", body) {
   try {
     response = await fetch(path, {
       method,
-      ...(body && {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}),
+      ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
     });
   } catch {
     throw new Error("Chưa kết nối được với máy chủ. Hãy kiểm tra backend và thử lại.");
@@ -17,3 +17,10 @@ export async function api(path, method = "GET", body) {
   return response.json();
 }
 
+export function exportUrl(planId, fmt = "docx", includeAnswers = true) {
+  const params = new URLSearchParams({
+    fmt,
+    include_answers: includeAnswers ? "true" : "false",
+  });
+  return `/api/plans/${encodeURIComponent(planId)}/export?${params.toString()}`;
+}
