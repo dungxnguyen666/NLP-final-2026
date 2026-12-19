@@ -640,3 +640,50 @@ def test_check_tier_spec_consistency_all_9_specs_flag_contradictions(
 ):
     warnings = check_tier_spec_consistency(tier)
     assert len(warnings) >= 1
+
+
+def test_kntt_unbraced_tfrac_and_vietnamese_decimal_commas_regression():
+    # Clean KNTT unbraced TeX fractions (\tfrac12, \tfrac92, \tfrac32, \tfrac{27}2)
+    clean_vertex = TierTask(
+        tier="standard",
+        task="Tìm đỉnh parabol $y = -2x^2 - 2x + 4$.",
+        answer=r"Đỉnh $I(-\tfrac12; \tfrac92)$.",
+        verification=QuadraticVertexSpec(a=-2, b=-2, c=4, expected_x="-1/2", expected_y="9/2"),
+    )
+    assert verify_math(clean_vertex.verification).status == "PASS"
+    assert check_tier_spec_consistency(clean_vertex) == []
+
+    # Contradictory vertex using unbraced \tfrac MUST now be caught
+    bad_vertex = clean_vertex.model_copy(update={"answer": r"Đỉnh $I(\tfrac12; \tfrac92)$."})
+    assert len(check_tier_spec_consistency(bad_vertex)) >= 1
+
+    clean_roots = TierTask(
+        tier="standard",
+        task=r"Tìm nghiệm của tam thức $f(x) = -\tfrac32 x^2 + 9x - \tfrac{27}2$.",
+        answer="Tam thức có nghiệm kép $x_0 = 3$.",
+        verification=QuadraticRootsSpec(a="-3/2", b=9, c="-27/2", expected_roots=[3]),
+    )
+    assert verify_math(clean_roots.verification).status == "PASS"
+    assert check_tier_spec_consistency(clean_roots) == []
+
+    # Clean Vietnamese decimal commas (2,53 + 0,01 = 2,54 and 12,5% probability)
+    clean_vi_num = TierTask(
+        tier="support",
+        task="Tính cận trên của số gần đúng: $2,53 + 0,01$.",
+        answer="Cận trên là $2,54$.",
+        verification=NumericExpressionSpec(expression="2.53 + 0.01", expected_value="2.54"),
+    )
+    assert verify_math(clean_vi_num.verification).status == "PASS"
+    assert check_tier_spec_consistency(clean_vi_num) == []
+
+    bad_vi_num = clean_vi_num.model_copy(update={"answer": "Cận trên là $2,55$."})
+    assert len(check_tier_spec_consistency(bad_vi_num)) >= 1
+
+    clean_vi_prob = TierTask(
+        tier="standard",
+        task="Gieo 3 đồng xu ($n(\\Omega) = 8$), tính xác suất cả 3 mặt sấp (1 kết quả thuận lợi).",
+        answer="Xác suất là $12,5\\%$.",
+        verification=ClassicalProbabilitySpec(favorable=1, total=8, expected_probability="1/8"),
+    )
+    assert verify_math(clean_vi_prob.verification).status == "PASS"
+    assert check_tier_spec_consistency(clean_vi_prob) == []

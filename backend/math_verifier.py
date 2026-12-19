@@ -35,15 +35,23 @@ _MAX_POW_EXPONENT = 20
 _MAX_POW_BASE_BITS = 256
 _MAX_RATIONAL_BITS = 10000
 
+_LATEX_FRAC_ARG = r"(?:\{\s*([+-]?\d+(?:\.\d+)?)\s*\}|(\d))"
 _LATEX_FRAC_RE = re.compile(
-    r"\\(?:d|t)?frac\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*\}\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*\}"
+    rf"\\(?:d|t)?frac\s*{_LATEX_FRAC_ARG}\s*{_LATEX_FRAC_ARG}"
 )
 _NUMERIC_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_/.])([+-]?\d+(?:/\d+|\.\d+)?)(?![A-Za-z0-9_/]|(?:\.\d))"
 )
+_VI_DECIMAL_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.,])([+-]?\d+),(\d+)(?![A-Za-z0-9_/,]|(?:\.\d))"
+)
 _PERCENT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_/.])([+-]?\d+(?:\.\d+)?)\s*%")
+_VI_PERCENT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_/.,])([+-]?\d+),(\d+)\s*%")
 _COEFF_VAR_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_/.])([+-]?\d+(?:/\d+|\.\d+)?)(?=\s*\*?\s*[A-Za-z])"
+)
+_VI_COEFF_VAR_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.,])([+-]?\d+),(\d+)(?=\s*\*?\s*[A-Za-z])"
 )
 _NUM_COEFF_PART = r"(?:\(\s*\d+(?:/\d+|\.\d+)?\s*\)|\d+(?:/\d+|\.\d+)?)"
 _QUADRATIC_POLY_RE = re.compile(
@@ -698,7 +706,10 @@ def render_problem_text(spec: MathVerificationSpec) -> str:
 
 
 def _replace_latex_frac(match: re.Match[str]) -> str:
-    raw_num, raw_den = match.group(1), match.group(2)
+    raw_num = match.group(1) or match.group(2)
+    raw_den = match.group(3) or match.group(4)
+    if not raw_num or not raw_den:
+        return match.group(0)
     try:
         num = _to_rational(raw_num)
         den = _to_rational(raw_den)
@@ -717,6 +728,7 @@ def _normalize_latex_math(text: str) -> str:
     normalized = normalized.replace(r"\left\{", "{").replace(r"\right\}", "}")
     normalized = normalized.replace(r"\{", "{").replace(r"\}", "}")
     normalized = normalized.replace(r"\cdot", "*").replace(r"\times", "*")
+    normalized = normalized.replace(r"\%", "%")
     normalized = _LATEX_FRAC_RE.sub(_replace_latex_frac, normalized)
     normalized = re.sub(r"-\s*-(\d)", r"+\1", normalized)
     normalized = re.sub(r"\+\s*-(\d)", r"-\1", normalized)
@@ -729,12 +741,17 @@ def _extract_numeric_tokens(
     include_coeff_var: bool = False,
     include_percent: bool = False,
 ) -> list[Rational]:
-    """Extract exact Rational numeric tokens (including LaTeX \\frac/\\dfrac) from text."""
+    """Extract exact Rational numeric tokens (including LaTeX \\frac/\\dfrac/\\tfrac and Vietnamese decimals)."""
     norm = _normalize_latex_math(text)
     tokens: list[Rational] = []
     for match in _NUMERIC_TOKEN_RE.finditer(norm):
         try:
             tokens.append(_to_rational(match.group(1)))
+        except ValueError:
+            continue
+    for match in _VI_DECIMAL_TOKEN_RE.finditer(norm):
+        try:
+            tokens.append(_to_rational(f"{match.group(1)}.{match.group(2)}"))
         except ValueError:
             continue
     if include_coeff_var:
@@ -743,10 +760,20 @@ def _extract_numeric_tokens(
                 tokens.append(_to_rational(match.group(1)))
             except ValueError:
                 continue
+        for match in _VI_COEFF_VAR_TOKEN_RE.finditer(norm):
+            try:
+                tokens.append(_to_rational(f"{match.group(1)}.{match.group(2)}"))
+            except ValueError:
+                continue
     if include_percent:
         for match in _PERCENT_TOKEN_RE.finditer(norm):
             try:
                 tokens.append(_to_rational(match.group(1)) / Rational(100))
+            except ValueError:
+                continue
+        for match in _VI_PERCENT_TOKEN_RE.finditer(norm):
+            try:
+                tokens.append(_to_rational(f"{match.group(1)}.{match.group(2)}") / Rational(100))
             except ValueError:
                 continue
     return tokens
