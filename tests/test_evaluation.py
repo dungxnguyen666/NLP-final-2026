@@ -604,3 +604,198 @@ def test_statistical_primitives_cohens_kappa_and_spearman_rho():
     )
     assert ag["paired_n"] == 1
     assert ag["binary_cohens_kappa"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# 5. Week 3 Integration Tests: Real TV1/TV2/TV3 Stack & Pilot Diagnostics
+# ---------------------------------------------------------------------------
+
+
+def test_week3_pilot_diagnostics_and_auto_analyze_uses_confirmed_objectives(tmp_path: Path):
+    out_dir = tmp_path / "pilot_w3"
+    result = run_benchmark_suite(
+        mode="pilot",
+        output_dir=out_dir,
+        mock=True,
+        max_cases=8,
+        with_judge=True,
+        auto_analyze=True,
+    )
+    assert result["manifest"]["used_corpus_fallback"] is False
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "summary.md").is_file()
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    diag = summary["pilot_diagnostics"]
+    gates = diag["prompt_lock_gates"]
+    assert gates["zero_technical_errors"] is True
+    assert gates["zero_b5_scope_leak"] is True
+    assert gates["dataset_hash_consistent"] is True
+
+    # Confirm B5 received confirmed objectives from TV1's data/syllabus_index.json
+    runs = [
+        BaselineRunResult.model_validate_json(line)
+        for line in (out_dir / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    b5_runs = [r for r in runs if r.baseline == "B5"]
+    assert len(b5_runs) >= 1
+    for r in b5_runs:
+        assert r.spec is not None
+        assert all(obj.status == "confirmed" for obj in r.spec.confirmed_objectives)
+
+    md = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "## 4. Chẩn đoán lỗi Pilot & Cổng khóa Prompt (Tuần 3)" in md
+
+
+def test_week3_b5_full_v4_runs_with_real_tv1_tv2_tv3_stack():
+    """Verify run_b5_full_v4 executes end-to-end with TV1 retrieval, TV2 agents, and TV3 SymPy validators."""
+    from backend.ingest import DEFAULT_CHUNKS_PATH, DEFAULT_SYLLABUS_PATH, load_chunks, load_syllabus
+
+    chunks = load_chunks(DEFAULT_CHUNKS_PATH)
+    syllabus = load_syllabus(DEFAULT_SYLLABUS_PATH)
+    deps = BaselineDependencies(corpus_chunks=chunks, syllabus=syllabus)
+    confirmed_objs = [o for o in syllabus["B16"].objectives if o.status == "confirmed"]
+    valid_obj_ids = [o.id for o in confirmed_objs]
+    b16_cids = {c.chunk_id for c in chunks if c.lesson_id == "B16"}
+
+    raw_plan = _load_fixture_plan()
+    cleaned_activities = []
+    for act in raw_plan.activities:
+        kept_oids = [oid for oid in act.objective_ids if oid in set(valid_obj_ids)]
+        if act.id == "practice":
+            kept_oids = list(valid_obj_ids)
+        elif not kept_oids:
+            kept_oids = valid_obj_ids[:1]
+        cleaned_activities.append(
+            act.model_copy(
+                update={
+                    "objective_ids": kept_oids,
+                    "source_chunk_ids": [cid for cid in act.source_chunk_ids if cid in b16_cids],
+                    "tiers": [
+                        t.model_copy(
+                            update={"source_chunk_ids": [cid for cid in t.source_chunk_ids if cid in b16_cids]}
+                        )
+                        for t in act.tiers
+                    ],
+                }
+            )
+        )
+    plan = raw_plan.model_copy(
+        update={
+            "objectives": [o.text for o in confirmed_objs],
+            "source_chunk_ids": [cid for cid in raw_plan.source_chunk_ids if cid in b16_cids],
+            "activities": cleaned_activities,
+        }
+    )
+    spec = CurriculumSpec(
+        lesson_id="B16",
+        title=syllabus["B16"].title,
+        periods=1,
+        duration_min=45,
+        buffer_min=5,
+        confirmed_objectives=confirmed_objs,
+        allowed_chunk_ids=list(plan.source_chunk_ids),
+        forbidden_concepts=syllabus["B16"].forbidden_future_concepts,
+        time_allocation={"warmup": 5, "theory": 12, "practice": 15, "review": 8},
+    )
+    passing_review = ReviewResult(
+        passed=True,
+        blocking_count=0,
+        quality_score=91.0,
+        perspective_notes={"support": "ok", "standard": "ok", "extension": "ok", "teacher": "ok"},
+        issues=[],
+    )
+    llm = MockLLMClient(queued_responses=[spec, plan, passing_review])
+    res = run_b5_full_v4(
+        lesson_id="B16",
+        profile=plan.profile,
+        profile_id="B",
+        llm=llm,
+        deps=deps,
+        objectives=confirmed_objs,
+        dataset_hash="w3-real-stack-hash",
+    )
+    assert res.status == "VERIFIED", (res.technical_error, res.final_hard_issues)
+    assert len(res.final_math_results) == 3
+    assert all(m.status == "PASS" for m in res.final_math_results)
+    assert all(call.dataset_hash == "w3-real-stack-hash" for call in llm.calls)
+    assert all(call.prompt_version.endswith("-v3") for call in llm.calls)
+
+
+def test_week3_b5_patch_rejection_rolls_back_to_reviewed_v0():
+    """Parity with backend.graph._repair: invalid patch rejection rolls back to best reviewed v0 (NEEDS_REVIEW)."""
+    from backend.ingest import DEFAULT_CHUNKS_PATH, DEFAULT_SYLLABUS_PATH, load_chunks, load_syllabus
+
+    chunks = load_chunks(DEFAULT_CHUNKS_PATH)
+    syllabus = load_syllabus(DEFAULT_SYLLABUS_PATH)
+    deps = BaselineDependencies(corpus_chunks=chunks, syllabus=syllabus)
+    confirmed_objs = [o for o in syllabus["B16"].objectives if o.status == "confirmed"]
+    b16_cids = {c.chunk_id for c in chunks if c.lesson_id == "B16"}
+
+    raw_plan = _load_fixture_plan()
+    # Trigger a critical TIME_BUDGET_EXCEEDED error on v0, then return a patch targeting an unflagged field
+    over_time_activities = []
+    for act in raw_plan.activities:
+        kept_oids = [oid for oid in act.objective_ids if oid in {o.id for o in confirmed_objs}] or [confirmed_objs[0].id]
+        if act.id == "practice":
+            kept_oids = [o.id for o in confirmed_objs]
+        over_time_activities.append(
+            act.model_copy(
+                update={
+                    "minutes": act.minutes + (15 if act.id == "practice" else 0),
+                    "objective_ids": kept_oids,
+                    "source_chunk_ids": [cid for cid in act.source_chunk_ids if cid in b16_cids],
+                    "tiers": [
+                        t.model_copy(
+                            update={"source_chunk_ids": [cid for cid in t.source_chunk_ids if cid in b16_cids]}
+                        )
+                        for t in act.tiers
+                    ],
+                }
+            )
+        )
+    bad_plan = raw_plan.model_copy(
+        update={
+            "objectives": [o.text for o in confirmed_objs],
+            "source_chunk_ids": [cid for cid in raw_plan.source_chunk_ids if cid in b16_cids],
+            "activities": over_time_activities,
+        }
+    )
+    spec = CurriculumSpec(
+        lesson_id="B16",
+        title=syllabus["B16"].title,
+        periods=1,
+        duration_min=45,
+        buffer_min=5,
+        confirmed_objectives=confirmed_objs,
+        allowed_chunk_ids=list(bad_plan.source_chunk_ids),
+        forbidden_concepts=syllabus["B16"].forbidden_future_concepts,
+        time_allocation={"warmup": 5, "theory": 12, "practice": 15, "review": 8},
+    )
+    review_v0 = ReviewResult(
+        passed=False,
+        blocking_count=1,
+        quality_score=70.0,
+        perspective_notes={"support": "ok", "standard": "ok", "extension": "ok", "teacher": "Quá thời lượng."},
+        issues=[],
+    )
+    illegal_patch = PlanPatch(
+        patches=[ActivityPatch(activity_id="warmup", description="Sửa trường không được phép")]
+    )
+    llm = MockLLMClient(queued_responses=[spec, bad_plan, review_v0, illegal_patch])
+    res = run_b5_full_v4(
+        lesson_id="B16",
+        profile=bad_plan.profile,
+        profile_id="B",
+        llm=llm,
+        deps=deps,
+        objectives=confirmed_objs,
+        dataset_hash="w3-rollback-hash",
+    )
+    assert res.status == "NEEDS_REVIEW"
+    assert res.technical_error is None
+    assert res.plan is not None
+    assert any(t.agent_name.startswith("patch_merge_error") and t.error for t in res.agent_traces)
+
+
