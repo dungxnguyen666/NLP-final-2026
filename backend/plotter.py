@@ -50,6 +50,26 @@ def _to_rational(value: NumberLike) -> Rational:
     return Rational(frac.numerator, frac.denominator)
 
 
+def _to_finite_float(value: Any, name: str = "tham số") -> float:
+    """Convert a numeric or SymPy value to float and enforce math.isfinite."""
+    try:
+        result = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Giá trị {name} không thể chuyển sang số thực hữu hạn: {value!r}."
+        ) from exc
+    if not math.isfinite(result):
+        raise ValueError(f"Giá trị {name} vượt ngưỡng hữu hạn (NaN/Inf): {value!r}.")
+    return result
+
+
+def _ensure_finite_bounds(values: list[float] | tuple[float, ...], context: str) -> None:
+    """Ensure every computed plot bound or derived coordinate is finite before rendering."""
+    for val in values:
+        if not math.isfinite(val):
+            raise ValueError(f"Biên vẽ đồ thị ({context}) vượt ngưỡng hữu hạn (NaN/Inf).")
+
+
 def _format_rational(value: Rational) -> str:
     return str(simplify(value))
 
@@ -132,6 +152,7 @@ def _figure_to_png_bytes(
 
 def _setup_cartesian_axes(ax: Any, x_min: float, x_max: float, y_min: float, y_max: float) -> None:
     """Style a clean Cartesian plane with Ox, Oy lines and subtle grid."""
+    _ensure_finite_bounds((x_min, x_max, y_min, y_max), "hệ trục tọa độ Oxy")
     ax.set_xlim(x_min, x_max)
     ax.set_ylim(y_min, y_max)
     ax.grid(True, linestyle=":", linewidth=0.7, alpha=0.55, color="#94a3b8")
@@ -182,11 +203,11 @@ def _plot_quadratic(
     y_v = simplify(a * x_v**2 + b * x_v + c)
     delta = simplify(b**2 - 4 * a * c)
 
-    a_f = float(a)
-    b_f = float(b)
-    c_f = float(c)
-    xv_f = float(x_v)
-    yv_f = float(y_v)
+    a_f = _to_finite_float(a, "a")
+    b_f = _to_finite_float(b, "b")
+    c_f = _to_finite_float(c, "c")
+    xv_f = _to_finite_float(x_v, "hoành độ đỉnh")
+    yv_f = _to_finite_float(y_v, "tung độ đỉnh")
 
     real_roots: list[tuple[Any, float]] = []
     if delta == 0:
@@ -194,7 +215,10 @@ def _plot_quadratic(
     elif delta > 0:
         r1 = simplify((-b - sqrt(delta)) / (2 * a))
         r2 = simplify((-b + sqrt(delta)) / (2 * a))
-        pair = sorted([(r1, float(r1)), (r2, float(r2))], key=lambda item: item[1])
+        pair = sorted(
+            [(r1, _to_finite_float(r1, "nghiệm x1")), (r2, _to_finite_float(r2, "nghiệm x2"))],
+            key=lambda item: item[1],
+        )
         real_roots.extend(pair)
 
     root_dist = max((abs(r_f - xv_f) for _, r_f in real_roots), default=0.0)
@@ -204,8 +228,12 @@ def _plot_quadratic(
 
     x_min = xv_f - half_span
     x_max = xv_f + half_span
+    _ensure_finite_bounds((root_dist, half_span, x_min, x_max), "trục Ox hàm số bậc hai")
     xs = np.linspace(x_min, x_max, 400)
-    ys = a_f * xs**2 + b_f * xs + c_f
+    with np.errstate(over="ignore", invalid="ignore"):
+        ys = a_f * xs**2 + b_f * xs + c_f
+    if not np.all(np.isfinite(ys)):
+        raise ValueError("Giá trị y của đồ thị hàm số bậc hai vượt ngưỡng hữu hạn (overflow/Inf).")
 
     y_candidates = [float(np.min(ys)), float(np.max(ys)), yv_f, 0.0]
     y_low = min(y_candidates)
@@ -213,6 +241,7 @@ def _plot_quadratic(
     y_pad = max(1.0, 0.14 * (y_high - y_low))
     y_min = y_low - y_pad
     y_max = y_high + y_pad
+    _ensure_finite_bounds((y_low, y_high, y_pad, y_min, y_max), "trục Oy hàm số bậc hai")
 
     poly_label = _format_quadratic_poly(a, b, c)
 
@@ -350,13 +379,15 @@ def _plot_finite_set(spec: FiniteSetSpec, *, output_path: Path | None = None) ->
         raise ValueError(f"Phép toán tập hợp không được hỗ trợ: {spec.operation!r}.")
 
     all_vals = sorted(set_a_s | set_b_s | set(result_vals))
-    if all_vals:
-        min_x = float(all_vals[0])
-        max_x = float(all_vals[-1])
+    all_vals_f = [_to_finite_float(v, "phần tử tập hợp") for v in all_vals]
+    if all_vals_f:
+        min_x = all_vals_f[0]
+        max_x = all_vals_f[-1]
         span = max(2.0, max_x - min_x)
         pad = max(1.0, 0.2 * span)
         x_min = min_x - pad
         x_max = max_x + pad
+        _ensure_finite_bounds((min_x, max_x, span, pad, x_min, x_max), "trục số tập hợp")
     else:
         x_min, x_max = -2.0, 2.0
 
@@ -529,13 +560,15 @@ def render_number_line_interval(
             }
         )
 
-    if finite_bounds:
-        min_b = float(min(finite_bounds))
-        max_b = float(max(finite_bounds))
+    finite_bounds_f = [_to_finite_float(bound, "mút khoảng") for bound in finite_bounds]
+    if finite_bounds_f:
+        min_b = min(finite_bounds_f)
+        max_b = max(finite_bounds_f)
         span = max(2.0, max_b - min_b)
         pad = max(1.5, 0.35 * span)
         x_min = min_b - pad
         x_max = max_b + pad
+        _ensure_finite_bounds((min_b, max_b, span, pad, x_min, x_max), "trục số khoảng/đoạn")
     else:
         x_min, x_max = -4.0, 4.0
 
@@ -680,7 +713,7 @@ def _plot_sample_stats(spec: SampleStatsSpec, *, output_path: Path | None = None
         raise ValueError("SampleStatsSpec phải có ít nhất một giá trị dữ liệu.")
 
     vals_r = [_to_rational(v) for v in spec.values]
-    vals_f = [float(v) for v in vals_r]
+    vals_f = [_to_finite_float(v, "giá trị mẫu số liệu") for v in vals_r]
 
     if spec.metric == "mean":
         stat_r = simplify(sum(vals_r, Rational(0)) / Rational(len(vals_r)))
@@ -697,7 +730,11 @@ def _plot_sample_stats(spec: SampleStatsSpec, *, output_path: Path | None = None
     else:
         raise ValueError(f"Chỉ số thống kê không được hỗ trợ: {spec.metric!r}.")
 
-    stat_f = float(stat_r)
+    stat_f = _to_finite_float(stat_r, metric_name)
+    _ensure_finite_bounds(
+        (min(vals_f), max(vals_f), max(vals_f) - min(vals_f), stat_f),
+        "biểu đồ thống kê",
+    )
     stat_str = _format_rational(stat_r)
     distinct_vals = sorted(set(vals_r))
 
@@ -824,29 +861,36 @@ def _plot_linear_inequality(
     else:
         in_region = bool(lhs >= c)
 
-    a_f = float(a)
-    b_f = float(b)
-    c_f = float(c)
-    px_f = float(px)
-    py_f = float(py)
+    a_f = _to_finite_float(a, "a")
+    b_f = _to_finite_float(b, "b")
+    c_f = _to_finite_float(c, "c")
+    px_f = _to_finite_float(px, "x")
+    py_f = _to_finite_float(py, "y")
 
-    denom = a_f**2 + b_f**2
+    try:
+        denom = a_f * a_f + b_f * b_f
+    except OverflowError as exc:
+        raise ValueError("Tham số a, b vượt ngưỡng tính toán hữu hạn cho đường bờ bất phương trình.") from exc
+    if not math.isfinite(denom) or denom <= 0.0:
+        raise ValueError("Tham số a, b vượt ngưỡng tính toán hữu hạn cho đường bờ bất phương trình.")
     shift = (a_f * px_f + b_f * py_f - c_f) / denom
     proj_x = px_f - a_f * shift
     proj_y = py_f - b_f * shift
+    _ensure_finite_bounds((shift, proj_x, proj_y), "hình chiếu miền nghiệm bất phương trình")
 
     anchor_xs = [px_f, proj_x, 0.0]
     anchor_ys = [py_f, proj_y, 0.0]
     base_scale = max(abs(px_f - proj_x), abs(py_f - proj_y), abs(px_f), abs(py_f), 3.0)
+    _ensure_finite_bounds((base_scale,), "tỉ lệ trục miền nghiệm")
 
     if a_f != 0:
         x_int = c_f / a_f
-        if abs(x_int - px_f) <= max(20.0, 4.0 * base_scale):
+        if math.isfinite(x_int) and abs(x_int - px_f) <= max(20.0, 4.0 * base_scale):
             anchor_xs.append(x_int)
             anchor_ys.append(0.0)
     if b_f != 0:
         y_int = c_f / b_f
-        if abs(y_int - py_f) <= max(20.0, 4.0 * base_scale):
+        if math.isfinite(y_int) and abs(y_int - py_f) <= max(20.0, 4.0 * base_scale):
             anchor_xs.append(0.0)
             anchor_ys.append(y_int)
 
@@ -858,11 +902,18 @@ def _plot_linear_inequality(
     x_max = max(anchor_xs) + pad_x
     y_min = min(anchor_ys) - pad_y
     y_max = max(anchor_ys) + pad_y
+    _ensure_finite_bounds(
+        (span_x, span_y, pad_x, pad_y, x_min, x_max, y_min, y_max),
+        "miền nghiệm bất phương trình",
+    )
 
     grid_x = np.linspace(x_min, x_max, 240)
     grid_y = np.linspace(y_min, y_max, 240)
     gx, gy = np.meshgrid(grid_x, grid_y)
-    g_val = a_f * gx + b_f * gy - c_f
+    with np.errstate(over="ignore", invalid="ignore"):
+        g_val = a_f * gx + b_f * gy - c_f
+    if not np.all(np.isfinite(g_val)):
+        raise ValueError("Lưới tính miền nghiệm bất phương trình vượt ngưỡng hữu hạn (overflow/Inf).")
 
     if spec.relation in ("<", "<="):
         mask = (g_val <= 0.0).astype(float)
@@ -892,13 +943,18 @@ def _plot_linear_inequality(
 
         if b_f == 0:
             x_line = c_f / a_f
+            _ensure_finite_bounds((x_line,), "đường bờ đứng bất phương trình")
             ax.axvline(x_line, color="#1d4ed8", linestyle=line_style, linewidth=2.2, zorder=3.5)
         elif a_f == 0:
             y_line = c_f / b_f
+            _ensure_finite_bounds((y_line,), "đường bờ ngang bất phương trình")
             ax.axhline(y_line, color="#1d4ed8", linestyle=line_style, linewidth=2.2, zorder=3.5)
         else:
             xs_line = np.array([x_min, x_max])
-            ys_line = (c_f - a_f * xs_line) / b_f
+            with np.errstate(over="ignore", invalid="ignore"):
+                ys_line = (c_f - a_f * xs_line) / b_f
+            if not np.all(np.isfinite(ys_line)):
+                raise ValueError("Đường bờ bất phương trình vượt ngưỡng hữu hạn (overflow/Inf).")
             ax.plot(xs_line, ys_line, color="#1d4ed8", linestyle=line_style, linewidth=2.2, zorder=3.5)
 
         point_color = "#059669" if in_region else "#dc2626"

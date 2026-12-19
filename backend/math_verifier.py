@@ -35,10 +35,21 @@ _MAX_POW_EXPONENT = 20
 _MAX_POW_BASE_BITS = 256
 _MAX_RATIONAL_BITS = 10000
 
+_LATEX_FRAC_RE = re.compile(
+    r"\\(?:d|t)?frac\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*\}\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*\}"
+)
+_NUMERIC_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.])([+-]?\d+(?:/\d+|\.\d+)?)(?![A-Za-z0-9_/]|(?:\.\d))"
+)
+_PERCENT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_/.])([+-]?\d+(?:\.\d+)?)\s*%")
+_COEFF_VAR_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.])([+-]?\d+(?:/\d+|\.\d+)?)(?=\s*\*?\s*[A-Za-z])"
+)
+_NUM_COEFF_PART = r"(?:\(\s*\d+(?:/\d+|\.\d+)?\s*\)|\d+(?:/\d+|\.\d+)?)"
 _QUADRATIC_POLY_RE = re.compile(
-    r"(?<![A-Za-z_])([+-]?\s*(?:\d+(?:/\d+|\.\d+)?\s*\*?\s*)?)x\s*(?:\^2|\*\*2|²)"
-    r"(?:\s*([+-]\s*(?:\d+(?:/\d+|\.\d+)?\s*\*?\s*)?)x(?![\w\^]))?"
-    r"(?:\s*([+-]\s*\d+(?:/\d+|\.\d+)?))?",
+    rf"(?<![A-Za-z_])([+-]?\s*(?:{_NUM_COEFF_PART}\s*\*?\s*)?)x\s*(?:\^(?:2|\{{2\}})|\*\*2|²)"
+    rf"(?:\s*([+-]\s*(?:{_NUM_COEFF_PART}\s*\*?\s*)?)x(?![\w\^]))?"
+    rf"(?:\s*([+-]\s*{_NUM_COEFF_PART}))?",
     re.UNICODE,
 )
 _VERTEX_COORD_RE = re.compile(
@@ -48,8 +59,30 @@ _VERTEX_COORD_RE = re.compile(
 _COMBINATORICS_CALL_RE = re.compile(
     r"(?<![A-Za-z_])([CAP])\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)"
 )
+_COMBINATORICS_LATEX_RE = re.compile(
+    r"(?<![A-Za-z_])(?:([CA])_\{?(\d+)\}?\^\{?(\d+)\}?|([CA])\^\{?(\d+)\}?_\{?(\d+)\}?|(P)_\{?(\d+)\}?)(?![A-Za-z0-9_])"
+)
 _POINT_COORD_RE = re.compile(
     r"(?:điểm\s+[A-Z]|(?<![A-Za-z_])[MNP])\s*\(\s*([+-]?\d+(?:/\d+|\.\d+)?)\s*[;,]\s*([+-]?\d+(?:/\d+|\.\d+)?)\s*\)",
+    re.IGNORECASE | re.UNICODE,
+)
+_BRACE_SET_RE = re.compile(r"(?<![\^_A-Za-z])\{([^{}]*)\}")
+_BRACKET_LIST_RE = re.compile(r"\[([^\[\]]*)\]")
+_BINOMIAL_POWER_RE = re.compile(r"\)\s*\^\s*(?:\{(\d+)\}|(\d+))")
+_BINOMIAL_K_RE = re.compile(r"(?<![A-Za-z_])k\s*=\s*(\d+)")
+_QUAD_ROOT_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z_])x(?:_?[12])?\s*=\s*([+-]?\d+(?:/\d+|\.\d+)?)",
+    re.IGNORECASE,
+)
+_PROB_TOTAL_OMEGA_RE = re.compile(r"n\s*\(\s*(?:\\Omega|Ω)\s*\)\s*=\s*(\d+)", re.IGNORECASE)
+_PROB_TOTAL_VI_RE = re.compile(r"(\d+)\s+kết\s+quả\s+đồng\s+khả\s+năng", re.IGNORECASE | re.UNICODE)
+_PROB_FAV_VI_RE = re.compile(r"(\d+)\s+kết\s+quả\s+thuận\s+lợi", re.IGNORECASE | re.UNICODE)
+_INEQ_NEG_RE = re.compile(
+    r"không\s+(?:thuộc\s+miền\s+nghiệm|là\s+nghiệm|thỏa\s+mãn)",
+    re.IGNORECASE | re.UNICODE,
+)
+_INEQ_POS_RE = re.compile(
+    r"(?<!không\s)(?:thuộc\s+miền\s+nghiệm|là\s+nghiệm|thỏa\s+mãn)",
     re.IGNORECASE | re.UNICODE,
 )
 
@@ -664,10 +697,65 @@ def render_problem_text(spec: MathVerificationSpec) -> str:
     raise ValueError(f"Unsupported spec type for rendering: {type(spec).__name__}")
 
 
+def _replace_latex_frac(match: re.Match[str]) -> str:
+    raw_num, raw_den = match.group(1), match.group(2)
+    try:
+        num = _to_rational(raw_num)
+        den = _to_rational(raw_den)
+        if den == 0:
+            return match.group(0)
+        return _format_rational(num / den)
+    except ValueError:
+        return match.group(0)
+
+
+def _normalize_latex_math(text: str) -> str:
+    """Normalize common LaTeX fraction/delimiter notation into plain rational tokens."""
+    normalized = text.replace("\u2212", "-")
+    normalized = normalized.replace(r"\left(", "(").replace(r"\right)", ")")
+    normalized = normalized.replace(r"\left[", "[").replace(r"\right]", "]")
+    normalized = normalized.replace(r"\left\{", "{").replace(r"\right\}", "}")
+    normalized = normalized.replace(r"\{", "{").replace(r"\}", "}")
+    normalized = normalized.replace(r"\cdot", "*").replace(r"\times", "*")
+    normalized = _LATEX_FRAC_RE.sub(_replace_latex_frac, normalized)
+    normalized = re.sub(r"-\s*-(\d)", r"+\1", normalized)
+    normalized = re.sub(r"\+\s*-(\d)", r"-\1", normalized)
+    return normalized
+
+
+def _extract_numeric_tokens(
+    text: str,
+    *,
+    include_coeff_var: bool = False,
+    include_percent: bool = False,
+) -> list[Rational]:
+    """Extract exact Rational numeric tokens (including LaTeX \\frac/\\dfrac) from text."""
+    norm = _normalize_latex_math(text)
+    tokens: list[Rational] = []
+    for match in _NUMERIC_TOKEN_RE.finditer(norm):
+        try:
+            tokens.append(_to_rational(match.group(1)))
+        except ValueError:
+            continue
+    if include_coeff_var:
+        for match in _COEFF_VAR_TOKEN_RE.finditer(norm):
+            try:
+                tokens.append(_to_rational(match.group(1)))
+            except ValueError:
+                continue
+    if include_percent:
+        for match in _PERCENT_TOKEN_RE.finditer(norm):
+            try:
+                tokens.append(_to_rational(match.group(1)) / Rational(100))
+            except ValueError:
+                continue
+    return tokens
+
+
 def _parse_coeff_token(raw: str | None, default_sign: int = 1) -> Rational | None:
     if raw is None:
         return Rational(0)
-    cleaned = raw.replace(" ", "").replace("*", "")
+    cleaned = raw.replace(" ", "").replace("*", "").replace("(", "").replace(")", "")
     if cleaned in ("", "+"):
         return Rational(default_sign)
     if cleaned == "-":
@@ -679,8 +767,9 @@ def _parse_coeff_token(raw: str | None, default_sign: int = 1) -> Rational | Non
 
 
 def _extract_quadratic_coeffs(text: str) -> list[tuple[Rational, Rational, Rational]]:
+    norm = _normalize_latex_math(text)
     found: list[tuple[Rational, Rational, Rational]] = []
-    for match in _QUADRATIC_POLY_RE.finditer(text):
+    for match in _QUADRATIC_POLY_RE.finditer(norm):
         a = _parse_coeff_token(match.group(1))
         b = _parse_coeff_token(match.group(2)) if match.group(2) is not None else Rational(0)
         c = _parse_coeff_token(match.group(3)) if match.group(3) is not None else Rational(0)
@@ -690,6 +779,55 @@ def _extract_quadratic_coeffs(text: str) -> list[tuple[Rational, Rational, Ratio
     return found
 
 
+def _canonicalize_set_element_for_text(item: int | str) -> tuple[str, Any]:
+    if isinstance(item, int) and not isinstance(item, bool):
+        return ("num", Rational(item))
+    if isinstance(item, str):
+        cleaned = _normalize_latex_math(item).strip().strip("'\"")
+        try:
+            return ("num", _to_rational(cleaned))
+        except ValueError:
+            return ("str", cleaned)
+    return ("str", str(item))
+
+
+def _extract_brace_sets(text: str) -> list[set[tuple[str, Any]]]:
+    norm = _normalize_latex_math(text)
+    extracted: list[set[tuple[str, Any]]] = []
+    for match in _BRACE_SET_RE.finditer(norm):
+        body = match.group(1).strip()
+        if any(marker in body for marker in ("|", ":", "\\in", "∈", "∀", "∃")):
+            continue
+        if not body:
+            extracted.append(set())
+            continue
+        elems: set[tuple[str, Any]] = set()
+        for raw_part in re.split(r"[;,]", body):
+            token = raw_part.strip().strip("'\"")
+            if not token:
+                continue
+            elems.add(_canonicalize_set_element_for_text(token))
+        if elems:
+            extracted.append(elems)
+    return extracted
+
+
+def _detect_set_operations(text: str) -> set[str]:
+    lower = text.lower()
+    ops: set[str] = set()
+    if "∪" in text or r"\cup" in lower or re.search(r"(?<!\w)hợp(?!\w)", lower):
+        ops.add("union")
+    if "∩" in text or r"\cap" in lower or re.search(r"(?<!\w)giao(?!\w)", lower):
+        ops.add("intersection")
+    if (
+        r"\setminus" in lower
+        or re.search(r"(?<!\w)hiệu(?!\w)", lower)
+        or re.search(r"\b[A-Z]\s*\\\s*[A-Z]\b", text)
+    ):
+        ops.add("difference")
+    return ops
+
+
 def check_tier_spec_consistency(tier: TierTask) -> list[str]:
     """Detect clear numeric contradictions between tier.task / tier.answer and tier.verification."""
     spec = tier.verification
@@ -697,12 +835,14 @@ def check_tier_spec_consistency(tier: TierTask) -> list[str]:
         return []
 
     warnings: list[str] = []
+    norm_task = _normalize_latex_math(tier.task)
+    norm_answer = _normalize_latex_math(tier.answer)
 
     if isinstance(spec, (QuadraticVertexSpec, QuadraticRootsSpec)):
         sa = _to_rational(spec.a)
         sb = _to_rational(spec.b)
         sc = _to_rational(spec.c)
-        polys = _extract_quadratic_coeffs(tier.task)
+        polys = _extract_quadratic_coeffs(norm_task)
         if polys:
             if isinstance(spec, QuadraticVertexSpec):
                 matched = any(a == sa and b == sb and c == sc for a, b, c in polys)
@@ -720,7 +860,7 @@ def check_tier_spec_consistency(tier: TierTask) -> list[str]:
     if isinstance(spec, QuadraticVertexSpec):
         exp_x = _to_rational(spec.expected_x)
         exp_y = _to_rational(spec.expected_y)
-        vertex_matches = _VERTEX_COORD_RE.findall(tier.answer)
+        vertex_matches = _VERTEX_COORD_RE.findall(norm_answer)
         if vertex_matches:
             parsed_vertices: list[tuple[Rational, Rational]] = []
             for raw_x, raw_y in vertex_matches:
@@ -733,13 +873,47 @@ def check_tier_spec_consistency(tier: TierTask) -> list[str]:
                     f"Tọa độ đỉnh ghi trong đáp án {parsed_vertices} không khớp với expected=({exp_x}; {exp_y})."
                 )
 
+    elif isinstance(spec, QuadraticRootsSpec):
+        expected_roots = {_to_rational(val) for val in spec.expected_roots}
+        ans_lower = norm_answer.lower()
+        says_no_root = ("vô nghiệm" in ans_lower) or ("không có nghiệm" in ans_lower)
+        ans_nums = set(_extract_numeric_tokens(norm_answer))
+        if expected_roots:
+            if says_no_root:
+                warnings.append(
+                    f"Đáp án ghi phương trình vô nghiệm nhưng verification khai báo nghiệm {sorted(expected_roots)}."
+                )
+            elif ans_nums and not expected_roots.issubset(ans_nums):
+                warnings.append(
+                    f"Các giá trị số trong đáp án ({sorted(ans_nums)}) không chứa đầy đủ tập nghiệm "
+                    f"verification ({sorted(expected_roots)})."
+                )
+        else:
+            explicit_roots: list[Rational] = []
+            for raw_r in _QUAD_ROOT_ASSIGN_RE.findall(norm_answer):
+                try:
+                    explicit_roots.append(_to_rational(raw_r))
+                except ValueError:
+                    continue
+            if explicit_roots and not says_no_root:
+                warnings.append(
+                    f"Đáp án liệt kê nghiệm {explicit_roots} nhưng verification khai báo tập nghiệm rỗng []."
+                )
+
     elif isinstance(spec, CombinatoricsSpec):
         calls: list[tuple[str, int, int | None]] = []
-        for op, raw_n, raw_k in _COMBINATORICS_CALL_RE.findall(tier.task):
+        for op, raw_n, raw_k in _COMBINATORICS_CALL_RE.findall(norm_task):
             if op in ("C", "A") and raw_k:
                 calls.append((op, int(raw_n), int(raw_k)))
             elif op == "P" and not raw_k:
                 calls.append((op, int(raw_n), None))
+        for m in _COMBINATORICS_LATEX_RE.finditer(norm_task):
+            if m.group(1):
+                calls.append((m.group(1), int(m.group(2)), int(m.group(3))))
+            elif m.group(4):
+                calls.append((m.group(4), int(m.group(6)), int(m.group(5))))
+            elif m.group(7):
+                calls.append(("P", int(m.group(8)), None))
         if calls and not any(
             op == spec.operation and n == spec.n and k == spec.k
             for op, n, k in calls
@@ -748,11 +922,157 @@ def check_tier_spec_consistency(tier: TierTask) -> list[str]:
                 f"Biểu thức tổ hợp trong đề {calls} không khớp với verification "
                 f"({spec.operation}, n={spec.n}, k={spec.k})."
             )
+        ans_nums = set(_extract_numeric_tokens(norm_answer))
+        if ans_nums and Rational(spec.expected_value) not in ans_nums:
+            warnings.append(
+                f"Đáp án tổ hợp ({sorted(ans_nums)}) không chứa giá trị verification ({spec.expected_value})."
+            )
+
+    elif isinstance(spec, NumericExpressionSpec):
+        expr_nums = {abs(v) for v in _extract_numeric_tokens(spec.expression)}
+        task_nums = {abs(v) for v in _extract_numeric_tokens(norm_task)}
+        if expr_nums and task_nums and expr_nums.isdisjoint(task_nums):
+            warnings.append(
+                f"Các số hạng trong đề bài không trùng với biểu thức verification '{spec.expression}'."
+            )
+        expected_val = _to_rational(spec.expected_value)
+        ans_nums = set(_extract_numeric_tokens(norm_answer))
+        if ans_nums and expected_val not in ans_nums:
+            warnings.append(
+                f"Giá trị trong đáp án ({sorted(ans_nums)}) không khớp với expected_value={expected_val}."
+            )
+
+    elif isinstance(spec, FiniteSetSpec):
+        detected_ops = _detect_set_operations(norm_task)
+        if detected_ops and spec.operation not in detected_ops:
+            warnings.append(
+                f"Phép toán tập hợp trong đề ({sorted(detected_ops)}) không khớp với verification ('{spec.operation}')."
+            )
+
+        spec_a = {_canonicalize_set_element_for_text(x) for x in spec.set_a}
+        spec_b = {_canonicalize_set_element_for_text(x) for x in spec.set_b}
+        task_sets = _extract_brace_sets(norm_task)
+        if task_sets and (spec_a or spec_b):
+            matches_any = any(s == spec_a or s == spec_b for s in task_sets)
+            if not matches_any:
+                warnings.append(
+                    "Các tập hợp liệt kê trong đề bài không khớp với set_a / set_b trong verification."
+                )
+
+        spec_exp = {_canonicalize_set_element_for_text(x) for x in spec.expected_set}
+        ans_sets = _extract_brace_sets(norm_answer)
+        ans_lower = norm_answer.lower()
+        says_empty = any(tok in ans_lower for tok in ("rỗng", "∅", r"\emptyset", r"\varnothing")) or any(
+            len(s) == 0 for s in ans_sets
+        )
+        if not spec_exp:
+            non_empty_ans_sets = [s for s in ans_sets if s]
+            if non_empty_ans_sets and not says_empty:
+                warnings.append(
+                    "Đáp án liệt kê tập khác rỗng nhưng verification khai báo expected_set = []."
+                )
+        else:
+            if ans_sets:
+                if not any(s == spec_exp for s in ans_sets):
+                    warnings.append(
+                        f"Tập kết quả trong đáp án không khớp với expected_set={spec.expected_set}."
+                    )
+            elif says_empty:
+                warnings.append(
+                    f"Đáp án ghi tập rỗng nhưng verification khai báo expected_set={spec.expected_set}."
+                )
+            else:
+                exp_nums = {val for kind, val in spec_exp if kind == "num"}
+                ans_nums = set(_extract_numeric_tokens(norm_answer))
+                if exp_nums and ans_nums and not exp_nums.issubset(ans_nums):
+                    warnings.append(
+                        f"Các phần tử số trong đáp án không chứa đầy đủ expected_set={spec.expected_set}."
+                    )
+
+    elif isinstance(spec, BinomialTermSpec):
+        powers = [int(g1 or g2) for g1, g2 in _BINOMIAL_POWER_RE.findall(norm_task)]
+        if powers and spec.n not in powers:
+            warnings.append(
+                f"Số mũ nhị thức trong đề ({powers}) không khớp với verification n={spec.n}."
+            )
+        ks = [int(k_str) for k_str in _BINOMIAL_K_RE.findall(norm_task)]
+        if ks and spec.k not in ks:
+            warnings.append(
+                f"Chỉ số k trong đề ({ks}) không khớp với verification k={spec.k}."
+            )
+        expected_coeff = _to_rational(spec.expected_coeff)
+        ans_nums = set(_extract_numeric_tokens(norm_answer, include_coeff_var=True))
+        if ans_nums and expected_coeff not in ans_nums:
+            warnings.append(
+                f"Hệ số trong đáp án ({sorted(ans_nums)}) không khớp với expected_coeff={expected_coeff}."
+            )
+
+    elif isinstance(spec, SampleStatsSpec):
+        task_lower = norm_task.lower()
+        detected_metrics: set[str] = set()
+        if "trung bình" in task_lower or r"\bar{x}" in task_lower:
+            detected_metrics.add("mean")
+        if (
+            "trung vị" in task_lower
+            or re.search(r"(?<![A-Za-z_])m_?e(?![A-Za-z_])", task_lower)
+        ):
+            detected_metrics.add("median")
+        if detected_metrics and spec.metric not in detected_metrics:
+            warnings.append(
+                f"Đại lượng thống kê trong đề ({sorted(detected_metrics)}) không khớp với verification ('{spec.metric}')."
+            )
+
+        spec_vals = {_to_rational(v) for v in spec.values}
+        bracket_lists = _BRACKET_LIST_RE.findall(norm_task)
+        checked_sample = False
+        for raw_list in bracket_lists:
+            list_nums = set(_extract_numeric_tokens(raw_list))
+            if len(list_nums) >= 2:
+                checked_sample = True
+                if not spec_vals.issubset(list_nums):
+                    warnings.append(
+                        f"Mẫu số liệu trong đề ({sorted(list_nums)}) không khớp với values trong verification."
+                    )
+                break
+        if not checked_sample:
+            task_nums = set(_extract_numeric_tokens(norm_task))
+            if len(task_nums) >= len(spec_vals) and not spec_vals.issubset(task_nums):
+                warnings.append(
+                    "Các giá trị số liệu trong đề bài không chứa đầy đủ values trong verification."
+                )
+
+        expected_stat = _to_rational(spec.expected_value)
+        ans_nums = set(_extract_numeric_tokens(norm_answer))
+        if ans_nums and expected_stat not in ans_nums:
+            warnings.append(
+                f"Giá trị thống kê trong đáp án ({sorted(ans_nums)}) không khớp với expected_value={expected_stat}."
+            )
+
+    elif isinstance(spec, ClassicalProbabilitySpec):
+        omega_totals = [int(v) for v in _PROB_TOTAL_OMEGA_RE.findall(norm_task)]
+        vi_totals = [int(v) for v in _PROB_TOTAL_VI_RE.findall(norm_task)]
+        detected_totals = omega_totals + vi_totals
+        if detected_totals and spec.total not in detected_totals:
+            warnings.append(
+                f"Số phần tử không gian mẫu trong đề ({detected_totals}) không khớp với verification total={spec.total}."
+            )
+        vi_favs = [int(v) for v in _PROB_FAV_VI_RE.findall(norm_task)]
+        if vi_favs and spec.favorable not in vi_favs:
+            warnings.append(
+                f"Số kết quả thuận lợi trong đề ({vi_favs}) không khớp với verification favorable={spec.favorable}."
+            )
+
+        expected_prob = _to_rational(spec.expected_probability)
+        ans_nums = set(_extract_numeric_tokens(norm_answer, include_percent=True))
+        if ans_nums and expected_prob not in ans_nums:
+            warnings.append(
+                f"Giá trị xác suất trong đáp án ({sorted(ans_nums)}) không khớp với expected_probability={expected_prob}."
+            )
 
     elif isinstance(spec, LinearInequalityPointSpec):
         sx = _to_rational(spec.x)
         sy = _to_rational(spec.y)
-        point_matches = _POINT_COORD_RE.findall(tier.task)
+        point_matches = _POINT_COORD_RE.findall(norm_task)
         if point_matches:
             parsed_points: list[tuple[Rational, Rational]] = []
             for raw_x, raw_y in point_matches:
@@ -764,5 +1084,15 @@ def check_tier_spec_consistency(tier: TierTask) -> list[str]:
                 warnings.append(
                     f"Tọa độ điểm trong đề {parsed_points} không khớp với verification ({sx}; {sy})."
                 )
+        has_neg = bool(_INEQ_NEG_RE.search(norm_answer))
+        has_pos = bool(_INEQ_POS_RE.search(norm_answer))
+        if spec.expected_in_region and has_neg and not has_pos:
+            warnings.append(
+                "Đáp án kết luận điểm không thuộc miền nghiệm nhưng verification khai báo expected_in_region=True."
+            )
+        elif not spec.expected_in_region and has_pos and not has_neg:
+            warnings.append(
+                "Đáp án kết luận điểm thuộc miền nghiệm nhưng verification khai báo expected_in_region=False."
+            )
 
     return warnings
