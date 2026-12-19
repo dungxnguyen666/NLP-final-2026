@@ -433,7 +433,7 @@
       {
         "id": "B15_O3",
         "text": "Nhận biết quy luật hàm số qua bảng, biểu đồ hoặc công thức và dùng hàm số để mô tả tình huống thực tiễn.",
-        "status": "reviewed"
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -474,12 +474,12 @@
       {
         "id": "B16_O3",
         "text": "Nhận xét được tính đồng biến, nghịch biến và giá trị lớn nhất/nhỏ nhất từ đồ thị parabol.",
-        "status": "reviewed"
+        "status": "confirmed"
       },
       {
         "id": "B16_O4",
         "text": "Lập bảng giá trị của hàm số bậc hai và vận dụng bảng hoặc đồ thị để giải quyết bài toán thực tiễn.",
-        "status": "reviewed"
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -512,12 +512,12 @@
       {
         "id": "B17_O1",
         "text": "Giải thích được định lí về dấu của tam thức bậc hai từ việc quan sát đồ thị hàm số bậc hai.",
-        "status": "reviewed"
+        "status": "confirmed"
       },
       {
         "id": "B17_O2",
         "text": "Giải được bất phương trình bậc hai một ẩn bằng xét dấu tam thức và vận dụng để giải quyết bài toán thực tiễn.",
-        "status": "reviewed"
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -550,12 +550,12 @@
       {
         "id": "B18_O1",
         "text": "Giải được phương trình chứa căn thức dạng sqrt(ax^2 + bx + c) = sqrt(dx^2 + ex + f) và sqrt(ax^2 + bx + c) = dx + e.",
-        "status": "reviewed"
+        "status": "confirmed"
       },
       {
         "id": "B18_O2",
         "text": "Bình phương hai vế và thử nghiệm vào phương trình gốc, kiểm tra điều kiện dưới căn không âm và vế phải không âm ở dạng căn bằng biểu thức bậc nhất.",
-        "status": "reviewed"
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
@@ -585,7 +585,7 @@
       {
         "id": "C06_O1",
         "text": "Củng cố tập xác định, tập giá trị và chiều biến thiên, vẽ và vận dụng parabol, xét dấu tam thức, giải bất phương trình bậc hai và hai dạng phương trình chứa căn.",
-        "status": "reviewed"
+        "status": "confirmed"
       }
     ],
     "prerequisite_lessons": [
