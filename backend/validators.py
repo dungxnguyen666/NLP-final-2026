@@ -12,7 +12,7 @@ from .math_verifier import check_tier_spec_consistency, verify_plan_math
 from .schemas import CurriculumSpec, Issue, LessonPlan, MathVerificationResult, RetrievedContext
 
 _CHUNK_LESSON_RE = re.compile(
-    r"^T[12]_(?:(B\d{2})_[A-Z0-9_]+|(C\d{2}_REV)(?:_[A-Z0-9_]+|\d+[A-Z0-9_]*))$"
+    r"^T[12]_(?:(B\d{2})_[A-Z0-9_]+|(C\d{2})_(?:REV|EXR?)(?:_[A-Z0-9_]+|\d+[A-Z0-9_]*))$"
 )
 
 _STIGMATIZING_PHRASES = (
@@ -60,25 +60,36 @@ def _extract_lesson_id_from_chunk_id(chunk_id: str) -> str | None:
     match = _CHUNK_LESSON_RE.match(chunk_id.strip())
     if match is None:
         return None
-    return match.group(1) or match.group(2)
+    if match.group(1):
+        return match.group(1)
+    return f"{match.group(2)}_REV"
 
 
-def _extract_claimed_pages(source_text: str) -> set[int]:
-    """Extract page numbers/ranges referenced via 'tr. X' or 'trang X' from plan.source."""
-    pages: set[int] = set()
+def _extract_claimed_page_ranges(source_text: str) -> list[tuple[int, int]]:
+    """Extract (start, end) page references via 'tr. X' or 'trang X' from plan.source."""
+    ranges: list[tuple[int, int]] = []
     for match in _PAGE_REF_RE.finditer(_normalize_text(source_text)):
         raw_spec = match.group(1)
         for token in raw_spec.split(","):
             part = token.strip()
             range_match = re.match(r"^(\d+)\s*[-–—]\s*(\d+)$", part)
             if range_match:
-                start, end = int(range_match.group(1)), int(range_match.group(2))
-                if 0 < start <= end and (end - start) <= 200:
-                    pages.update(range(start, end + 1))
+                ranges.append((int(range_match.group(1)), int(range_match.group(2))))
             elif part.isdigit():
                 val = int(part)
-                if val > 0:
-                    pages.add(val)
+                ranges.append((val, val))
+    return ranges
+
+
+def _extract_claimed_pages(source_text: str) -> set[int]:
+    """Extract page numbers/ranges referenced via 'tr. X' or 'trang X' from plan.source."""
+    pages: set[int] = set()
+    for start, end in _extract_claimed_page_ranges(source_text):
+        if start == end:
+            if start > 0:
+                pages.add(start)
+        elif 0 < start <= end and (end - start) <= 200:
+            pages.update(range(start, end + 1))
     return pages
 
 
@@ -288,6 +299,7 @@ def _validate_time(plan: LessonPlan, spec: CurriculumSpec | None = None) -> list
         )
 
     used_minutes = total_minutes + plan.buffer_min
+    effective_buffer = max(plan.buffer_min, min_buffer)
     if used_minutes > budget_min:
         issues.append(
             Issue(
@@ -303,7 +315,7 @@ def _validate_time(plan: LessonPlan, spec: CurriculumSpec | None = None) -> list
                 suggestion=f"Điều chỉnh thời lượng các hoạt động sao cho tổng phút + buffer_min <= {budget_min}.",
             )
         )
-    elif plan.buffer_min == 0 and (total_minutes + min_buffer) > budget_min:
+    elif (total_minutes + effective_buffer) > budget_min:
         issues.append(
             Issue(
                 severity="critical",
@@ -313,7 +325,8 @@ def _validate_time(plan: LessonPlan, spec: CurriculumSpec | None = None) -> list
                 field_path="activities",
                 evidence=(
                     f"Tổng thời lượng {total_minutes} phút cộng dự phòng tối thiểu {min_buffer} phút = "
-                    f"{total_minutes + min_buffer} phút vượt quá ngân sách {budget_min} phút (buffer_min = 0)."
+                    f"{total_minutes + min_buffer} phút vượt quá ngân sách {budget_min} phút "
+                    f"(buffer_min = {plan.buffer_min})."
                 ),
                 suggestion=(
                     f"Giảm thời lượng hoạt động để đảm bảo tổng phút + tối thiểu {min_buffer} phút dự phòng "
@@ -509,7 +522,28 @@ def _validate_citations(
         }
         allowed_lessons.add(spec.lesson_id)
 
-    for activity_id, field_path, chunk_ids in _iter_citation_fields(plan):
+    has_context_chunks = context is not None and bool(context.all_chunks())
+    has_spec_chunks = spec is not None and bool(spec.allowed_chunk_ids)
+    citation_fields = _iter_citation_fields(plan)
+    total_citations = sum(len(chunk_ids) for _, _, chunk_ids in citation_fields)
+
+    if (has_context_chunks or has_spec_chunks) and total_citations == 0:
+        issues.append(
+            Issue(
+                severity="critical",
+                source="validator",
+                code="MISSING_CITATIONS",
+                activity_id=None,
+                field_path="source_chunk_ids",
+                evidence=(
+                    "Giáo án không có bất kỳ trích dẫn nguồn SGK (source_chunk_ids) nào ở cả 3 mức "
+                    "(plan, activities, tiers) dù đã được cung cấp ngữ cảnh SGK."
+                ),
+                suggestion="Bổ sung ít nhất một mã nguồn chunk hợp lệ từ RetrievedContext cho giáo án và các hoạt động.",
+            )
+        )
+
+    for activity_id, field_path, chunk_ids in citation_fields:
         seen_in_field: set[str] = set()
         for cid in chunk_ids:
             if cid in seen_in_field:
@@ -566,26 +600,39 @@ def _validate_citations(
                     )
 
     if context is not None:
-        claimed_pages = _extract_claimed_pages(plan.source)
+        claimed_ranges = _extract_claimed_page_ranges(plan.source)
         page_map = map_citation_pages(plan, context)
         actual_pages = set(page_map.values())
-        if claimed_pages and actual_pages and claimed_pages.isdisjoint(actual_pages):
-            sorted_claimed = ", ".join(str(p) for p in sorted(claimed_pages))
-            sorted_actual = ", ".join(str(p) for p in sorted(actual_pages))
-            issues.append(
-                Issue(
-                    severity="major",
-                    source="validator",
-                    code="CITATION_PAGE_MISMATCH",
-                    activity_id=None,
-                    field_path="source",
-                    evidence=(
-                        f"Trường source ghi trang ({sorted_claimed}) không khớp với bất kỳ printed_page thực tế "
-                        f"nào của các chunk được trích dẫn ({sorted_actual})."
-                    ),
-                    suggestion=f"Cập nhật số trang theo đúng metadata SGK: tr. {sorted_actual}.",
+        if claimed_ranges and actual_pages:
+            invalid_pages: set[int] = set()
+            for start, end in claimed_ranges:
+                if start <= 0 or end <= 0 or start > end:
+                    invalid_pages.update((start, end))
+                elif start == end:
+                    if start not in actual_pages:
+                        invalid_pages.add(start)
+                else:
+                    if start not in actual_pages:
+                        invalid_pages.add(start)
+                    if end not in actual_pages:
+                        invalid_pages.add(end)
+            if invalid_pages:
+                sorted_invalid = ", ".join(str(p) for p in sorted(invalid_pages))
+                sorted_actual = ", ".join(str(p) for p in sorted(actual_pages))
+                issues.append(
+                    Issue(
+                        severity="major",
+                        source="validator",
+                        code="CITATION_PAGE_MISMATCH",
+                        activity_id=None,
+                        field_path="source",
+                        evidence=(
+                            f"Trường source ghi số trang không hợp lệ ({sorted_invalid}) không nằm trong "
+                            f"tập printed_page thực tế của các chunk được trích dẫn ({sorted_actual})."
+                        ),
+                        suggestion=f"Cập nhật số trang theo đúng metadata SGK: tr. {sorted_actual}.",
+                    )
                 )
-            )
 
     return issues
 

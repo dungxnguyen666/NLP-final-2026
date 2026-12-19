@@ -531,3 +531,148 @@ def test_validators_math_error_unsupported_and_mismatch():
         and i.field_path == "activities[2].tiers[0].task"
         for i in mismatch_issues
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. P1 Audit Regression Tests (Chapter-Review Chunks, Partial Buffer, Citations)
+# ---------------------------------------------------------------------------
+
+REAL_CHAPTER_REVIEW_CHUNKS = [
+    ("T1_C01_EX01", 1, "C01", "C01_REV"),
+    ("T1_C01_EXR01", 1, "C01", "C01_REV"),
+    ("T1_C02_EXR01", 1, "C02", "C02_REV"),
+    ("T1_C02_EXR02", 1, "C02", "C02_REV"),
+    ("T1_C05_EXR01", 1, "C05", "C05_REV"),
+    ("T1_C05_EXR02", 1, "C05", "C05_REV"),
+    ("T2_C06_EXR01", 2, "C06", "C06_REV"),
+    ("T2_C08_EXR01", 2, "C08", "C08_REV"),
+    ("T2_C09_EXR01", 2, "C09", "C09_REV"),
+    ("T2_C06_REV01", 2, "C06", "C06_REV"),
+    ("T2_C06_REV_01", 2, "C06", "C06_REV"),
+]
+
+
+@pytest.mark.parametrize("chunk_id,volume,chapter,lesson_id", REAL_CHAPTER_REVIEW_CHUNKS)
+def test_chapter_review_chunk_ids_in_scope_pass_and_future_out_of_scope(
+    chunk_id: str, volume: int, chapter: str, lesson_id: str
+):
+    chunks = _load_chunks()
+    spec = _build_b16_spec(chunks)
+    context = _build_b16_context(chunks)
+
+    # 1. Future-scope leak (chunk not in B15/B16 context) MUST emit CITATION_OUT_OF_SCOPE (not CITATION_NOT_FOUND)
+    future_plan = _clone_plan(_load_mock_plan())
+    future_plan.activities[1].source_chunk_ids.append(chunk_id)
+    future_issues = run_validators(future_plan, spec=spec, context=context)
+    cite_issues = [i for i in future_issues if i.field_path == "activities[1].source_chunk_ids"]
+    assert len(cite_issues) == 1
+    assert cite_issues[0].code == "CITATION_OUT_OF_SCOPE"
+    assert cite_issues[0].severity == "critical"
+    assert lesson_id in cite_issues[0].evidence
+
+    # Also verify spec-only path (context=None) maps to CITATION_OUT_OF_SCOPE
+    spec_only_issues = run_validators(future_plan, spec=spec, context=None)
+    spec_cite_issues = [i for i in spec_only_issues if i.field_path == "activities[1].source_chunk_ids"]
+    assert len(spec_cite_issues) == 1
+    assert spec_cite_issues[0].code == "CITATION_OUT_OF_SCOPE"
+
+    # 2. In-scope chapter-review chunk MUST pass cleanly (both with context and spec-only)
+    rev_chunk = TextbookChunk(
+        chunk_id=chunk_id,
+        volume=volume,
+        chapter=chapter,
+        lesson_id=lesson_id,
+        lesson_order=20,
+        block_type="exercise",
+        printed_page=15,
+        content_md=f"Bài tập ôn tập chương {chapter}.",
+    )
+    in_scope_ctx = RetrievedContext(
+        lesson_id="B16",
+        current_lesson_chunks=[c for c in chunks if c.lesson_id == "B16"],
+        background_chunks=[*[c for c in chunks if c.lesson_id == "B15"], rev_chunk],
+        allowed_lesson_ids=["B15", "B16", lesson_id],
+    )
+    in_scope_spec = spec.model_copy(
+        update={"allowed_chunk_ids": [*spec.allowed_chunk_ids, chunk_id]}
+    )
+    in_scope_plan = _clone_plan(_load_mock_plan())
+    in_scope_plan.activities[1].source_chunk_ids.append(chunk_id)
+    assert run_validators(in_scope_plan, spec=in_scope_spec, context=in_scope_ctx) == []
+    assert run_validators(in_scope_plan, spec=in_scope_spec, context=None) == []
+
+
+def test_time_partial_insufficient_buffer_emits_single_critical_budget_exceeded():
+    spec = _build_b16_spec()
+    context = _build_b16_context()
+
+    # duration=45, min_buffer=5, total=44, buffer_min=1 -> used=45 <= 45,
+    # yet total + max(1, 5) = 49 > 45 -> MUST emit both INSUFFICIENT_BUFFER and TIME_BUDGET_EXCEEDED
+    partial_plan = _clone_plan(_load_mock_plan())
+    partial_plan.profile.duration_min = 45
+    partial_plan.buffer_min = 1
+    partial_plan.activities[0].minutes = 5
+    partial_plan.activities[1].minutes = 12
+    partial_plan.activities[2].minutes = 19
+    partial_plan.activities[3].minutes = 8  # sum = 44
+
+    issues = run_validators(partial_plan, spec=spec, context=context)
+    budget_issues = [i for i in issues if i.code == "TIME_BUDGET_EXCEEDED"]
+    buffer_issues = [i for i in issues if i.code == "INSUFFICIENT_BUFFER"]
+    assert len(budget_issues) == 1
+    assert budget_issues[0].severity == "critical"
+    assert len(buffer_issues) == 1
+    assert buffer_issues[0].severity == "major"
+
+    # Direct overflow with partial buffer (total=45, buffer_min=1 -> used=46 > 45) must NOT duplicate TIME_BUDGET_EXCEEDED
+    overflow_plan = _clone_plan(partial_plan)
+    overflow_plan.activities[2].minutes = 20  # sum = 45
+    overflow_issues = run_validators(overflow_plan, spec=spec, context=context)
+    assert len([i for i in overflow_issues if i.code == "TIME_BUDGET_EXCEEDED"]) == 1
+    assert len([i for i in overflow_issues if i.code == "INSUFFICIENT_BUFFER"]) == 1
+
+
+def test_citations_zero_citations_and_mixed_hallucinated_pages():
+    chunks = _load_chunks()
+    spec = _build_b16_spec(chunks)
+    context = _build_b16_context(chunks)
+
+    # Zero citations across all 3 levels -> MISSING_CITATIONS (both with context and spec-only)
+    empty_cite_plan = _clone_plan(_load_mock_plan())
+    empty_cite_plan.source_chunk_ids = []
+    for act in empty_cite_plan.activities:
+        act.source_chunk_ids = []
+        for tier in act.tiers:
+            tier.source_chunk_ids = []
+
+    issues_ctx = run_validators(empty_cite_plan, spec=spec, context=context)
+    missing_ctx = [i for i in issues_ctx if i.code == "MISSING_CITATIONS"]
+    assert len(missing_ctx) == 1
+    assert missing_ctx[0].severity == "critical"
+    assert missing_ctx[0].field_path == "source_chunk_ids"
+
+    issues_spec_only = run_validators(empty_cite_plan, spec=spec, context=None)
+    assert any(i.code == "MISSING_CITATIONS" and i.severity == "critical" for i in issues_spec_only)
+
+    # Without context or spec, zero citations does not falsely error
+    assert run_validators(empty_cite_plan, spec=None, context=None) == []
+
+    # Mixed valid + hallucinated page ("tr. 11, 999") MUST emit CITATION_PAGE_MISMATCH
+    mixed_page_plan = _clone_plan(_load_mock_plan())
+    mixed_page_plan.source = "Toán 10 · Tập 2 · Bài 16 · tr. 11, 999"
+    mixed_issues = run_validators(mixed_page_plan, spec=spec, context=context)
+    mixed_mismatch = [i for i in mixed_issues if i.code == "CITATION_PAGE_MISMATCH"]
+    assert len(mixed_mismatch) == 1
+    assert mixed_mismatch[0].severity == "major"
+    assert "999" in mixed_mismatch[0].evidence
+
+    # Hallucinated range endpoint ("tr. 11-999") MUST also emit CITATION_PAGE_MISMATCH
+    bad_range_plan = _clone_plan(_load_mock_plan())
+    bad_range_plan.source = "Toán 10 · Tập 2 · Bài 16 · tr. 11-999"
+    bad_range_issues = run_validators(bad_range_plan, spec=spec, context=context)
+    assert any(i.code == "CITATION_PAGE_MISMATCH" and "999" in i.evidence for i in bad_range_issues)
+
+    # Legitimate range ("tr. 11-12") where both endpoints exist in cited metadata passes cleanly
+    valid_range_plan = _clone_plan(_load_mock_plan())
+    valid_range_plan.source = "Toán 10 · Tập 2 · Bài 16 · tr. 11-12"
+    assert run_validators(valid_range_plan, spec=spec, context=context) == []
