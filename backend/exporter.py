@@ -16,6 +16,8 @@ import io
 import logging
 import os
 import re
+import unicodedata
+from functools import lru_cache
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -28,6 +30,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Inches, Pt, RGBColor
 
+from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
 from .plotter import render_plot
 from .schemas import (
     Activity,
@@ -38,12 +41,14 @@ from .schemas import (
     MathVerificationSpec,
     QuadraticRootsSpec,
     QuadraticVertexSpec,
+    RetrievedContext,
     SampleStatsSpec,
     TextbookChunk,
     TierName,
     TierTask,
     _parse_rational,
 )
+from .validators import map_citation_pages
 
 logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,10 +95,167 @@ _PLOT_TYPE_LABELS: dict[str, str] = {
 }
 
 _CHUNK_ID_PARSE_RE = re.compile(r"^T(?P<vol>[12])_(?P<lesson>B\d{2}|C\d{2})_(?P<kind>[A-Z]+\d{2})$")
+_TERSE_SOURCE_RE = re.compile(r"^(?:T[12]_)?(?:B\d{2}|C\d{2}(?:_REV)?)$", re.IGNORECASE)
+_WARNING_CODE_PREFIX_RE = re.compile(r"^([A-Z][A-Z0-9_]+)\s*:\s*")
+
+_EXPORT_WARNING_MESSAGES: dict[str, str] = {
+    "TIME_BUDGET_EXCEEDED": (
+        "Tổng thời lượng hoạt động và thời gian đệm đang vượt ngân sách tiết học — giáo viên có thể rút ngắn một hoạt động."
+    ),
+    "INSUFFICIENT_BUFFER": (
+        "Thời gian đệm dự phòng hơi ít — nên chừa thêm vài phút để xử lý tình huống trên lớp."
+    ),
+    "MATH_VERIFICATION_ERROR": (
+        "Không kiểm chứng tự động được một biểu thức toán — giáo viên vui lòng soát thủ công câu đó."
+    ),
+    "MATH_TASK_SPEC_MISMATCH": (
+        "Đề bài và thông số kiểm chứng toán chưa hoàn toàn khớp — giáo viên vui lòng đối chiếu lại đáp án."
+    ),
+    "WORKFLOW_PATCH": (
+        "Bước tự động tinh chỉnh gặp gián đoạn kết nối API; hệ thống giữ lại bản đã đánh giá tốt nhất để giáo viên rà soát."
+    ),
+    "WORKFLOW_REVIEW": (
+        "Bước phản biện tự động chưa hoàn tất do gián đoạn API; giáo án vẫn sẵn sàng nhưng nên soát nhanh trước khi lên lớp."
+    ),
+    "SCOPE_KEYWORD_WARNING": (
+        "Có từ khóa có thể vượt nhẹ phạm vi chương trình hiện tại — vui lòng rà lại nội dung."
+    ),
+    "UNCOVERED_OBJECTIVE": (
+        "Một số mục tiêu bài học chưa được phủ đầy đủ trong các hoạt động — nên bổ sung nếu cần."
+    ),
+    "UNKNOWN_OBJECTIVE_ID": (
+        "Liên kết mã mục tiêu bài học có chỗ chưa đồng bộ — vui lòng kiểm tra mục I. Mục tiêu."
+    ),
+    "INVALID_CITATION": (
+        "Một vài trích dẫn nguồn SGK chưa hợp lệ — vui lòng kiểm tra bảng nguồn SGK ở cuối giáo án."
+    ),
+}
+
 _VOLUME_1_LESSONS = frozenset({"B01", "B02", "B03", "B04", "B12", "B13", "B14", "C01_REV", "C02_REV", "C05_REV"})
 _VOLUME_2_LESSONS = frozenset(
     {"B15", "B16", "B17", "B18", "B23", "B24", "B25", "B26", "B27", "C06_REV", "C08_REV", "C09_REV"}
 )
+
+
+@lru_cache(maxsize=1)
+def _cached_syllabus_lookup() -> dict[str, object]:
+    try:
+        return load_syllabus(DEFAULT_SYLLABUS_PATH)
+    except Exception:
+        return {}
+
+
+def _clean_display_title(title: str | None) -> str:
+    """Normalize Vietnamese NFC text and drop accidental duplicate adjacent combining marks."""
+    text = unicodedata.normalize("NFC", str(title or "").strip())
+    out: list[str] = []
+    prev_combining = False
+    for ch in text:
+        if unicodedata.combining(ch):
+            if prev_combining:
+                continue
+            prev_combining = True
+        else:
+            prev_combining = False
+        out.append(ch)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
+
+
+def _resolve_source_display(
+    plan: LessonPlan,
+    chunk_lookup: Mapping[str, TextbookChunk] | None = None,
+) -> str:
+    """Resolve terse source labels (e.g. ``T2_B16``) to full official KNTT textbook metadata."""
+    raw = str(plan.source or "").strip()
+    is_terse = (
+        not raw
+        or len(raw) < 18
+        or bool(_TERSE_SOURCE_RE.match(raw))
+        or raw.lower().startswith("từ sgk")
+    )
+    if not is_terse:
+        return raw
+
+    lesson_id = (plan.lesson_id or "").strip().upper()
+    if not lesson_id and raw:
+        m = re.search(r"(B\d{2}|C\d{2}(?:_REV)?)", raw, re.IGNORECASE)
+        if m:
+            lesson_id = m.group(1).upper()
+
+    entry = _cached_syllabus_lookup().get(lesson_id)
+    if entry is not None:
+        title = _clean_display_title(getattr(entry, "title", ""))
+        vol = getattr(entry, "volume", 2)
+        chap = getattr(entry, "chapter", "")
+        order = getattr(entry, "lesson_order", None)
+        if lesson_id.endswith("_REV"):
+            return f"Toán 10 · Kết nối tri thức với cuộc sống · Tập {vol} · Chương {chap} · {title}"
+        label = f"Bài {order}: {title}" if order is not None else f"{lesson_id}: {title}"
+        return f"Toán 10 · Kết nối tri thức với cuộc sống · Tập {vol} · Chương {chap} · {label}"
+
+    if chunk_lookup:
+        for cid in plan.source_chunk_ids:
+            chk = chunk_lookup.get(cid)
+            if chk is not None:
+                return f"Toán 10 · Kết nối tri thức với cuộc sống · Tập {chk.volume} · Chương {chk.chapter} · {chk.lesson_id}"
+    return raw or "Toán 10 · Kết nối tri thức với cuộc sống"
+
+
+def _summarize_export_warnings(warnings: Sequence[str] | None, review_status: str) -> list[str]:
+    """Group and translate raw technical warning codes into concise teacher-facing Vietnamese."""
+    raw_list = list(warnings or [])
+    unsupported_count = 0
+    seen_codes: set[str] = set()
+    summarized: list[str] = []
+
+    for raw in raw_list:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if "giáo án chưa qua đầy đủ kiểm định" in text.lower():
+            continue
+        match = _WARNING_CODE_PREFIX_RE.match(text)
+        if not match:
+            if text not in summarized:
+                summarized.append(text)
+            continue
+
+        code = match.group(1)
+        detail = text[match.end() :].strip()
+        if code == "MATH_VERIFICATION_UNSUPPORTED":
+            unsupported_count += 1
+            continue
+        if code == "MATH_VERIFICATION_FAILED":
+            core = re.split(r"\s*Cập nhật đáp án và verification", detail, maxsplit=1)[0].strip()
+            msg = f"Phát hiện phép tính sai lệch so với SymPy: {core}" if core else "Phát hiện phép tính sai lệch so với kiểm chứng SymPy."
+            if msg not in summarized:
+                summarized.append(msg)
+            seen_codes.add(code)
+            continue
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        summarized.append(_EXPORT_WARNING_MESSAGES.get(code, detail or text))
+
+    if unsupported_count > 0:
+        summarized.append(
+            f"Có {unsupported_count} nhiệm vụ mở/thực tế chưa thuộc dạng kiểm chứng tự động SymPy — giáo viên vui lòng soát nhanh đáp án."
+        )
+
+    if not summarized and review_status == "NEEDS_REVIEW":
+        return ["Giáo án đã sẵn sàng nhưng cần giáo viên soát nhanh trước khi lên lớp."]
+    return summarized
+
+
+def _is_meta_placeholder_answer(answer: str | None) -> bool:
+    """Detect obvious LLM meta-placeholder text in ``plan.answer`` so real answers stay intact."""
+    lowered = str(answer or "").strip().lower()
+    if not lowered:
+        return False
+    return any(
+        marker in lowered
+        for marker in ("trường answer", "trong từng tier", "field answer", "see tier")
+    )
 
 
 def load_chunk_lookup(chunks_path: Path | str | None = None) -> dict[str, TextbookChunk]:
@@ -161,23 +323,46 @@ def _collect_source_chunk_ids(plan: LessonPlan) -> list[str]:
     return ordered
 
 
+def _resolve_citation_page_map(
+    plan: LessonPlan,
+    chunk_lookup: Mapping[str, TextbookChunk],
+) -> dict[str, int]:
+    """Delegate verified ``chunk_id -> printed_page`` mapping to ``validators.map_citation_pages``."""
+    if not chunk_lookup:
+        return {}
+    lesson_id = (plan.lesson_id or "UNKNOWN").strip() or "UNKNOWN"
+    context = RetrievedContext(
+        lesson_id=lesson_id,
+        current_lesson_chunks=list(chunk_lookup.values()),
+    )
+    return map_citation_pages(plan, context)
+
+
 def _describe_source_chunk(
     chunk_id: str,
     chunk_lookup: Mapping[str, TextbookChunk],
+    citation_pages: Mapping[str, int] | None = None,
 ) -> tuple[str, str, str]:
     """Return ``(chunk_id, location_label, page_label)`` strictly from metadata."""
     chunk = chunk_lookup.get(chunk_id)
+    verified_page = (
+        citation_pages.get(chunk_id)
+        if citation_pages is not None
+        else (chunk.printed_page if chunk is not None else None)
+    )
     if chunk is not None:
         kind = BLOCK_TYPE_LABELS.get(chunk.block_type, chunk.block_type)
         location = f"Tập {chunk.volume} · Chương {chunk.chapter} · {chunk.lesson_id} ({kind})"
-        page = f"Trang {chunk.printed_page}" if chunk.printed_page is not None else "Chưa rõ trang"
+        page = f"Trang {verified_page}" if verified_page is not None else "Chưa rõ trang"
         return chunk_id, location, page
 
     match = _CHUNK_ID_PARSE_RE.match(chunk_id)
     if match:
         location = f"Tập {match.group('vol')} · {match.group('lesson')}"
-        return chunk_id, location, "Theo mục lục SGK"
-    return chunk_id, "Nguồn SGK Toán 10 KNTT", "—"
+        page = f"Trang {verified_page}" if verified_page is not None else "Theo mục lục SGK"
+        return chunk_id, location, page
+    page = f"Trang {verified_page}" if verified_page is not None else "—"
+    return chunk_id, "Nguồn SGK Toán 10 KNTT", page
 
 
 def _collect_tiered_tasks(
@@ -347,13 +532,249 @@ def export_markdown(
 
         source_ids = _collect_source_chunk_ids(plan)
         if source_ids:
+            citation_pages = _resolve_citation_page_map(plan, lookup)
             lines.extend(["", "## Danh mục nguồn SGK", ""])
             for cid in source_ids:
-                _, location, page = _describe_source_chunk(cid, lookup)
+                _, location, page = _describe_source_chunk(cid, lookup, citation_pages)
                 lines.append(f"- `{cid}` — {location} ({page})")
 
     lines.append("")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Safe LaTeX -> Rich Text Math Formatting (DOCX & PDF only; Markdown stays raw)
+# ---------------------------------------------------------------------------
+
+_RICH_MATH_DELIM_RE = re.compile(
+    r"(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$)"
+)
+_BARE_COMB_MATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([CAP]_(\{[^{}]+\}|[0-9n])\^(\{[^{}]+\}|[0-9k])|P_(\{[^{}]+\}|[0-9]+|n))(?![A-Za-z0-9_])"
+)
+_LATEX_SYMBOL_MAP: tuple[tuple[str, str], ...] = (
+    (r"\mathbb{R}", "ℝ"),
+    (r"\mathbb{N}", "ℕ"),
+    (r"\mathbb{Z}", "ℤ"),
+    (r"\mathbb{Q}", "ℚ"),
+    (r"\Leftrightarrow", "⇔"),
+    (r"\Rightarrow", "⇒"),
+    (r"\leftrightarrow", "↔"),
+    (r"\rightarrow", "→"),
+    (r"\subseteq", "⊆"),
+    (r"\setminus", "\\"),
+    (r"\approx", "≈"),
+    (r"\forall", "∀"),
+    (r"\exists", "∃"),
+    (r"\notin", "∉"),
+    (r"\subset", "⊂"),
+    (r"\Delta", "Δ"),
+    (r"\Omega", "Ω"),
+    (r"\infty", "∞"),
+    (r"\times", "×"),
+    (r"\cdot", "·"),
+    (r"\leq", "≤"),
+    (r"\geq", "≥"),
+    (r"\neq", "≠"),
+    (r"\cup", "∪"),
+    (r"\cap", "∩"),
+    (r"\le", "≤"),
+    (r"\ge", "≥"),
+    (r"\ne", "≠"),
+    (r"\pm", "±"),
+    (r"\pi", "π"),
+    (r"\in", "∈"),
+    (r"\to", "→"),
+)
+_LATEX_NOISE_RE = re.compile(r"\\(?:left|right|quad|qquad|,|;|!)")
+_BRACED_CMD_RE = re.compile(r"\\(?:text|mathrm|textbf|operatorname)\{([^{}]*)\}")
+_OVERLINE_RE = re.compile(r"\\(?:overline|bar)\{([^{}]*)\}")
+
+
+def _read_braced_group(src: str, pos: int) -> tuple[str, int] | None:
+    if pos >= len(src) or src[pos] != "{":
+        return None
+    depth = 0
+    start = pos + 1
+    for i in range(pos, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[start:i], i + 1
+    return None
+
+
+def _replace_frac_and_sqrt(expr: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        matched_frac = False
+        for cmd in (r"\dfrac", r"\tfrac", r"\frac"):
+            if expr.startswith(cmd, i):
+                j = i + len(cmd)
+                while j < n and expr[j].isspace():
+                    j += 1
+                num_g = _read_braced_group(expr, j)
+                if num_g is not None:
+                    num, j2 = num_g
+                    while j2 < n and expr[j2].isspace():
+                        j2 += 1
+                    den_g = _read_braced_group(expr, j2)
+                    if den_g is not None:
+                        den, j3 = den_g
+                        num_s = _replace_frac_and_sqrt(num).strip()
+                        den_s = _replace_frac_and_sqrt(den).strip()
+                        if any(ch in num_s for ch in "+-*/ "):
+                            num_s = f"({num_s})"
+                        if any(ch in den_s for ch in "+-*/ ()"):
+                            den_s = f"({den_s})"
+                        out.append(f"{num_s}/{den_s}")
+                        i = j3
+                        matched_frac = True
+                        break
+                    elif j2 < n and expr[j2].isalnum():
+                        num_s = _replace_frac_and_sqrt(num).strip()
+                        den_s = expr[j2]
+                        out.append(f"{num_s}/{den_s}")
+                        i = j2 + 1
+                        matched_frac = True
+                        break
+                elif j + 1 < n and expr[j].isdigit() and expr[j + 1].isdigit():
+                    out.append(f"{expr[j]}/{expr[j + 1]}")
+                    i = j + 2
+                    matched_frac = True
+                    break
+        if matched_frac:
+            continue
+        if expr.startswith(r"\sqrt", i):
+            j = i + len(r"\sqrt")
+            while j < n and expr[j].isspace():
+                j += 1
+            grp = _read_braced_group(expr, j)
+            if grp is not None:
+                inner, j2 = grp
+                inner_s = _replace_frac_and_sqrt(inner).strip()
+                out.append(f"√{inner_s}" if len(inner_s) == 1 else f"√({inner_s})")
+                i = j2
+                continue
+        out.append(expr[i])
+        i += 1
+    return "".join(out)
+
+
+def _normalize_latex_expr(expr: str) -> str:
+    cleaned = expr.strip()
+    cleaned = re.sub(r"(?<!\\)\bDelta\b", "Δ", cleaned)
+    cleaned = re.sub(r"(?<!\\)\bOmega\b", "Ω", cleaned)
+    cleaned = cleaned.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
+    cleaned = _replace_frac_and_sqrt(cleaned)
+    cleaned = _BRACED_CMD_RE.sub(r"\1", cleaned)
+    cleaned = _OVERLINE_RE.sub(lambda m: m.group(1) + "\u0304", cleaned)
+    cleaned = _LATEX_NOISE_RE.sub(" ", cleaned)
+    for src, target in _LATEX_SYMBOL_MAP:
+        cleaned = re.sub(re.escape(src) + r"(?![A-Za-z])", lambda _m, t=target: t, cleaned)
+    cleaned = cleaned.replace(r"\%", "%").replace(r"\{", "{").replace(r"\}", "}")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _parse_scripts_to_segments(expr: str) -> list[tuple[str, str]]:
+    segs: list[tuple[str, str]] = []
+    i = 0
+    n = len(expr)
+
+    def push(kind: str, val: str) -> None:
+        if not val:
+            return
+        if segs and segs[-1][0] == kind:
+            segs[-1] = (kind, segs[-1][1] + val)
+        else:
+            segs.append((kind, val))
+
+    while i < n:
+        ch = expr[i]
+        if ch in ("^", "_") and i + 1 < n:
+            kind = "sup" if ch == "^" else "sub"
+            grp = _read_braced_group(expr, i + 1)
+            if grp is not None:
+                inner, j = grp
+                push(kind, _normalize_latex_expr(inner))
+                i = j
+                continue
+            j = i + 1
+            if expr[j] in ("+", "-") and j + 1 < n and expr[j + 1].isalnum():
+                push(kind, expr[j : j + 2])
+                i = j + 2
+                continue
+            if expr[j].isalnum():
+                push(kind, expr[j])
+                i = j + 1
+                continue
+        push("text", ch)
+        i += 1
+    return segs
+
+
+def _tokenize_rich_math(text: str | None) -> list[tuple[str, str]]:
+    """Convert delimited LaTeX and bare C_n^k/A_n^k/P_n into (kind, content) segments."""
+    if not text:
+        return []
+    raw = str(text)
+    segs: list[tuple[str, str]] = []
+
+    def push(kind: str, val: str) -> None:
+        if not val:
+            return
+        if segs and segs[-1][0] == kind:
+            segs[-1] = (kind, segs[-1][1] + val)
+        else:
+            segs.append((kind, val))
+
+    def emit_plain(chunk: str) -> None:
+        p = 0
+        for bm in _BARE_COMB_MATH_RE.finditer(chunk):
+            if bm.start() > p:
+                push("text", chunk[p : bm.start()])
+            for k, v in _parse_scripts_to_segments(bm.group(0)):
+                push(k, v)
+            p = bm.end()
+        if p < len(chunk):
+            push("text", chunk[p:])
+
+    last = 0
+    for m in _RICH_MATH_DELIM_RE.finditer(raw):
+        if m.start() > last:
+            emit_plain(raw[last : m.start()])
+        token = m.group(0)
+        if (token.startswith("$$") and token.endswith("$$")) or (token.startswith(r"\[") and token.endswith(r"\]")):
+            inner = token[2:-2]
+        elif token.startswith(r"\(") and token.endswith(r"\)"):
+            inner = token[2:-2]
+        else:
+            inner = token[1:-1]
+        for k, v in _parse_scripts_to_segments(_normalize_latex_expr(inner)):
+            push(k, v)
+        last = m.end()
+    if last < len(raw):
+        emit_plain(raw[last:])
+    return segs
+
+
+def _add_rich_runs(paragraph, text: str | None, *, bold: bool = False, italic: bool = False) -> None:
+    """Append python-docx runs with superscript/subscript and Unicode math symbols."""
+    for kind, content in _tokenize_rich_math(text):
+        run = paragraph.add_run(content)
+        if bold:
+            run.bold = True
+        if italic:
+            run.italic = True
+        if kind == "sup":
+            run.font.superscript = True
+        elif kind == "sub":
+            run.font.subscript = True
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +922,7 @@ def _add_tier_worksheet_page(
     *,
     add_page_break_before: bool,
     for_student: bool,
+    source_display: str | None = None,
 ) -> None:
     if add_page_break_before:
         doc.add_page_break()
@@ -509,7 +931,8 @@ def _add_tier_worksheet_page(
     header = doc.add_heading(f"PHIẾU HỌC TẬP — MỨC {code} ({label.upper()})", level=1)
     header.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    sub = doc.add_paragraph(f"Bài học: {plan.title} · {plan.source}")
+    clean_title = _clean_display_title(plan.title)
+    sub = doc.add_paragraph(f"Bài học: {clean_title} · {source_display or _resolve_source_display(plan)}")
     sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
     if for_student:
@@ -522,26 +945,27 @@ def _add_tier_worksheet_page(
         core_p = doc.add_paragraph()
         core_run = core_p.add_run("Nhiệm vụ trọng tâm chung: ")
         core_run.bold = True
-        core_p.add_run(plan.shared_core_task)
+        _add_rich_runs(core_p, plan.shared_core_task)
 
     for idx, (activity, task) in enumerate(items, start=1):
-        doc.add_heading(f"Nhiệm vụ {idx}: {activity.title}", level=3)
+        h3 = doc.add_heading("", level=3)
+        _add_rich_runs(h3, f"Nhiệm vụ {idx}: {activity.title}")
         if activity.shared_core and activity.shared_core != plan.shared_core_task:
             p_sc = doc.add_paragraph()
             r_sc = p_sc.add_run("Yêu cầu chung của lớp: ")
             r_sc.bold = True
-            p_sc.add_run(activity.shared_core)
+            _add_rich_runs(p_sc, activity.shared_core)
 
         p_task = doc.add_paragraph()
         r_task = p_task.add_run("Đề bài: ")
         r_task.bold = True
-        p_task.add_run(task.task)
+        _add_rich_runs(p_task, task.task)
 
         if task.hints:
             p_h = doc.add_paragraph()
             p_h.add_run("Gợi ý thực hiện:").bold = True
             for hint in task.hints:
-                doc.add_paragraph(hint, style="List Bullet")
+                _add_rich_runs(doc.add_paragraph(style="List Bullet"), hint)
 
         if for_student:
             p_work = doc.add_paragraph()
@@ -551,7 +975,7 @@ def _add_tier_worksheet_page(
         elif task.expected_product:
             p_prod = doc.add_paragraph()
             p_prod.add_run("Sản phẩm dự kiến: ").bold = True
-            p_prod.add_run(task.expected_product)
+            _add_rich_runs(p_prod, task.expected_product)
 
 
 def _add_fallback_worksheet_pages(
@@ -640,18 +1064,25 @@ def export_docx(
         doc.save(buffer)
         return buffer.getvalue()
 
-    # Teacher Edition: Cover + Profile + Objectives + Progress Table + Pivot + 3-Tier Worksheets + Separate Answer Key + Citations
-    title_h = doc.add_heading(f"KẾ HOẠCH BÀI DẠY: {plan.title.upper()}", level=1)
+    # Teacher Edition (MOET Công văn 5512/BGDĐT-GDTrH):
+    # Header + Review Banner + I. Mục tiêu + II. Thiết bị/Hồ sơ + III. Tiến trình + IV. Live Pivot + Plots + 3-Tier Worksheets + Answer Key + Citations
+    clean_title = _clean_display_title(plan.title)
+    source_display = _resolve_source_display(plan, lookup)
+
+    title_h = doc.add_heading(f"KẾ HOẠCH BÀI DẠY: {clean_title.upper()}", level=1)
     title_h.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    meta_p = doc.add_paragraph(f"{plan.source}  |  Phiên bản v{plan.version}")
+    subj_p = doc.add_paragraph("Môn học: Toán học · Lớp: 10 · Bộ sách: Kết nối tri thức với cuộc sống")
+    subj_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    meta_p = doc.add_paragraph(
+        f"{source_display}  |  Thời lượng: {plan.profile.duration_min} phút  |  Phiên bản v{plan.version}"
+    )
     meta_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
     status_label = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
     if plan.review_status == "NEEDS_REVIEW" or plan.warnings:
-        warn_lines = list(plan.warnings) or [
-            "Giáo án còn lỗi chặn sau số lượt sửa tối đa; giáo viên cần rà soát kỹ trước khi lên lớp."
-        ]
+        warn_lines = _summarize_export_warnings(plan.warnings, plan.review_status)
         _add_banner_box(
             doc,
             f"TRẠNG THÁI KIỂM CHỨNG: {status_label}",
@@ -666,18 +1097,43 @@ def export_docx(
             fill_hex="EDF4FC",
         )
 
-    # Classroom profile summary table
-    doc.add_heading("1. Thông tin lớp học & chuẩn bị", level=2)
+    # I. Objectives (5512: Kiến thức / Năng lực / Phẩm chất)
+    doc.add_heading("I. MỤC TIÊU", level=2)
+    doc.add_paragraph().add_run("1. Về kiến thức:").bold = True
+    for objective in plan.objectives:
+        _add_rich_runs(doc.add_paragraph(style="List Bullet"), objective)
+    if plan.shared_core_task:
+        p_sc = doc.add_paragraph()
+        p_sc.add_run("Nhiệm vụ trọng tâm chung (Shared Core): ").bold = True
+        _add_rich_runs(p_sc, plan.shared_core_task)
+
+    doc.add_paragraph().add_run("2. Về năng lực:").bold = True
+    doc.add_paragraph(
+        "Năng lực toán học: tư duy và lập luận toán học, mô hình hóa toán học, giải quyết vấn đề và giao tiếp toán học theo mức phân hóa.",
+        style="List Bullet",
+    )
+    doc.add_paragraph(
+        "Năng lực chung: tự chủ và tự học, giao tiếp và hợp tác nhóm theo nhiệm vụ phiếu học tập.",
+        style="List Bullet",
+    )
+
+    doc.add_paragraph().add_run("3. Về phẩm chất:").bold = True
+    doc.add_paragraph(
+        "Chăm chỉ (tự giác thực hiện nhiệm vụ), trung thực (kiểm tra và báo cáo đúng kết quả), trách nhiệm (hợp tác tích cực trong nhóm).",
+        style="List Bullet",
+    )
+
+    # II. Equipment, materials & class profile
+    doc.add_heading("II. THIẾT BỊ DẠY HỌC, HỌC LIỆU VÀ HỒ SƠ LỚP HỌC", level=2)
+    equipment_txt = ", ".join(plan.profile.effective_equipment) if plan.profile.effective_equipment else "Bảng lớp"
     profile_rows = [
+        ("Đối với Giáo viên", f"KHBD, SGK Toán 10 KNTT, {equipment_txt}, phiếu học tập 3 mức A/B/C."),
+        ("Đối với Học sinh", "SGK Toán 10 KNTT, vở ghi, dụng cụ học tập, máy tính cầm tay."),
         ("Thời lượng tiết học", f"{plan.profile.duration_min} phút (đệm {plan.buffer_min} phút)"),
         ("Sĩ số lớp", f"{plan.profile.class_size} học sinh"),
         (
             "Phân hóa 3 nhóm",
             f"A — Hỗ trợ: {plan.profile.support_pct}% | B — Tiêu chuẩn: {plan.profile.standard_pct}% | C — Mở rộng: {plan.profile.extension_pct}%",
-        ),
-        (
-            "Thiết bị dạy học",
-            ", ".join(plan.profile.effective_equipment) if plan.profile.effective_equipment else "Bảng lớp",
         ),
         (
             "Lỗ hổng kiến thức cần ôn",
@@ -693,24 +1149,16 @@ def export_docx(
         left_cell.paragraphs[0].add_run(k).bold = True
         right_cell.paragraphs[0].text = v
 
-    # Objectives
-    doc.add_heading("2. Mục tiêu bài học", level=2)
-    for objective in plan.objectives:
-        doc.add_paragraph(objective, style="List Bullet")
-
-    if plan.shared_core_task:
-        doc.add_heading("3. Nhiệm vụ trọng tâm chung (Shared Core)", level=2)
-        doc.add_paragraph(plan.shared_core_task)
-
-    # Progress table
-    doc.add_heading("4. Bảng tiến trình dạy học", level=2)
+    # III. Progress table (5512 4-step cues) starts cleanly on a new page with its header
+    doc.add_page_break()
+    doc.add_heading("III. TIẾN TRÌNH DẠY HỌC", level=2)
     prog_table = doc.add_table(rows=1, cols=4)
     prog_table.alignment = WD_TABLE_ALIGNMENT.CENTER
     _set_table_borders(prog_table)
     headers = (
         "Hoạt động & Thời gian",
-        "Hoạt động của Giáo viên",
-        "Hoạt động của Học sinh",
+        "Hoạt động của Giáo viên (Chuyển giao & Kết luận)",
+        "Hoạt động của Học sinh (Thực hiện & Báo cáo)",
         "Sản phẩm dự kiến",
     )
     for col_idx, text in enumerate(headers):
@@ -726,22 +1174,28 @@ def export_docx(
         # Col 0: Phase, title, minutes, objectives/sources
         c0 = row_cells[0].paragraphs[0]
         c0.add_run(f"{act.phase}\n").bold = True
-        c0.add_run(f"{act.title}\n({act.minutes} phút)")
+        _add_rich_runs(c0, f"{act.title}\n({act.minutes} phút)")
         if act.objective_ids:
             row_cells[0].add_paragraph(f"Mục tiêu: {', '.join(act.objective_ids)}")
         if act.source_chunk_ids:
             row_cells[0].add_paragraph(f"Nguồn: {', '.join(act.source_chunk_ids)}")
 
         # Col 1: Teacher action (fallback to description)
-        row_cells[1].paragraphs[0].text = act.teacher_action or act.description or "—"
+        _add_rich_runs(row_cells[1].paragraphs[0], act.teacher_action or act.description or "—")
         if act.teacher_action and act.description and act.description not in act.teacher_action:
-            row_cells[1].add_paragraph(f"Mô tả chung: {act.description}")
+            _add_rich_runs(row_cells[1].add_paragraph(), f"Mô tả chung: {act.description}")
 
         # Col 2: Student action
-        row_cells[2].paragraphs[0].text = act.student_action or "Thực hiện nhiệm vụ theo hướng dẫn của giáo viên."
+        _add_rich_runs(
+            row_cells[2].paragraphs[0],
+            act.student_action or "Thực hiện nhiệm vụ theo hướng dẫn của giáo viên.",
+        )
 
         # Col 3: Expected product
-        row_cells[3].paragraphs[0].text = act.expected_product or "Hoàn thành bài làm / câu trả lời đúng trọng tâm."
+        _add_rich_runs(
+            row_cells[3].paragraphs[0],
+            act.expected_product or "Hoàn thành bài làm / câu trả lời đúng trọng tâm.",
+        )
 
     p_sum = doc.add_paragraph(
         f"Tổng thời lượng hoạt động: {total_minutes} phút + Đệm: {plan.buffer_min} phút "
@@ -752,12 +1206,14 @@ def export_docx(
 
     # Live Pivot rules
     if plan.pivot_rules:
-        doc.add_heading("5. Phương án điều phối linh hoạt (Live Pivot)", level=2)
+        doc.add_heading("IV. PHƯƠNG ÁN ĐIỀU PHỐI LINH HOẠT (LIVE PIVOT)", level=2)
         for rule in plan.pivot_rules:
-            doc.add_paragraph(rule, style="List Bullet")
+            _add_rich_runs(doc.add_paragraph(style="List Bullet"), rule)
 
-    # Plot images (explicit caller override or auto-rendered from plotter.py for Teacher Edition)
-    _add_plot_images(doc, resolved_plots)
+    # Plot images on a fresh page so heading is never orphaned
+    if resolved_plots:
+        doc.add_page_break()
+        _add_plot_images(doc, resolved_plots)
 
     # Differentiated 3-tier worksheets (each tier on its own page via page break)
     if has_tiers:
@@ -772,6 +1228,7 @@ def export_docx(
                 items,
                 add_page_break_before=True,
                 for_student=False,
+                source_display=source_display,
             )
     else:
         _add_fallback_worksheet_pages(
@@ -786,9 +1243,9 @@ def export_docx(
     ans_h = doc.add_heading("ĐÁP ÁN DÀNH CHO GIÁO VIÊN", level=1)
     ans_h.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    if plan.answer:
+    if plan.answer and not (has_tiers and _is_meta_placeholder_answer(plan.answer)):
         doc.add_heading("Đáp án trọng tâm chung", level=2)
-        doc.add_paragraph(plan.answer)
+        _add_rich_runs(doc.add_paragraph(), plan.answer)
 
     if has_tiers:
         for tier in TIER_ORDER:
@@ -799,12 +1256,13 @@ def export_docx(
             doc.add_heading(f"Đáp án mức {code} — {label}", level=2)
             for idx, (act, task) in enumerate(items, start=1):
                 p_ans = doc.add_paragraph()
-                p_ans.add_run(f"{idx}. [{act.title}] ").bold = True
-                p_ans.add_run(task.answer)
+                _add_rich_runs(p_ans, f"{idx}. [{act.title}] ", bold=True)
+                _add_rich_runs(p_ans, task.answer)
 
     # Source citations table (mapped from metadata)
     source_ids = _collect_source_chunk_ids(plan)
     if source_ids:
+        citation_pages = _resolve_citation_page_map(plan, lookup)
         doc.add_heading("Danh mục nguồn trích dẫn SGK", level=2)
         src_table = doc.add_table(rows=1, cols=3)
         src_table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -814,7 +1272,7 @@ def export_docx(
             _set_cell_shading(cell, "D9E2F3")
             cell.paragraphs[0].add_run(text).bold = True
         for cid in source_ids:
-            cid_txt, loc_txt, page_txt = _describe_source_chunk(cid, lookup)
+            cid_txt, loc_txt, page_txt = _describe_source_chunk(cid, lookup, citation_pages)
             row_cells = src_table.add_row().cells
             row_cells[0].paragraphs[0].text = cid_txt
             row_cells[1].paragraphs[0].text = loc_txt
@@ -832,6 +1290,19 @@ def export_docx(
 
 def _html_esc(text: str | None) -> str:
     return html.escape(text or "", quote=True).replace("\n", "<br/>")
+
+
+def _html_rich(text: str | None) -> str:
+    parts: list[str] = []
+    for kind, content in _tokenize_rich_math(text):
+        escaped = _html_esc(content)
+        if kind == "sup":
+            parts.append(f"<sup>{escaped}</sup>")
+        elif kind == "sub":
+            parts.append(f"<sub>{escaped}</sub>")
+        else:
+            parts.append(escaped)
+    return "".join(parts)
 
 
 def _resolve_plot_entries(
@@ -865,29 +1336,31 @@ def _build_pdf_tier_section(
     *,
     page_break: bool,
     for_student: bool,
+    source_display: str | None = None,
 ) -> str:
     code, label = TIER_LABELS[tier]
     cls = ' class="pb"' if page_break else ""
+    clean_title = _clean_display_title(plan.title)
     parts: list[str] = [
         f"<div{cls}>",
         f'<h1 class="center">PHIẾU HỌC TẬP — MỨC {_html_esc(code)} ({_html_esc(label.upper())})</h1>',
-        f'<p class="center muted">Bài học: {_html_esc(plan.title)} · {_html_esc(plan.source)}</p>',
+        f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display or _resolve_source_display(plan))}</p>',
     ]
     if for_student:
         parts.append(
             '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
         )
     if plan.shared_core_task:
-        parts.append(f'<p><b>Nhiệm vụ trọng tâm chung:</b> {_html_esc(plan.shared_core_task)}</p>')
+        parts.append(f'<p><b>Nhiệm vụ trọng tâm chung:</b> {_html_rich(plan.shared_core_task)}</p>')
 
     for idx, (activity, task) in enumerate(items, start=1):
-        parts.append(f"<h3>Nhiệm vụ {idx}: {_html_esc(activity.title)}</h3>")
+        parts.append(f"<h3>Nhiệm vụ {idx}: {_html_rich(activity.title)}</h3>")
         if activity.shared_core and activity.shared_core != plan.shared_core_task:
-            parts.append(f'<p><b>Yêu cầu chung của lớp:</b> {_html_esc(activity.shared_core)}</p>')
-        parts.append(f'<p><b>Đề bài:</b> {_html_esc(task.task)}</p>')
+            parts.append(f'<p><b>Yêu cầu chung của lớp:</b> {_html_rich(activity.shared_core)}</p>')
+        parts.append(f'<p><b>Đề bài:</b> {_html_rich(task.task)}</p>')
         if task.hints:
             parts.append("<p><b>Gợi ý thực hiện:</b></p><ul>")
-            parts.extend(f"<li>{_html_esc(hint)}</li>" for hint in task.hints)
+            parts.extend(f"<li>{_html_rich(hint)}</li>" for hint in task.hints)
             parts.append("</ul>")
         if for_student:
             parts.append("<p><b>Phần trình bày bài làm của học sinh:</b></p>")
@@ -896,7 +1369,7 @@ def _build_pdf_tier_section(
                 for _ in range(4)
             )
         elif task.expected_product:
-            parts.append(f'<p><b>Sản phẩm dự kiến:</b> {_html_esc(task.expected_product)}</p>')
+            parts.append(f'<p><b>Sản phẩm dự kiến:</b> {_html_rich(task.expected_product)}</p>')
 
     parts.append("</div>")
     return "\n".join(parts)
@@ -911,6 +1384,9 @@ def _build_pdf_html(
 ) -> str:
     grouped_tiers = _collect_tiered_tasks(plan)
     has_tiers = _has_structured_tiers(grouped_tiers)
+
+    clean_title = _clean_display_title(plan.title)
+    source_display = _resolve_source_display(plan, lookup)
 
     body_parts: list[str] = []
     if not include_answers:
@@ -928,6 +1404,7 @@ def _build_pdf_html(
                         items,
                         page_break=not first,
                         for_student=True,
+                        source_display=source_display,
                     )
                 )
                 first = False
@@ -941,7 +1418,7 @@ def _build_pdf_html(
                     heading = f"PHIẾU HỌC TẬP — PHẦN {idx + 1}"
                 body_parts.append(f"<div{cls}>")
                 body_parts.append(f'<h1 class="center">{_html_esc(heading)}</h1>')
-                body_parts.append(f'<p class="center muted">Bài học: {_html_esc(plan.title)} · {_html_esc(plan.source)}</p>')
+                body_parts.append(f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display)}</p>')
                 body_parts.append(
                     '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
                 )
@@ -957,32 +1434,52 @@ def _build_pdf_html(
         is_warn = plan.review_status == "NEEDS_REVIEW" or bool(plan.warnings)
         banner_cls = "banner warn" if is_warn else "banner ok"
         banner_lines = (
-            list(plan.warnings)
-            or ["Giáo án còn lỗi chặn sau số lượt sửa tối đa; giáo viên cần rà soát kỹ trước khi lên lớp."]
+            _summarize_export_warnings(plan.warnings, plan.review_status)
             if is_warn
             else ["Đã kiểm tra cấu trúc, thời lượng và nguồn trích dẫn từ JSON giáo án chuẩn."]
         )
 
-        body_parts.append(f'<h1 class="center">KẾ HOẠCH BÀI DẠY: {_html_esc(plan.title.upper())}</h1>')
+        body_parts.append(f'<h1 class="center">KẾ HOẠCH BÀI DẠY: {_html_esc(clean_title.upper())}</h1>')
         body_parts.append(
-            f'<p class="center muted">{_html_esc(plan.source)} &nbsp;|&nbsp; Phiên bản v{plan.version}</p>'
+            '<p class="center muted">Môn học: Toán học · Lớp: 10 · Bộ sách: Kết nối tri thức với cuộc sống</p>'
+        )
+        body_parts.append(
+            f'<p class="center muted">{_html_esc(source_display)} &nbsp;|&nbsp; Thời lượng: {plan.profile.duration_min} phút &nbsp;|&nbsp; Phiên bản v{plan.version}</p>'
         )
         body_parts.append(f'<div class="{banner_cls}"><b>TRẠNG THÁI KIỂM CHỨNG: {_html_esc(status_label)}</b><ul>')
         body_parts.extend(f"<li>{_html_esc(line)}</li>" for line in banner_lines)
         body_parts.append("</ul></div>")
 
-        # 1. Profile table
-        body_parts.append("<h2>1. Thông tin lớp học &amp; chuẩn bị</h2>")
+        # I. Objectives (MOET Công văn 5512)
+        body_parts.append("<h2>I. MỤC TIÊU</h2>")
+        body_parts.append("<p><b>1. Về kiến thức:</b></p><ul>")
+        body_parts.extend(f"<li>{_html_rich(obj)}</li>" for obj in plan.objectives)
+        body_parts.append("</ul>")
+        if plan.shared_core_task:
+            body_parts.append(f'<p><b>Nhiệm vụ trọng tâm chung (Shared Core):</b> {_html_rich(plan.shared_core_task)}</p>')
+        body_parts.append("<p><b>2. Về năng lực:</b></p><ul>")
+        body_parts.append(
+            "<li>Năng lực toán học: tư duy và lập luận toán học, mô hình hóa toán học, giải quyết vấn đề và giao tiếp toán học theo mức phân hóa.</li>"
+        )
+        body_parts.append(
+            "<li>Năng lực chung: tự chủ và tự học, giao tiếp và hợp tác nhóm theo nhiệm vụ phiếu học tập.</li>"
+        )
+        body_parts.append("</ul>")
+        body_parts.append(
+            "<p><b>3. Về phẩm chất:</b> Chăm chỉ (tự giác làm bài), trung thực (báo cáo đúng kết quả), trách nhiệm (hợp tác tích cực trong nhóm).</p>"
+        )
+
+        # II. Equipment, materials & class profile
+        body_parts.append("<h2>II. THIẾT BỊ DẠY HỌC, HỌC LIỆU VÀ HỒ SƠ LỚP HỌC</h2>")
+        equipment_txt = ", ".join(plan.profile.effective_equipment) if plan.profile.effective_equipment else "Bảng lớp"
         profile_rows = [
+            ("Đối với Giáo viên", f"KHBD, SGK Toán 10 KNTT, {equipment_txt}, phiếu học tập 3 mức A/B/C."),
+            ("Đối với Học sinh", "SGK Toán 10 KNTT, vở ghi, dụng cụ học tập, máy tính cầm tay."),
             ("Thời lượng tiết học", f"{plan.profile.duration_min} phút (đệm {plan.buffer_min} phút)"),
             ("Sĩ số lớp", f"{plan.profile.class_size} học sinh"),
             (
                 "Phân hóa 3 nhóm",
                 f"A — Hỗ trợ: {plan.profile.support_pct}% | B — Tiêu chuẩn: {plan.profile.standard_pct}% | C — Mở rộng: {plan.profile.extension_pct}%",
-            ),
-            (
-                "Thiết bị dạy học",
-                ", ".join(plan.profile.effective_equipment) if plan.profile.effective_equipment else "Bảng lớp",
             ),
             (
                 "Lỗ hổng kiến thức cần ôn",
@@ -994,42 +1491,44 @@ def _build_pdf_html(
             body_parts.append(f"<tr><th>{_html_esc(k)}</th><td>{_html_esc(v)}</td></tr>")
         body_parts.append("</tbody></table>")
 
-        # 2. Objectives & Shared Core
-        body_parts.append("<h2>2. Mục tiêu bài học &amp; nhiệm vụ trọng tâm</h2><ul>")
-        body_parts.extend(f"<li>{_html_esc(obj)}</li>" for obj in plan.objectives)
-        body_parts.append("</ul>")
-        if plan.shared_core_task:
-            body_parts.append(f'<p><b>Nhiệm vụ trọng tâm chung (Shared Core):</b> {_html_esc(plan.shared_core_task)}</p>')
-
-        # 3. 4-column Progress table
-        body_parts.append("<h2>3. Tiến trình dạy học chi tiết</h2>")
+        # III. 4-column Progress table (5512 4-step cues) on a fresh page with its header
+        body_parts.append('<div class="pb">')
+        body_parts.append("<h2>III. TIẾN TRÌNH DẠY HỌC</h2>")
         body_parts.append(
-            "<table><thead><tr><th>Thời gian</th><th>Hoạt động của Giáo viên</th><th>Hoạt động của Học sinh</th><th>Sản phẩm dự kiến</th></tr></thead><tbody>"
+            "<table><thead><tr><th>Hoạt động &amp; Thời gian</th><th>Hoạt động của Giáo viên (Chuyển giao &amp; Kết luận)</th><th>Hoạt động của Học sinh (Thực hiện &amp; Báo cáo)</th><th>Sản phẩm dự kiến</th></tr></thead><tbody>"
         )
+        total_minutes = 0
         for act in plan.activities:
+            total_minutes += act.minutes
             time_txt = f"{act.phase}\n{act.title}\n({act.minutes} phút)"
             gv_txt = act.teacher_action or act.description
             hs_txt = act.student_action or "Thực hiện nhiệm vụ học tập theo hướng dẫn của giáo viên."
             sp_txt = act.expected_product or "Hoàn thành phiếu học tập và thống nhất kết quả."
             body_parts.append(
-                f"<tr><td><b>{_html_esc(time_txt)}</b></td><td>{_html_esc(gv_txt)}</td><td>{_html_esc(hs_txt)}</td><td>{_html_esc(sp_txt)}</td></tr>"
+                f"<tr><td><b>{_html_rich(time_txt)}</b></td><td>{_html_rich(gv_txt)}</td><td>{_html_rich(hs_txt)}</td><td>{_html_rich(sp_txt)}</td></tr>"
             )
         body_parts.append("</tbody></table>")
+        body_parts.append(
+            f'<p class="muted"><i>Tổng thời lượng hoạt động: {total_minutes} phút + Đệm: {plan.buffer_min} phút / Ngân sách tiết học: {plan.profile.duration_min} phút.</i></p>'
+        )
 
-        # 4. Live Pivot rules
+        # IV. Live Pivot rules
         if plan.pivot_rules:
-            body_parts.append("<h2>4. Phương án điều phối linh hoạt (Live Pivot)</h2><ul>")
-            body_parts.extend(f"<li>{_html_esc(rule)}</li>" for rule in plan.pivot_rules)
+            body_parts.append("<h2>IV. PHƯƠNG ÁN ĐIỀU PHỐI LINH HOẠT (LIVE PIVOT)</h2><ul>")
+            body_parts.extend(f"<li>{_html_rich(rule)}</li>" for rule in plan.pivot_rules)
             body_parts.append("</ul>")
+        body_parts.append("</div>")
 
-        # 5. Embedded plots (Teacher Edition)
+        # Embedded plots on a dedicated page so heading is never orphaned
         if plot_entries:
+            body_parts.append('<div class="pb">')
             body_parts.append("<h2>Hình vẽ / Đồ thị minh họa</h2>")
             for idx, (caption, _) in enumerate(plot_entries, start=1):
                 body_parts.append(
                     f'<p class="center"><img src="plot_{idx}.png" width="380"/></p>'
                     f'<p class="center muted"><i>{_html_esc(caption)}</i></p>'
                 )
+            body_parts.append("</div>")
 
         # Differentiated tier worksheets (each on a fresh page)
         if has_tiers:
@@ -1044,6 +1543,7 @@ def _build_pdf_html(
                         items,
                         page_break=True,
                         for_student=False,
+                        source_display=source_display,
                     )
                 )
         else:
@@ -1055,15 +1555,15 @@ def _build_pdf_html(
                 )
                 body_parts.append('<div class="pb">')
                 body_parts.append(f'<h1 class="center">{_html_esc(heading)}</h1>')
-                body_parts.append(f'<p class="center muted">Bài học: {_html_esc(plan.title)} · {_html_esc(plan.source)}</p>')
+                body_parts.append(f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display)}</p>')
                 body_parts.append(f"<p>{_html_esc(entry)}</p>")
                 body_parts.append("</div>")
 
         # Separate Teacher Answer Key page
         body_parts.append('<div class="pb">')
         body_parts.append('<h1 class="center">ĐÁP ÁN DÀNH CHO GIÁO VIÊN</h1>')
-        if plan.answer:
-            body_parts.append(f"<h2>Đáp án trọng tâm chung</h2><p>{_html_esc(plan.answer)}</p>")
+        if plan.answer and not (has_tiers and _is_meta_placeholder_answer(plan.answer)):
+            body_parts.append(f"<h2>Đáp án trọng tâm chung</h2><p>{_html_rich(plan.answer)}</p>")
         if has_tiers:
             for tier in TIER_ORDER:
                 items = grouped_tiers[tier]
@@ -1073,17 +1573,18 @@ def _build_pdf_html(
                 body_parts.append(f"<h2>Đáp án mức {_html_esc(code)} — {_html_esc(label)}</h2>")
                 for idx, (act, task) in enumerate(items, start=1):
                     body_parts.append(
-                        f"<p><b>{idx}. [{_html_esc(act.title)}]</b> {_html_esc(task.answer)}</p>"
+                        f"<p><b>{idx}. [{_html_rich(act.title)}]</b> {_html_rich(task.answer)}</p>"
                     )
 
         source_ids = _collect_source_chunk_ids(plan)
         if source_ids:
+            citation_pages = _resolve_citation_page_map(plan, lookup)
             body_parts.append("<h2>Danh mục nguồn trích dẫn SGK</h2>")
             body_parts.append(
                 "<table><thead><tr><th>Mã nguồn (chunk_id)</th><th>Vị trí học liệu</th><th>Trang in SGK</th></tr></thead><tbody>"
             )
             for cid in source_ids:
-                cid_txt, loc_txt, page_txt = _describe_source_chunk(cid, lookup)
+                cid_txt, loc_txt, page_txt = _describe_source_chunk(cid, lookup, citation_pages)
                 body_parts.append(
                     f"<tr><td>{_html_esc(cid_txt)}</td><td>{_html_esc(loc_txt)}</td><td>{_html_esc(page_txt)}</td></tr>"
                 )
@@ -1106,8 +1607,8 @@ li { margin: 0 0 3pt 0; }
 .student-line { margin: 6pt 0 8pt 0; }
 .write-line { color: #64748b; margin: 3pt 0; }
 .pb { page-break-before: always; }
-.banner { padding: 7pt 10pt; margin: 8pt 0; border: 1px solid #7ea6d8; background: #edf4fc; }
-.banner.warn { border-color: #d99b26; background: #fff4e5; }
+.banner { padding: 7pt 10pt; margin: 8pt 0; border: 1px solid #cbd5e1; border-left: 3.5pt solid #1f4e79; background: #ffffff; }
+.banner.warn { border-color: #e6c38d; border-left: 3.5pt solid #d99b26; background: #ffffff; }
 table { width: 100%; border-collapse: collapse; margin: 6pt 0 10pt 0; font-size: 9pt; }
 th, td { border: 1px solid #cbd5e1; padding: 5pt 6pt; text-align: left; vertical-align: top; }
 th { border-bottom: 1.5pt solid #1b365d; color: #1b365d; font-weight: bold; }

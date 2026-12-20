@@ -19,6 +19,7 @@ Tóm tắt kiến thức nền có căn cứ trong prerequisite_summary (2–4 g
 nêu khái niệm ngoài phạm vi ở forbidden_concepts nếu xác định được từ học liệu hoặc ghi chú phạm vi, và không biến bài nền thành mục tiêu mới.
 Chỉ dùng mã chunk được cấp.
 Đề xuất số tiết phù hợp (nếu duration_min >= 75, mặc định periods = 2; nếu 30–74, periods = 1 trừ khi bài quá dài).
+Mặc định phân bổ time_allocation theo đủ 4 hoạt động chuẩn Công văn 5512: warmup (Khởi động), theory (Hình thành kiến thức mới), practice (Luyện tập phân hóa 3 tầng), application (Vận dụng & Củng cố/Giao về nhà) — chỉ gộp bớt nếu teacher_request yêu cầu rõ tiết rút gọn.
 Tính ngân sách khả dụng = duration_min - buffer_min trước khi phân bổ time_allocation; mỗi giai đoạn có số phút dương và tổng không vượt quá duration_min - buffer_min.
 Khi chia nhiều tiết, time_allocation vẫn phân bổ trong tổng duration_min đã cấp. Trả về CurriculumSpec.
 """.strip()
