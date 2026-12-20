@@ -31,8 +31,11 @@ from .llm_client import LLMClient, LLMError, LLMSettings
 from .patching import merge_allowed_fields
 from .qa import (
     ABSTAIN_FALLBACK_MESSAGE,
+    _build_history_retrieval_query,
+    _detect_out_of_scope_reason,
     answer_demo_question,
     answer_qa,
+    answer_qa_with_history,
     qa_llm_override,
 )
 from .retrieval import get_default_retriever, retrieve_context
@@ -63,22 +66,6 @@ from .storage import PlanHistory
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 logger = logging.getLogger(__name__)
 
-_OUT_OF_SCOPE_TERMS: tuple[str, ...] = (
-    "dao ham",
-    "tich phan",
-    "nguyen ham",
-    "so phuc",
-    "vecto",
-    "vector",
-    "he thuc luong",
-    "toa do trong mat phang",
-    "duong tron",
-    "elip",
-    "hypebol",
-    "bayes",
-)
-
-
 class CreatePlanRequest(ClassroomProfile):
     """Backwards-compatible plan creation payload supporting all 16 lessons + 6 reviews."""
 
@@ -104,6 +91,17 @@ class ChatEditResponse(BaseModel):
     decision: RouteDecision
     plan: LessonPlan | None = None
     snapshot: VersionSnapshot | None = None
+
+
+class QATurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class QARequest(Question):
+    """Backwards-compatible Q&A payload extending Question with optional multi-turn history."""
+
+    history: list[QATurn] = Field(default_factory=list, max_length=12)
 
 
 def _normalize_ascii(text: str) -> str:
@@ -1030,35 +1028,59 @@ def download_export(
 # ---------------------------------------------------------------------------
 
 
-def _offline_rag_qa(question_text: str, lesson_id: str | None) -> dict[str, Any]:
+def _offline_rag_qa(
+    question_text: str,
+    lesson_id: str | None,
+    history: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     """Grounded offline Q&A using TV1's FAISS retriever with verified citations & abstention."""
-    norm_q = _normalize_ascii(question_text)
-    if any(term in norm_q for term in _OUT_OF_SCOPE_TERMS):
+    turns_used = len(history or [])
+    oos_reason = _detect_out_of_scope_reason(question_text)
+    if oos_reason is not None:
+        abstain_text = f"{ABSTAIN_FALLBACK_MESSAGE} (Lý do: {oos_reason}.)"
         return {
-            "text": ABSTAIN_FALLBACK_MESSAGE,
-            "answer": ABSTAIN_FALLBACK_MESSAGE,
+            "text": abstain_text,
+            "answer": abstain_text,
             "abstained": True,
             "source": None,
             "citations": [],
             "scoped_lesson_id": lesson_id,
+            "history_turns_used": turns_used,
         }
 
-    # Preserve B16 demo exact phrasing when no lesson_id is pinned and query matches B16 parabola
-    demo = answer_demo_question(question_text) if lesson_id in (None, "B16") else None
+    retrieval_query = _build_history_retrieval_query(question_text, history)
+
+    # Preserve B16 demo exact phrasing only for single-turn queries without history
+    demo = (
+        answer_demo_question(question_text)
+        if not history and lesson_id in (None, "B16")
+        else None
+    )
 
     try:
         retriever = get_default_retriever()
         if lesson_id is not None:
-            scoped_ctx = retrieve_context(lesson_id)
+            try:
+                scoped_ctx = retrieve_context(lesson_id)
+            except (KeyError, ValueError):
+                return {
+                    "text": ABSTAIN_FALLBACK_MESSAGE,
+                    "answer": ABSTAIN_FALLBACK_MESSAGE,
+                    "abstained": True,
+                    "source": None,
+                    "citations": [],
+                    "scoped_lesson_id": lesson_id,
+                    "history_turns_used": turns_used,
+                }
             hits = retriever.search_chunks(
-                question_text,
+                retrieval_query,
                 allowed_lesson_ids=scoped_ctx.allowed_lesson_ids,
                 top_k=3,
             )
             if not hits:
                 hits = list(scoped_ctx.current_lesson_chunks[:2])
         else:
-            hits = retriever.search_chunks(question_text, allowed_lesson_ids=None, top_k=3)
+            hits = retriever.search_chunks(retrieval_query, allowed_lesson_ids=None, top_k=3)
     except Exception as exc:
         logger.warning("Offline retriever unavailable in /api/qa: %s", exc)
         hits = []
@@ -1080,6 +1102,7 @@ def _offline_rag_qa(question_text: str, lesson_id: str | None) -> dict[str, Any]
             "source": demo["source"],
             "citations": citations,
             "scoped_lesson_id": lesson_id,
+            "history_turns_used": turns_used,
         }
 
     if not hits:
@@ -1090,6 +1113,7 @@ def _offline_rag_qa(question_text: str, lesson_id: str | None) -> dict[str, Any]
             "source": None,
             "citations": [],
             "scoped_lesson_id": lesson_id,
+            "history_turns_used": turns_used,
         }
 
     top = hits[0]
@@ -1112,16 +1136,26 @@ def _offline_rag_qa(question_text: str, lesson_id: str | None) -> dict[str, Any]
         "source": source_summary,
         "citations": citations,
         "scoped_lesson_id": lesson_id,
+        "history_turns_used": turns_used,
     }
 
 
 @app.post("/api/qa")
-def ask(question: Question, request: Request):
+def ask(question: QARequest, request: Request):
+    history_payload = [{"role": t.role, "content": t.content} for t in question.history]
+    turns_used = len(history_payload)
     client = getattr(request.app.state, "llm_client", None)
     if client is not None:
         try:
             with qa_llm_override(client):
-                result = answer_qa(question.text, lesson_id=question.lesson_id)
+                if history_payload:
+                    result = answer_qa_with_history(
+                        question.text,
+                        history=history_payload,
+                        lesson_id=question.lesson_id,
+                    )
+                else:
+                    result = answer_qa(question.text, lesson_id=question.lesson_id)
             source_summary = None
             if result.citations:
                 first = result.citations[0]
@@ -1134,10 +1168,11 @@ def ask(question: Question, request: Request):
                 "source": source_summary,
                 "citations": [cit.model_dump(mode="json") for cit in result.citations],
                 "scoped_lesson_id": result.scoped_lesson_id,
+                "history_turns_used": turns_used,
             }
         except Exception as exc:
             logger.warning("LLM Q&A failed, falling back to grounded offline retrieval: %s", exc)
-    return _offline_rag_qa(question.text, question.lesson_id)
+    return _offline_rag_qa(question.text, question.lesson_id, history=history_payload)
 
 
 @app.post("/api/route", response_model=RouteDecision)
