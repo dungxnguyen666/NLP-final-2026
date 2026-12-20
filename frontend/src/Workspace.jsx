@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, exportUrl } from "./api";
+import MathText from "./MathText";
 import Parabola from "./Parabola";
 
 const groups = [
@@ -37,11 +38,86 @@ const mathStatusLabels = {
   UNSUPPORTED: "Chưa hỗ trợ tự động",
   ERROR: "Lỗi kiểm toán",
 };
+const mathProblemTypeLabels = {
+  quadratic_vertex: "Đỉnh parabol",
+  quadratic_roots: "Nghiệm tam thức bậc hai",
+  combinatorics: "Hoán vị · Chỉnh hợp · Tổ hợp",
+  binomial_term: "Nhị thức Newton",
+  classical_probability: "Xác suất cổ điển",
+  finite_set: "Tập hợp hữu hạn",
+  sample_stats: "Số đặc trưng mẫu số liệu",
+  linear_inequality_point: "Miền nghiệm BPT bậc nhất",
+  numeric_expression: "Biểu thức số học",
+  unsupported: "Bài tự luận / thực tế",
+};
 const severityLabels = {
   critical: "Chặn",
   major: "Quan trọng",
   minor: "Nhẹ",
 };
+
+const WARNING_CODE_MESSAGES = {
+  TIME_BUDGET_EXCEEDED:
+    "Tổng thời lượng các hoạt động và thời gian đệm đang vượt ngân sách tiết học — bạn có thể rút ngắn một hoạt động.",
+  INSUFFICIENT_BUFFER:
+    "Thời gian đệm dự phòng hơi ít so với thời lượng tiết học — nên cân nhắc chừa vài phút xử lý tình huống.",
+  MATH_VERIFICATION_UNSUPPORTED:
+    "Một số bài tập mở/thực tế chưa thuộc dạng kiểm chứng tự động — giáo viên vui lòng soát nhanh đáp án.",
+  MATH_VERIFICATION_FAILED:
+    "Phát hiện một số phép tính có thể sai đáp số — hãy kiểm tra lại trong tab Kiểm định trước khi dạy.",
+  MATH_VERIFICATION_ERROR:
+    "Không kiểm chứng tự động được một biểu thức toán — giáo viên nên kiểm tra thủ công câu đó.",
+  MATH_TASK_SPEC_MISMATCH:
+    "Đề bài và thông số kiểm chứng toán chưa thật sự khớp — giáo viên vui lòng đối chiếu lại đáp án.",
+  WORKFLOW_PATCH:
+    "Bước tự động tinh chỉnh gặp gián đoạn kết nối API; hệ thống đang giữ bản đã đánh giá tốt nhất để bạn rà soát.",
+  WORKFLOW_REVIEW:
+    "Bước phản biện tự động chưa hoàn tất do gián đoạn API; giáo án đã tạo xong nhưng nên soát lại trước khi lên lớp.",
+  SCOPE_KEYWORD_WARNING:
+    "Có từ khóa có thể vượt nhẹ phạm vi chương trình hiện tại — bạn nên rà lại trong tab Kiểm định.",
+  UNCOVERED_OBJECTIVE:
+    "Một số mục tiêu bài học chưa được phủ đầy đủ trong các hoạt động — nên bổ sung nếu cần.",
+  UNKNOWN_OBJECTIVE_ID:
+    "Liên kết mã mục tiêu bài học có chỗ chưa đồng bộ — vui lòng xem nhanh mục Mục tiêu & Điều phối.",
+  INVALID_CITATION:
+    "Một vài trích dẫn nguồn SGK chưa hợp lệ — hãy kiểm tra lại trong tab Nguồn SGK.",
+};
+
+function summarizeTeacherWarnings(warnings, reviewStatus) {
+  const list = Array.isArray(warnings) ? warnings : [];
+  const grouped = new Map();
+  const extras = [];
+
+  for (const raw of list) {
+    const text = String(raw || "").trim();
+    if (!text) continue;
+    const match = text.match(/^([A-Z][A-Z0-9_]+)\s*:\s*/);
+    if (match) {
+      const code = match[1];
+      if (!grouped.has(code)) {
+        grouped.set(
+          code,
+          WARNING_CODE_MESSAGES[code] ||
+            text.slice(match[0].length).trim() ||
+            text,
+        );
+      }
+      continue;
+    }
+    if (text.toLowerCase().includes("giáo án chưa qua đầy đủ kiểm định")) {
+      continue;
+    }
+    if (!extras.includes(text)) {
+      extras.push(text);
+    }
+  }
+
+  const result = [...grouped.values(), ...extras];
+  if (result.length === 0 && reviewStatus === "NEEDS_REVIEW") {
+    return ["Giáo án đã sẵn sàng nhưng vẫn cần giáo viên soát nhanh trước khi lên lớp."];
+  }
+  return result.slice(0, 4);
+}
 
 function Feedback({ message }) {
   if (!message) return null;
@@ -172,7 +248,7 @@ function Settings({
                   checked={selectedObjectives.includes(obj.text)}
                   onChange={() => toggleObjective(obj.text)}
                 />
-                <span>{obj.text}</span>
+                <span><MathText text={obj.text} /></span>
               </label>
             ))}
           </div>
@@ -294,22 +370,22 @@ function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen
         <span className="step" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
         <span>
           <span className="activity-phase">{activity.phase}</span>
-          <span className="activity-title">{activity.title}</span>
+          <span className="activity-title"><MathText text={activity.title} /></span>
         </span>
         <span className="minutes">{activity.minutes} phút</span>
       </summary>
       <div className="activity-body">
-        <p>{activity.description}</p>
+        <p><MathText text={activity.description} /></p>
         {(activity.teacher_action || activity.student_action || activity.expected_product) && (
           <div className="activity-grid">
             {activity.teacher_action && (
-              <div><strong>Hoạt động GV:</strong> {activity.teacher_action}</div>
+              <div><strong>Hoạt động GV:</strong> <MathText text={activity.teacher_action} /></div>
             )}
             {activity.student_action && (
-              <div><strong>Hoạt động HS:</strong> {activity.student_action}</div>
+              <div><strong>Hoạt động HS:</strong> <MathText text={activity.student_action} /></div>
             )}
             {activity.expected_product && (
-              <div><strong>Sản phẩm dự kiến:</strong> {activity.expected_product}</div>
+              <div><strong>Sản phẩm dự kiến:</strong> <MathText text={activity.expected_product} /></div>
             )}
           </div>
         )}
@@ -484,9 +560,22 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
     return { total: items.length, passCount, failCount };
   }, [snapshot]);
 
-  const auditIssues = useMemo(
-    () => [...(snapshot?.hard_issues || []), ...(snapshot?.review?.issues || [])],
-    [snapshot],
+  const auditIssues = useMemo(() => {
+    const combined = [...(snapshot?.hard_issues || []), ...(snapshot?.review?.issues || [])];
+    const seen = new Set();
+    const unique = [];
+    for (const issue of combined) {
+      const key = `${issue.code || ""}|${issue.activity_id || ""}|${issue.field_path || ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push(issue);
+    }
+    return unique;
+  }, [snapshot]);
+
+  const teacherWarnings = useMemo(
+    () => summarizeTeacherWarnings(plan?.warnings, plan?.review_status),
+    [plan?.warnings, plan?.review_status],
   );
 
   return (
@@ -521,7 +610,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
             </div>
           )}
         </div>
-        <h2 id="preview-title">{plan?.title || "Xem trước giáo án"}</h2>
+        <h2 id="preview-title">{plan?.title ? <MathText text={plan.title} /> : "Xem trước giáo án"}</h2>
         <p>{plan?.source || loadError || "Đang tải giáo án mẫu…"}</p>
         {plan && (
           <div className="preview-meta" id="preview-meta">
@@ -547,12 +636,19 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
             {lineageCount > 1 && <span className="telemetry-chip">Chuỗi: {lineageCount} phiên bản</span>}
           </div>
         )}
-        {plan && (plan.review_status === "NEEDS_REVIEW" || plan.warnings?.length > 0) && (
+        {plan && teacherWarnings.length > 0 && (
           <div className="warning-banner" role="alert">
-            <strong>Cảnh báo rà soát giáo án:</strong>
+            <div className="warning-banner-head">
+              <strong>Lưu ý trước khi lên lớp:</strong>
+              {tab !== "audit" && (
+                <button type="button" className="warning-link" onClick={() => setTab("audit")}>
+                  Xem chi tiết kiểm định →
+                </button>
+              )}
+            </div>
             <ul>
-              {(plan.warnings?.length ? plan.warnings : ["Giáo án ở trạng thái NEEDS_REVIEW, vui lòng rà soát trước khi lên lớp."]).map((w) => (
-                <li key={w}>{w}</li>
+              {teacherWarnings.map((w, idx) => (
+                <li key={idx}>{w}</li>
               ))}
             </ul>
           </div>
@@ -587,19 +683,19 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
           <div className="objectives-panel">
             <h3>Mục tiêu bài học</h3>
             <ul className="learning-content">
-              {plan.objectives.map((item) => <li key={item}>{item}</li>)}
+              {plan.objectives.map((item) => <li key={item}><MathText text={item} /></li>)}
             </ul>
             {plan.shared_core_task && (
               <div className="info-box">
                 <strong>Nhiệm vụ trọng tâm chung (Shared Core)</strong>
-                <p>{plan.shared_core_task}</p>
+                <p><MathText text={plan.shared_core_task} /></p>
               </div>
             )}
             {plan.pivot_rules?.length > 0 && (
               <>
                 <h3>Phương án điều phối linh hoạt (Live Pivot)</h3>
                 <ul className="learning-content">
-                  {plan.pivot_rules.map((rule) => <li key={rule}>{rule}</li>)}
+                  {plan.pivot_rules.map((rule) => <li key={rule}><MathText text={rule} /></li>)}
                 </ul>
               </>
             )}
@@ -616,19 +712,19 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                     <article key={`${activity.id}-${task.tier}-${idx}`} className={`tier-card tier-${task.tier}`}>
                       <header>
                         <span className="tier-badge">Mức {code} — {label}</span>
-                        <small>{activity.title}</small>
+                        <small><MathText text={activity.title} /></small>
                       </header>
-                      <p className="tier-task">{task.task}</p>
+                      <p className="tier-task"><MathText text={task.task} /></p>
                       {task.hints?.length > 0 && (
                         <div className="tier-hints">
                           <strong>Gợi ý:</strong>
                           <ul>
-                            {task.hints.map((hint) => <li key={hint}>{hint}</li>)}
+                            {task.hints.map((hint) => <li key={hint}><MathText text={hint} /></li>)}
                           </ul>
                         </div>
                       )}
                       {task.expected_product && (
-                        <p className="tier-product"><strong>Sản phẩm dự kiến:</strong> {task.expected_product}</p>
+                        <p className="tier-product"><strong>Sản phẩm dự kiến:</strong> <MathText text={task.expected_product} /></p>
                       )}
                     </article>
                   );
@@ -636,20 +732,20 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
               </div>
             ) : (
               <ul className="learning-content">
-                {plan.worksheet.map((item) => <li key={item}>{item}</li>)}
+                {plan.worksheet.map((item) => <li key={item}><MathText text={item} /></li>)}
               </ul>
             )}
 
             <details className="answer">
               <summary>Xem đáp án dành cho giáo viên (ẩn khỏi Phiếu học sinh)</summary>
-              <p>{plan.answer}</p>
+              <p><MathText text={plan.answer} /></p>
               {structuredTiers.length > 0 && (
                 <div className="tier-answers">
                   {structuredTiers.map(({ task }, idx) => {
                     const [code, label] = tierMeta[task.tier] || ["?", task.tier];
                     return (
                       <p key={`ans-${task.tier}-${idx}`}>
-                        <strong>Mức {code} ({label}):</strong> {task.answer}
+                        <strong>Mức {code} ({label}):</strong> <MathText text={task.answer} />
                       </p>
                     );
                   })}
@@ -713,7 +809,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                       {Object.entries(snapshot.review.perspective_notes).map(([roleKey, note]) => (
                         <article key={roleKey} className="audit-card">
                           <strong>{perspectiveLabels[roleKey] || roleKey}</strong>
-                          <p>{note}</p>
+                          <p><MathText text={note} /></p>
                         </article>
                       ))}
                     </div>
@@ -730,10 +826,10 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                             <span className={`math-badge math-${item.status.toLowerCase()}`}>
                               {mathStatusLabels[item.status] || item.status}
                             </span>
-                            <strong>{item.problem_type}</strong>
+                            <strong>{mathProblemTypeLabels[item.problem_type] || item.problem_type}</strong>
                             {item.tier && <small>Mức {tierMeta[item.tier]?.[0] || item.tier}</small>}
                           </div>
-                          {item.reason && <p>{item.reason}</p>}
+                          {item.reason && <p><MathText text={item.reason} /></p>}
                         </li>
                       ))}
                     </ul>
@@ -753,8 +849,8 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                             <strong>{issue.code}</strong>
                             {issue.activity_id && <small>Hoạt động: {issue.activity_id}</small>}
                           </div>
-                          <p>{issue.evidence}</p>
-                          {issue.suggestion && <p className="issue-suggest">Gợi ý: {issue.suggestion}</p>}
+                          <p><MathText text={issue.evidence} /></p>
+                          {issue.suggestion && <p className="issue-suggest">Gợi ý: <MathText text={issue.suggestion} /></p>}
                         </li>
                       ))}
                     </ul>

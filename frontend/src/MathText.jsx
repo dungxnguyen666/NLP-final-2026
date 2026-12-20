@@ -1,0 +1,190 @@
+import katex from "katex";
+
+// Match explicit math delimiters: $$...$$, \[...\], \(...\), $...$ (skipping escaped \$ and currency like $50).
+const MATH_DELIM_RE =
+  /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$)/g;
+
+// Single left-to-right alternation for plain text outside explicit delimiters:
+// 1. Markdown bold (**...**)
+// 2. Bare LaTeX commands without $ (\frac{..}{..}, \sqrt{..}, \mathbb{R}, \Delta, ...)
+// 3. Bare combinatorics (C_5^3, A_n^k, C_{10}^{3}, P_n, P_5)
+// 4. Bare complement (A_bar)
+// 5. Bare powers (x^2, b^2, (x-2)^2, 2^k, n^k)
+// 6. Bare math subscripts (x_0, y_0, Q_1, Q_3, M_e, M_o, S_max, y_min)
+const INLINE_RICH_RE = new RegExp(
+  [
+    String.raw`(?<bold>\*\*([^*\n]+?)\*\*)`,
+    String.raw`(?<bare_latex>\\(?:d|t)?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\\mathbb\{[RNZQ]\}|\\(?:Delta|Omega|forall|exists|infty|pm|neq|leq|geq|le|ge|in|notin|cup|cap|subset|subseteq)(?![A-Za-z]))`,
+    String.raw`(?<comb>(?<![A-Za-z0-9_])(?:[CAP]_(?:\{[^{}]+\}|[A-Za-z0-9]+)\^(?:\{[^{}]+\}|[A-Za-z0-9]+)|P_(?:\{[^{}]+\}|[0-9]+|n))(?![A-Za-z0-9_]))`,
+    String.raw`(?<bar>(?<![A-Za-z0-9_])([A-Za-z])_bar(?![A-Za-z0-9_]))`,
+    String.raw`(?<pow>([A-Za-z0-9)])\^(\{[^{}]+\}|[+-]?[0-9]+|[nk])(?![A-Za-z0-9_]))`,
+    String.raw`(?<sub>(?<![A-Za-z0-9_])([A-Za-z])_(\{[^{}]+\}|0|1|2|3|n|k|i|e|o|min|max|TB)(?![A-Za-z0-9_]))`,
+  ].join("|"),
+  "g",
+);
+
+function normalizeLatexQuirks(expr) {
+  return expr
+    .trim()
+    .replace(/(?<!\\)\bDelta\b/g, "\\Delta")
+    .replace(/(?<!\\)\bOmega\b/g, "\\Omega")
+    .replace(/½/g, "\\frac{1}{2}")
+    .replace(/¼/g, "\\frac{1}{4}")
+    .replace(/¾/g, "\\frac{3}{4}");
+}
+
+function normalizePlainText(text) {
+  return text
+    .replace(/\\n(?![a-z])/g, "\n")
+    .replace(/<=>/g, "⇔")
+    .replace(/=>/g, "⇒")
+    .replace(/<=/g, "≤")
+    .replace(/>=/g, "≥")
+    .replace(/!=/g, "≠");
+}
+
+function stripBraces(value) {
+  return value.startsWith("{") && value.endsWith("}") ? value.slice(1, -1) : value;
+}
+
+function renderLatexHtml(expr, displayMode) {
+  return katex.renderToString(normalizeLatexQuirks(expr), {
+    displayMode,
+    throwOnError: false,
+    strict: "ignore",
+    trust: false,
+  });
+}
+
+function renderPlainRich(segment, keyPrefix, depth = 0) {
+  const normalized = normalizePlainText(segment);
+  const nodes = [];
+  let lastIndex = 0;
+  const re = new RegExp(INLINE_RICH_RE.source, "g");
+  let match;
+  let idx = 0;
+
+  while ((match = re.exec(normalized)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(normalized.slice(lastIndex, match.index));
+    }
+    const groups = match.groups || {};
+    const key = `${keyPrefix}-${idx++}`;
+
+    if (groups.bold !== undefined) {
+      const inner = groups.bold.slice(2, -2);
+      nodes.push(
+        <strong key={key}>
+          {depth < 2 ? renderMathNodes(inner, `${key}-b`, depth + 1) : inner}
+        </strong>,
+      );
+    } else if (groups.bare_latex !== undefined) {
+      nodes.push(
+        <span
+          key={key}
+          className="math-inline"
+          dangerouslySetInnerHTML={{ __html: renderLatexHtml(groups.bare_latex, false) }}
+        />,
+      );
+    } else if (groups.comb !== undefined) {
+      nodes.push(
+        <span
+          key={key}
+          className="math-inline"
+          dangerouslySetInnerHTML={{ __html: renderLatexHtml(groups.comb, false) }}
+        />,
+      );
+    } else if (groups.bar !== undefined) {
+      const letter = groups.bar.slice(0, 1);
+      nodes.push(
+        <span
+          key={key}
+          className="math-inline"
+          dangerouslySetInnerHTML={{ __html: renderLatexHtml(`\\bar{${letter}}`, false) }}
+        />,
+      );
+    } else if (groups.pow !== undefined) {
+      const caretIdx = groups.pow.indexOf("^");
+      const base = groups.pow.slice(0, caretIdx);
+      const exp = stripBraces(groups.pow.slice(caretIdx + 1));
+      nodes.push(
+        <span key={key} className="math-script">
+          {base}
+          <sup>{exp}</sup>
+        </span>,
+      );
+    } else if (groups.sub !== undefined) {
+      const underIdx = groups.sub.indexOf("_");
+      const base = groups.sub.slice(0, underIdx);
+      const sub = stripBraces(groups.sub.slice(underIdx + 1));
+      nodes.push(
+        <span key={key} className="math-script">
+          {base}
+          <sub>{sub}</sub>
+        </span>,
+      );
+    } else {
+      nodes.push(match[0]);
+    }
+
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < normalized.length) {
+    nodes.push(normalized.slice(lastIndex));
+  }
+  return nodes;
+}
+
+function renderMathNodes(raw, keyPrefix, depth = 0) {
+  const nodes = [];
+  let lastIndex = 0;
+  const re = new RegExp(MATH_DELIM_RE.source, "g");
+  let match;
+  let idx = 0;
+
+  while ((match = re.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(...renderPlainRich(raw.slice(lastIndex, match.index), `${keyPrefix}-t-${idx}`, depth));
+    }
+    const token = match[0];
+    let expr = "";
+    let displayMode = false;
+    if (token.startsWith("$$") && token.endsWith("$$")) {
+      expr = token.slice(2, -2);
+      displayMode = true;
+    } else if (token.startsWith("\\[") && token.endsWith("\\]")) {
+      expr = token.slice(2, -2);
+      displayMode = true;
+    } else if (token.startsWith("\\(") && token.endsWith("\\)")) {
+      expr = token.slice(2, -2);
+      displayMode = false;
+    } else if (token.startsWith("$") && token.endsWith("$")) {
+      expr = token.slice(1, -1);
+      displayMode = false;
+    }
+
+    nodes.push(
+      <span
+        key={`${keyPrefix}-m-${idx++}`}
+        className={displayMode ? "math-block" : "math-inline"}
+        dangerouslySetInnerHTML={{ __html: renderLatexHtml(expr, displayMode) }}
+      />,
+    );
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < raw.length) {
+    nodes.push(...renderPlainRich(raw.slice(lastIndex), `${keyPrefix}-end-${idx}`, depth));
+  }
+  return nodes;
+}
+
+export default function MathText({ text, className }) {
+  if (text == null || text === "") return null;
+  const nodes = renderMathNodes(String(text), "mt", 0);
+  if (className) {
+    return <span className={className}>{nodes}</span>;
+  }
+  return <>{nodes}</>;
+}
