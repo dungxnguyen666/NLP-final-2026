@@ -57,7 +57,7 @@ def build_curriculum_spec(
     objectives = list(confirmed_objectives)
     buffer_min = ceil(profile.duration_min / 10)
     payload = {
-        "context": compact_context_payload(context),
+        "context": compact_context_payload(context, max_content_chars=500),
         "profile": profile.model_dump(mode="json"),
         "confirmed_objectives": [objective.model_dump(mode="json") for objective in objectives],
         "duration_min": profile.duration_min,

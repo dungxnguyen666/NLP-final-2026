@@ -149,6 +149,11 @@ def _iter_plan_text_fields(plan: LessonPlan) -> list[tuple[str | None, str, str]
                 fields.append((act_id, f"activities[{i}].tiers[{j}].hints[{k}]", hint))
             fields.append((act_id, f"activities[{i}].tiers[{j}].expected_product", tier.expected_product))
             fields.append((act_id, f"activities[{i}].tiers[{j}].answer", tier.answer))
+    for idx, item in enumerate(plan.exit_ticket):
+        fields.append((None, f"exit_ticket[{idx}].question", item.question))
+        for opt_idx, opt in enumerate(item.options):
+            fields.append((None, f"exit_ticket[{idx}].options[{opt_idx}]", opt))
+        fields.append((None, f"exit_ticket[{idx}].answer", item.answer))
     return fields
 
 
@@ -167,6 +172,8 @@ def _iter_citation_fields(plan: LessonPlan) -> list[tuple[str | None, str, list[
                     list(tier.source_chunk_ids),
                 )
             )
+    for idx, item in enumerate(plan.exit_ticket):
+        fields.append((None, f"exit_ticket[{idx}].source_chunk_ids", list(item.source_chunk_ids)))
     return fields
 
 

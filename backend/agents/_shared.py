@@ -45,7 +45,10 @@ def current_teacher_request() -> str | None:
     return _TEACHER_REQUEST.get()
 
 
-def _compact_chunk(chunk: TextbookChunk) -> dict[str, object]:
+def _compact_chunk(chunk: TextbookChunk, *, max_content_chars: int | None = None) -> dict[str, object]:
+    content = chunk.content_md
+    if max_content_chars is not None and len(content) > max_content_chars:
+        content = content[:max_content_chars].rstrip() + "…"
     return {
         "chunk_id": chunk.chunk_id,
         "lesson_id": chunk.lesson_id,
@@ -53,18 +56,28 @@ def _compact_chunk(chunk: TextbookChunk) -> dict[str, object]:
         "chapter": chunk.chapter,
         "block_type": chunk.block_type,
         "printed_page": chunk.printed_page,
-        "content_md": chunk.content_md,
+        "content_md": content,
     }
 
 
-def compact_context_payload(context: RetrievedContext) -> dict[str, object]:
+def compact_context_payload(
+    context: RetrievedContext,
+    *,
+    max_content_chars: int | None = None,
+) -> dict[str, object]:
     """Serialize scoped RetrievedContext without boilerplate metadata to reduce prompt tokens."""
     scoped = scope_context(context)
     payload: dict[str, object] = {
         "lesson_id": scoped.lesson_id,
         "allowed_lesson_ids": list(scoped.allowed_lesson_ids),
-        "current_lesson_chunks": [_compact_chunk(chunk) for chunk in scoped.current_lesson_chunks],
-        "background_chunks": [_compact_chunk(chunk) for chunk in scoped.background_chunks],
+        "current_lesson_chunks": [
+            _compact_chunk(chunk, max_content_chars=max_content_chars)
+            for chunk in scoped.current_lesson_chunks
+        ],
+        "background_chunks": [
+            _compact_chunk(chunk, max_content_chars=max_content_chars)
+            for chunk in scoped.background_chunks
+        ],
     }
     if scoped.scope_note:
         payload["scope_note"] = scoped.scope_note

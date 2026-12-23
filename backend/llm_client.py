@@ -28,8 +28,9 @@ GROQ_GPT_OSS_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
 GROQ_COMPLETION_LIMITS = {
     "curriculum_spec": 1400,
     "lesson_draft": 4200,
-    "lesson_review": 1800,
+    "lesson_review": 1500,
     "lesson_patch": 2200,
+    "diagnostic_quiz": 1800,
     "request_routing": 500,
 }
 Schema = TypeVar("Schema", bound=BaseModel)
@@ -85,17 +86,22 @@ class LLMSettings(BaseModel):
         if not key or not model:
             raise LLMError("incomplete_configuration")
         try:
+            base_url = value("LLM_BASE_URL", DEFAULT_BASE_URL)
+            url = httpx.URL(base_url)
+            if url.scheme not in ("https", "http") or not url.host or url.userinfo or url.query or url.fragment:
+                raise LLMError("invalid_base_url")
+            is_groq = url.host == "api.groq.com"
+            default_timeout = "45" if is_groq else "20"
+            default_retries = "4" if is_groq else "2"
+            default_retry_wait = "65" if is_groq else str(MAX_BACKOFF_SECONDS)
             settings = cls(
                 model=model,
                 api_key=key,
-                base_url=value("LLM_BASE_URL", DEFAULT_BASE_URL),
-                timeout_seconds=value("LLM_TIMEOUT_SECONDS", "20"),
-                max_retries=value("LLM_MAX_RETRIES", "2"),
-                max_retry_wait_seconds=value("LLM_MAX_RETRY_WAIT_SECONDS", str(MAX_BACKOFF_SECONDS)),
+                base_url=base_url,
+                timeout_seconds=value("LLM_TIMEOUT_SECONDS", default_timeout),
+                max_retries=value("LLM_MAX_RETRIES", default_retries),
+                max_retry_wait_seconds=value("LLM_MAX_RETRY_WAIT_SECONDS", default_retry_wait),
             )
-            url = httpx.URL(settings.base_url)
-            if url.scheme not in ("https", "http") or not url.host or url.userinfo or url.query or url.fragment:
-                raise LLMError("invalid_base_url")
         except (ValidationError, httpx.InvalidURL):
             raise LLMError("invalid_configuration") from None
         return settings
@@ -121,13 +127,38 @@ class _ProviderResponse(BaseModel):
     choices: list[_Choice] = Field(min_length=1)
 
 
+_STRIPPED_SCHEMA_KEYS = frozenset({
+    "title",
+    "description",
+    "default",
+    "additionalProperties",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minItems",
+    "pattern",
+    "format",
+    "discriminator",
+})
+
+
 def _strip_schema_metadata(node: object) -> object:
     if isinstance(node, dict):
+        any_of = node.get("anyOf")
+        if isinstance(any_of, list):
+            if len(any_of) == 2 and {"type": "null"} in any_of:
+                other = next(item for item in any_of if item != {"type": "null"})
+                return _strip_schema_metadata(other)
+            if all(isinstance(item, dict) and set(item.keys()) == {"type"} for item in any_of):
+                return {"type": [item["type"] for item in any_of]}
         cleaned: dict[str, object] = {}
         for key, val in node.items():
             if key == "properties" and isinstance(val, dict):
                 cleaned[key] = {prop: _strip_schema_metadata(sub) for prop, sub in val.items()}
-            elif key in ("title", "description") and isinstance(val, str):
+            elif key in _STRIPPED_SCHEMA_KEYS:
                 continue
             else:
                 cleaned[key] = _strip_schema_metadata(val)
@@ -238,9 +269,11 @@ class LLMClient:
             "messages": list(base_messages),
             "response_format": {"type": "json_object"},
         }
-        if self._http.base_url.host == "api.groq.com" and self.settings.model in GROQ_GPT_OSS_MODELS:
+        is_groq_host = self._http.base_url.host == "api.groq.com"
+        if is_groq_host and self.settings.model in GROQ_GPT_OSS_MODELS:
             request["max_completion_tokens"] = GROQ_COMPLETION_LIMITS.get(operation, 1600)
             request["reasoning_effort"] = "low"
+        groq_completion_cap = request.get("max_completion_tokens")
         started = perf_counter()
         usage: dict[str, int | None] = dict.fromkeys(_Usage.model_fields)
         retries = 0
@@ -298,10 +331,22 @@ class LLMClient:
                     provider_code = _provider_code(response) if status in (400, 429) else None
                     exhausted_quota = status == 429 and provider_code == "insufficient_quota"
                     json_validate_failed = status == 400 and provider_code == "json_validate_failed"
+                    groq_413_stepdown = (
+                        is_groq_host
+                        and status == 413
+                        and isinstance(groq_completion_cap, int)
+                        and groq_completion_cap > 1200
+                    )
                     can_retry = not exhausted_quota and (
-                        json_validate_failed or status in (408, 429) or 500 <= status <= 599
+                        json_validate_failed
+                        or groq_413_stepdown
+                        or status in (408, 429)
+                        or 500 <= status <= 599
                     )
                     retry_after = _retry_after(response) if can_retry else None
+                    if groq_413_stepdown:
+                        groq_completion_cap = max(1200, groq_completion_cap - 1200)
+                        request["max_completion_tokens"] = groq_completion_cap
                     if json_validate_failed:
                         schema_hint = r"json_validate_failed; escape all LaTeX backslashes as \\"
                     if status == 429:
@@ -324,8 +369,13 @@ class LLMClient:
                     raise error
                 if retry_after is not None and retry_after > max_retry_wait:
                     raise error
-                delay = min(MAX_BACKOFF_SECONDS, max_retry_wait, 0.5 * (2 ** attempt))
-                sleep(max(delay, retry_after or 0))
+                if is_groq_host and error.status_code == 413:
+                    base_delay = min(max_retry_wait, 6.0 * (attempt + 1))
+                elif is_groq_host and error.status_code == 429 and retry_after is None:
+                    base_delay = min(max_retry_wait, 5.0 * (attempt + 1))
+                else:
+                    base_delay = min(MAX_BACKOFF_SECONDS, max_retry_wait, 0.5 * (2 ** attempt))
+                sleep(max(base_delay, retry_after or 0))
         finally:
             prompt_tokens = usage["prompt_tokens"] or 0
             completion_tokens = usage["completion_tokens"] or 0
