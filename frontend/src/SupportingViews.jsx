@@ -29,6 +29,16 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
   }, [visible, messages]);
 
   const validHistoryCount = messages.filter((msg) => !msg.isError && (msg.text || msg.answer)).length;
+  const activeScopeId = scopeLessonId || defaultLessonId || "";
+  const activeLesson = syllabus.find((item) => item.lesson_id === activeScopeId) || null;
+  const promptChips = activeLesson
+    ? [
+        [`Tóm tắt trọng tâm (${activeLesson.lesson_id})`, `Tóm tắt ngắn gọn định nghĩa và công thức trọng tâm của bài ${activeLesson.title}.`],
+        [`Lỗi sai thường gặp`, `Học sinh thường mắc những lỗi sai nào khi học bài ${activeLesson.title}?`],
+        [`Ví dụ mức Vận dụng (Bloom)`, `Cho 1 ví dụ ngắn mức Vận dụng (Thang đo Bloom) bám sát bài ${activeLesson.title}.`],
+        [`Ngoài phạm vi`, "Công thức tính đạo hàm của sin(x) là gì?"],
+      ]
+    : defaultQuestions;
 
   function resetConversation() {
     if (asking) return;
@@ -110,7 +120,7 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
         </div>
 
         <div className="suggestions" aria-label="Câu hỏi gợi ý">
-          {defaultQuestions.map(([label, text]) => (
+          {promptChips.map(([label, text]) => (
             <button key={label} type="button" disabled={asking} onClick={() => ask(text)}>{label}</button>
           ))}
         </div>
