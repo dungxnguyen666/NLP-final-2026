@@ -8,6 +8,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
+from .bloom import normalize_bloom_level
+
 SCHEMA_VERSION = "4.0.0"
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -27,6 +29,7 @@ BlockType = Literal[
 TrackType = Literal["algebra", "statistics", "probability"]
 ObjectiveStatus = Literal["draft", "reviewed", "confirmed"]
 TierName = Literal["support", "standard", "extension"]
+BloomLevel = Literal["remember", "understand", "apply", "analyze", "evaluate", "create"]
 Severity = Literal["critical", "major", "minor"]
 IssueSource = Literal["validator", "math_verifier", "critic"]
 VerificationStatus = Literal["PASS", "FAIL", "UNSUPPORTED", "ERROR"]
@@ -375,12 +378,74 @@ class ClassroomProfile(BaseModel):
 
 class TierTask(BaseModel):
     tier: TierName
+    bloom_level: BloomLevel | None = None
     task: NonEmptyText
     hints: list[str] = Field(default_factory=list)
     expected_product: str = ""
     answer: NonEmptyText
     source_chunk_ids: list[Identifier] = Field(default_factory=list)
     verification: MathVerificationSpec | None = None
+
+    @field_validator("bloom_level", mode="before")
+    @classmethod
+    def _normalize_bloom(cls, value: Any) -> Any:
+        return normalize_bloom_level(value)
+
+
+class BloomAssessmentItem(BaseModel):
+    """Single Bloom-tagged diagnostic pre-check or exit-ticket question (0 PII)."""
+
+    id: Identifier
+    bloom_level: BloomLevel = "understand"
+    question: NonEmptyText
+    options: list[NonEmptyText] = Field(default_factory=list)
+    answer: NonEmptyText
+    misconception_target: str = ""
+    source_chunk_ids: list[Identifier] = Field(default_factory=list)
+
+    @field_validator("bloom_level", mode="before")
+    @classmethod
+    def _normalize_bloom(cls, value: Any) -> Any:
+        normalized = normalize_bloom_level(value)
+        return "understand" if normalized is None else normalized
+
+
+class DiagnosticQuiz(BaseModel):
+    """Quick 5-minute class pre-check generated from prerequisites and misconceptions."""
+
+    lesson_id: Identifier
+    lesson_title: NonEmptyText
+    duration_min: int = Field(default=5, ge=3, le=15)
+    questions: list[BloomAssessmentItem] = Field(default_factory=list)
+    source_mode: Literal["llm", "deterministic"] = "deterministic"
+
+
+class DiagnosticCalibrationRequest(BaseModel):
+    """Aggregated zero-PII class counts used to auto-compute tier ratios and gaps."""
+
+    lesson_id: Identifier
+    low_count: int = Field(ge=0, le=100)
+    mid_count: int = Field(ge=0, le=100)
+    high_count: int = Field(ge=0, le=100)
+    missed_misconceptions: list[str] = Field(default_factory=list)
+    missed_question_labels: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_total_count(self) -> DiagnosticCalibrationRequest:
+        total = self.low_count + self.mid_count + self.high_count
+        if total < 1 or total > 100:
+            raise ValueError("Tổng số học sinh phải nằm trong khoảng từ 1 đến 100.")
+        return self
+
+
+class DiagnosticCalibrationResult(BaseModel):
+    class_size: int
+    support_pct: int
+    standard_pct: int
+    extension_pct: int
+    suggested_learning_gaps: list[str] = Field(default_factory=list)
+    learning_gap_text: str = ""
+    bloom_readiness_summary: str = ""
 
 
 class Activity(BaseModel):
@@ -434,6 +499,7 @@ class LessonPlan(BaseModel):
     buffer_min: int = Field(default=0, ge=0)
     shared_core_task: str | None = None
     pivot_rules: list[str] = Field(default_factory=list)
+    exit_ticket: list[BloomAssessmentItem] = Field(default_factory=list)
     source_chunk_ids: list[Identifier] = Field(default_factory=list)
     review_status: ReviewStatus = "DRAFT"
     warnings: list[str] = Field(default_factory=list)
