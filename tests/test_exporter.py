@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 
 import matplotlib
@@ -50,6 +51,13 @@ def _extract_docx_all_text(raw_docx: bytes) -> tuple[Document, str, str]:
     return doc, "\n".join(parts), raw_xml
 
 
+WORKSHEET_TITLES = (
+    "PHIẾU HỌC TẬP SỐ 1 – MỨC A (HỖ TRỢ)",
+    "PHIẾU HỌC TẬP SỐ 2 – MỨC B (TIÊU CHUẨN)",
+    "PHIẾU HỌC TẬP SỐ 3 – MỨC C (MỞ RỘNG)",
+)
+
+
 def _make_sample_png_bytes() -> bytes:
     fig, ax = plt.subplots(figsize=(3, 2))
     ax.plot([0, 1, 2, 3, 4], [3, 0, -1, 0, 3])
@@ -67,28 +75,33 @@ def test_teacher_docx_contains_full_structure_page_breaks_answers_and_citations(
 
     doc, text, raw_xml = _extract_docx_all_text(raw)
 
-    # Cover, profile, objectives, shared core
-    assert "KẾ HOẠCH BÀI DẠY: HÀM SỐ BẬC HAI" in text
+    # Letterhead, title, profile, objectives, shared core
+    for line in ("TRƯỜNG THPT", "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", "KẾ HOẠCH BÀI DẠY", "BÀI 16: HÀM SỐ BẬC HAI"):
+        assert line in text
+    assert "CHƯƠNG VI. HÀM SỐ, ĐỒ THỊ VÀ ỨNG DỤNG" in text
+    assert "Thời gian thực hiện: 01 tiết (45 phút)" in text
     assert "40 học sinh" in text
     assert "Hỗ trợ: 30%" in text
     assert shown(plan.objectives[0]) in text
     assert shown(plan.shared_core_task) in text
 
-    # Progress table (4 columns) + teacher/student/product content
-    assert any(len(table.columns) == 4 for table in doc.tables)
-    assert shown(plan.activities[0].teacher_action) in text
-    assert shown(plan.activities[2].student_action) in text
+    # Every activity has parts a) - d) and the four 5512 steps; no instruction is lost
+    for label in ("a) Mục tiêu:", "b) Nội dung:", "c) Sản phẩm:", "d) Tổ chức thực hiện:"):
+        assert text.count(label) == len(plan.activities)
+    for step in ("Chuyển giao", "Thực hiện", "Báo cáo, thảo luận", "Kết luận, nhận định"):
+        assert text.count(f"- {step}: ") == len(plan.activities)
+    assert "1. Hoạt động 1: Mở đầu (Khởi động) – 5 phút" in text
+    assert shown(plan.activities[0].teacher_action)[1:] in text
+    assert shown(plan.activities[2].student_action)[1:] in text
     assert shown(plan.activities[3].expected_product) in text
 
     # Live Pivot rules
     assert shown(plan.pivot_rules[0]) in text
 
-    # 3 differentiated worksheet pages separated by page breaks
-    assert "PHIẾU HỌC TẬP — MỨC A (HỖ TRỢ)" in text
-    assert "PHIẾU HỌC TẬP — MỨC B (TIÊU CHUẨN)" in text
-    assert "PHIẾU HỌC TẬP — MỨC C (MỞ RỘNG)" in text
-    # At least 4 page breaks: 3 worksheets + 1 separate answer key page
-    assert raw_xml.count('w:type="page"') >= 4
+    # 3 differentiated worksheets, then the answer key on its own page
+    for title in WORKSHEET_TITLES:
+        assert title in text
+    assert raw_xml.count("w:pageBreakBefore") == 1
 
     # Separate Teacher Answer Key includes plan.answer AND every tier.answer
     assert "ĐÁP ÁN DÀNH CHO GIÁO VIÊN" in text
@@ -113,10 +126,9 @@ def test_student_docx_strictly_prevents_any_answer_or_teacher_note_leakage():
     lower_xml = raw_xml.lower()
 
     # All 3 tiers tasks and hints ARE present with page breaks between worksheets
-    assert "PHIẾU HỌC TẬP — MỨC A (HỖ TRỢ)" in text
-    assert "PHIẾU HỌC TẬP — MỨC B (TIÊU CHUẨN)" in text
-    assert "PHIẾU HỌC TẬP — MỨC C (MỞ RỘNG)" in text
-    assert raw_xml.count('w:type="page"') >= 2
+    for title in WORKSHEET_TITLES:
+        assert title in text
+    assert raw_xml.count("w:pageBreakBefore") == 2
 
     practice = next(act for act in plan.activities if act.id == "practice")
     for tier_task in practice.tiers:
@@ -135,7 +147,7 @@ def test_student_docx_strictly_prevents_any_answer_or_teacher_note_leakage():
     assert "expected_roots" not in lower_xml
     assert "expected_x" not in lower_xml
     assert "live pivot" not in lower_text
-    assert "bảng tiến trình" not in lower_text
+    assert "tiến trình dạy học" not in lower_text
     assert plan.pivot_rules[0] not in text
 
 
@@ -251,7 +263,7 @@ def test_teacher_pdf_renders_vietnamese_structure_plots_and_answers():
         doc.close()
 
     norm_text = " ".join(text.split())
-    assert "KẾ HOẠCH BÀI DẠY: HÀM SỐ BẬC HAI" in norm_text
+    assert "KẾ HOẠCH BÀI DẠY" in norm_text and "BÀI 16: HÀM SỐ BẬC HAI" in norm_text
     assert "ĐÁP ÁN DÀNH CHO GIÁO VIÊN" in norm_text
     assert shown(" ".join(plan.objectives[0].split())) in norm_text
     assert shown(" ".join(plan.answer.split())) in norm_text
@@ -277,9 +289,8 @@ def test_student_pdf_strictly_prevents_answer_and_plot_leakage():
 
     norm_text = " ".join(text.split())
     lower_text = norm_text.lower()
-    assert "PHIẾU HỌC TẬP — MỨC A (HỖ TRỢ)" in norm_text
-    assert "PHIẾU HỌC TẬP — MỨC B (TIÊU CHUẨN)" in norm_text
-    assert "PHIẾU HỌC TẬP — MỨC C (MỞ RỘNG)" in norm_text
+    for title in WORKSHEET_TITLES:
+        assert title in norm_text
     assert is_hidden(" ".join(plan.answer.split()), norm_text)
     assert "đáp án" not in lower_text
     assert "live pivot" not in lower_text
@@ -298,7 +309,7 @@ def test_pdf_export_handles_math_angle_brackets_safely():
     raw_pdf = exporter.export_plan(plan, fmt="pdf", include_answers=True)
     doc = pymupdf.open(stream=raw_pdf, filetype="pdf")
     try:
-        text = "\n".join(page.get_text() for page in doc)
+        text = " ".join("\n".join(page.get_text() for page in doc).split())
     finally:
         doc.close()
 
@@ -505,6 +516,10 @@ def test_resolve_citation_page_map_handles_empty_lesson_id():
     assert f"Trang {sample_chunk.printed_page}" in md_out
 
 
+def _squash(text: str) -> str:
+    return "".join(text.split())
+
+
 def test_week4_smoke_all_22_lessons_export_md_docx_pdf_teacher_and_student():
     """Smoke-test all 22 syllabus entries (16 core + 6 reviews) across MD/DOCX/PDF x Teacher/Student = 132 exports."""
     from fastapi.testclient import TestClient
@@ -600,9 +615,10 @@ def test_week4_smoke_all_22_lessons_export_md_docx_pdf_teacher_and_student():
                         if fmt == "md"
                         else " ".join("".join(v for _, v in exporter._tokenize_rich_math(norm_answer)).split())
                     )
-                    assert expected_ans in t_norm, f"Missing answer in teacher {fmt} for {lesson_id}"
+                    # Without spaces, because each font breaks lines in different places, e.g. inside "-b/(2a)".
+                    assert _squash(expected_ans) in _squash(t_norm), f"Missing answer in teacher {fmt} for {lesson_id}"
                     assert is_hidden(norm_answer, s_norm), f"Answer leaked in student {fmt} for {lesson_id}"
-                    assert expected_ans not in s_norm, f"Formatted answer leaked in student {fmt} for {lesson_id}"
+                    assert _squash(expected_ans) not in _squash(s_norm), f"Formatted answer leaked in student {fmt} for {lesson_id}"
                 for cid, page in expected_pages.items():
                     assert cid in t_norm and f"Trang {page}" in t_norm, (
                         f"Citation mismatch ({cid} Trang {page}) in teacher {fmt} for {lesson_id}"
@@ -612,7 +628,7 @@ def test_week4_smoke_all_22_lessons_export_md_docx_pdf_teacher_and_student():
                 assert "đáp án" not in s_lower, f"'đáp án' leaked in student {fmt} for {lesson_id}"
                 assert "live pivot" not in s_lower, f"'live pivot' leaked in student {fmt} for {lesson_id}"
                 for t_ans in tier_answers:
-                    assert t_ans not in s_norm, f"Tier answer leaked in student {fmt} for {lesson_id}"
+                    assert _squash(t_ans) not in _squash(s_norm), f"Tier answer leaked in student {fmt} for {lesson_id}"
 
     assert export_count == 132
 
@@ -728,7 +744,7 @@ def test_docx_and_pdf_format_latex_math_cleanly_while_markdown_preserves_raw_lat
     assert isinstance(pdf_bytes, bytes)
     pdf_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
-        pdf_text = "\n".join(page.get_text() for page in pdf_doc)
+        pdf_text = " ".join("\n".join(page.get_text() for page in pdf_doc).split())
     finally:
         pdf_doc.close()
     for bad in (r"\frac", r"\ge", r"\forall", r"\mathbb", "$"):
@@ -799,3 +815,117 @@ def test_unwrapped_math_is_typeset_instead_of_showing_latex_code():
     text = "".join(content for _, content in segments)
     assert "∃ x ∈ ℤ, ¬(x" in text and "\\" not in text and "^" not in text
     assert [content for kind, content in segments if kind == "sup"] == ["2", "10", "n"]
+
+
+@pytest.mark.parametrize("count", [25, 44, 60, 130])
+def test_long_worksheet_continues_on_the_next_page_without_losing_questions(count):
+    """MuPDF drops or endlessly repeats table rows that cross a page, so the exporter splits tables itself."""
+    plan = _load_v4_plan()
+    practice = plan.activities[2]
+    questions = "\n".join(f"Câu {i}: Tính giá trị của y = x^2 - {i}x + 3 tại x = {i} rồi so sánh với giá trị nhỏ nhất." for i in range(1, count + 1))
+    support = practice.tiers[0].model_copy(update={"task": questions})
+    practice = practice.model_copy(update={"tiers": [support, *practice.tiers[1:]]})
+    plan = plan.model_copy(update={"activities": [*plan.activities[:2], practice, *plan.activities[3:]]})
+
+    with pymupdf.open(stream=exporter.export_pdf(plan, include_answers=False), filetype="pdf") as doc:
+        text = "\n".join(page.get_text() for page in doc)
+    for i in range(1, count + 1):
+        assert text.count(f"Câu {i}:") == 1
+    for title in WORKSHEET_TITLES:
+        assert text.count(title) == 1
+
+
+@pytest.mark.parametrize("count", [30, 70, 120])
+def test_long_table_repeats_its_header_and_keeps_every_row(count):
+    row = ("Mục {0}", "Nội dung của mục {0} viết đủ dài để chiếm hai dòng trong một ô hẹp của bảng này.")
+    table = exporter._Table(("Mã", "Nội dung"), tuple(tuple(cell.format(i) for cell in row) for i in range(1, count + 1)), (30, 70))
+    blocks = [exporter._heading("I. BẢNG DÀI"), exporter._text("Lời dẫn."), table, exporter._text("Hết bảng.")]
+    with pymupdf.open(stream=exporter._render_pdf(blocks), filetype="pdf") as doc:
+        pages = [page.get_text() for page in doc]
+    text = "\n".join(pages)
+    assert re.findall(r"Mục\s(\d+)\n", text) == [str(i) for i in range(1, count + 1)]
+    assert "Hết bảng." in text
+    assert text.count("Nội dung\n") == sum(bool(re.search(r"Mục\s", page)) for page in pages)
+
+
+def test_pdf_reports_a_table_cell_taller_than_a_page_instead_of_running_forever():
+    plan = _load_v4_plan().model_copy(update={"objectives": ["Rất dài " * 2500]})
+    with pytest.raises(ValueError, match="dài hơn một trang"):
+        exporter.export_pdf(plan, include_answers=True)
+
+
+def test_pdf_never_leaves_a_heading_alone_at_the_bottom_of_a_page():
+    base = _load_v4_plan()
+    for extra in range(0, 12, 2):
+        plan = base.model_copy(update={"pivot_rules": base.pivot_rules + ["Nếu lớp chậm: rút ngắn phần luyện tập."] * extra})
+        with pymupdf.open(stream=exporter.export_pdf(plan, include_answers=True), filetype="pdf") as doc:
+            last_lines = [page.get_text().strip().splitlines()[-1] for page in list(doc)[:-1]]
+        for line in last_lines:
+            assert not re.match(r"(?:[IVX]+\. [A-ZĐ]|\d\. (?:Hoạt động|Về|Đáp án|Ma trận|Rubric|Danh mục)|d\) Tổ chức)", line), line
+
+
+def test_pdf_text_can_be_copied_and_searched_with_normal_spaces():
+    plan = _load_v4_plan()
+    with pymupdf.open(stream=exporter.export_pdf(plan, include_answers=True), filetype="pdf") as doc:
+        text = "\n".join(page.get_text() for page in doc)
+    assert "Toán 10 · Kết nối tri thức" in " ".join(text.split())
+    assert not set(text) & set("\u00a0\u00ad\ua78f")
+    assert "III. TIẾN TRÌNH DẠY HỌC" in text
+
+
+@pytest.mark.parametrize(
+    ("teacher_action", "expected"),
+    [
+        (
+            "Phát phiếu cho 7 nhóm. Đi quanh lớp hỗ trợ nhóm A. Mời đại diện 2 nhóm trình bày. Chốt công thức đỉnh.",
+            ["GV phát phiếu cho 7 nhóm.", "GV đi quanh lớp hỗ trợ nhóm A.", "GV mời đại diện 2 nhóm trình bày.", "GV chốt công thức đỉnh."],
+        ),
+        # A step never goes backwards: the explanation comes before the questions, so it stays in "Chuyển giao".
+        (
+            "Viết công thức. Giải thích từng kí hiệu. Gọi 1 học sinh làm ví dụ.",
+            ["GV viết công thức. Giải thích từng kí hiệu.", None, "GV gọi 1 học sinh làm ví dụ.", None],
+        ),
+    ],
+)
+def test_teacher_instructions_are_shared_among_the_four_steps_without_rewording(teacher_action, expected):
+    activity = _load_v4_plan().activities[0].model_copy(update={"teacher_action": teacher_action, "student_action": "Lắng nghe."})
+    steps = dict(exporter._teaching_steps(activity))
+    assert list(steps) == ["Chuyển giao", "Thực hiện", "Báo cáo, thảo luận", "Kết luận, nhận định"]
+    for text, wanted in zip(steps.values(), expected):
+        assert wanted is None or wanted in text
+    joined = " ".join(steps.values()).lower()
+    for sentence in teacher_action.rstrip(".").split(". "):
+        assert sentence.lower() in joined
+
+
+@pytest.mark.parametrize(
+    ("latex", "expected"),
+    [
+        (r"$x=\frac{3\pm\sqrt{5}}{2}$", "x=(3±√5)/2"),
+        (r"$\delta_a=\dfrac{\Delta_a}{|a|}$", "δa=Δa/|a|"),
+        (r"$-3\in\mathbb Z$, $\bar a = 5$", "-3 ∈ ℤ, a\u0304 = 5"),
+        (r"$P\Rightarrow Q$ và P => Q", "P ⇒ Q và P ⇒ Q"),
+        (r"Câu 1: $a\pm d$.\nCâu 2: $30^\circ$, x \neq 2", "Câu 1: a±d.\nCâu 2: 30°, x ≠ 2"),
+        (r"$\overline{abc}$", "a\u0305b\u0305c\u0305"),
+    ],
+)
+def test_latex_found_in_generated_plans_is_typeset(latex, expected):
+    assert "".join(value for _, value in exporter._tokenize_rich_math(latex)) == expected
+
+
+def test_docx_survives_control_characters_from_badly_escaped_json():
+    plan = _load_v4_plan().model_copy(update={"answer": "Đỉnh $I\big(-\frac{b}{2a}; 1\big)$\x00 xong."})
+    _, text, _ = _extract_docx_all_text(exporter.export_docx(plan, include_answers=True))
+    assert "Đỉnh I(-b/2a; 1) xong." in " ".join(text.split())
+
+
+def test_reviewer_notes_in_english_are_counted_instead_of_printed():
+    plan = _load_v4_plan().model_copy(
+        update={
+            "review_status": "NEEDS_REVIEW",
+            "warnings": ["BLOOM_LEVEL_MISMATCH: Support tier is labeled 'understand'.", "TIME_MISMATCH: Practice phase is too long."],
+        }
+    )
+    _, text, _ = _extract_docx_all_text(exporter.export_docx(plan, include_answers=True))
+    assert "còn 2 góp ý chưa xử lý" in text
+    assert "Support tier" not in text
