@@ -598,6 +598,66 @@ def compute_qa_metrics(
     }
 
 
+def summarize_pilot_diagnostics(
+    runs: Sequence[BaselineRunResult],
+    per_baseline_summary: Mapping[str, Mapping[str, Any]],
+    qa_summary: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Summarize recurring hard/math/critic issue codes and Week 3 prompt-lock readiness gates."""
+    overall_counts: dict[str, int] = defaultdict(int)
+    by_baseline_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    by_lesson_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    sample_evidence: dict[str, str] = {}
+    sample_suggestion: dict[str, str] = {}
+
+    for r in runs:
+        all_issues = [*r.final_hard_issues, *(r.final_review.issues if r.final_review else [])]
+        for iss in all_issues:
+            code = str(iss.code)
+            overall_counts[code] += 1
+            by_baseline_counts[r.baseline][code] += 1
+            by_lesson_counts[r.lesson_id][code] += 1
+            if code not in sample_evidence:
+                sample_evidence[code] = iss.evidence
+                sample_suggestion[code] = iss.suggestion
+
+    top_failure_modes = [
+        {
+            "code": code,
+            "count": count,
+            "sample_evidence": sample_evidence.get(code, ""),
+            "sample_suggestion": sample_suggestion.get(code, ""),
+        }
+        for code, count in sorted(overall_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+
+    tech_errors_total = sum(1 for r in runs if r.status == "FAILED" or r.technical_error is not None)
+    b5_metrics = per_baseline_summary.get("B5")
+    b4_metrics = per_baseline_summary.get("B4")
+    b5_leak = b5_metrics["rag"]["scope_leakage_run_rate"] if b5_metrics else None
+    b5_hard = b5_metrics["hard"]["constraint_pass_rate"] if b5_metrics else None
+    b4_hard = b4_metrics["hard"]["constraint_pass_rate"] if b4_metrics else None
+    dataset_hashes = {r.dataset_hash for r in runs if r.dataset_hash}
+
+    gates = {
+        "zero_technical_errors": tech_errors_total == 0,
+        "zero_b5_scope_leak": (b5_leak == 0.0) if b5_leak is not None else None,
+        "b5_hard_pass_gte_b4": (
+            (b5_hard >= b4_hard) if (b5_hard is not None and b4_hard is not None) else None
+        ),
+        "dataset_hash_consistent": len(dataset_hashes) <= 1,
+        "qa_abstention_checked": bool(qa_summary.get("n_qa", 0) > 0),
+    }
+
+    return {
+        "issue_code_counts": dict(sorted(overall_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "by_baseline_issue_counts": {b: dict(cnts) for b, cnts in sorted(by_baseline_counts.items())},
+        "by_lesson_issue_counts": {lid: dict(cnts) for lid, cnts in sorted(by_lesson_counts.items())},
+        "top_failure_modes": top_failure_modes,
+        "prompt_lock_gates": gates,
+    }
+
+
 def analyze_all(
     runs: Sequence[BaselineRunResult],
     *,
@@ -639,6 +699,7 @@ def analyze_all(
     )
     qa_summary = compute_qa_metrics(qa_runs, qa_judgments)
     agreement = compute_agreement_metrics(human_annotations_a, human_annotations_b)
+    pilot_diagnostics = summarize_pilot_diagnostics(runs, per_baseline_summary, qa_summary)
 
     limitations: list[str] = []
     if manifest:
@@ -663,6 +724,7 @@ def analyze_all(
         "by_baseline": per_baseline_summary,
         "qa": qa_summary,
         "agreement": agreement,
+        "pilot_diagnostics": pilot_diagnostics,
         "pricing_snapshot": dict(pricing_snapshot),
         "limitations": limitations,
     }
@@ -732,7 +794,31 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         f"- Cohen's kappa (nhãn nhị phân): **{_fmt(ag.get('binary_cohens_kappa'))}**",
         f"- Spearman rho (tổng điểm): **{_fmt(ag.get('total_score_spearman_rho'))}**",
         "",
-        "## 4. Giới hạn & Ghi chú tái lập",
+        "## 4. Chẩn đoán lỗi Pilot & Cổng khóa Prompt (Tuần 3)",
+        "",
+    ])
+    diag = summary.get("pilot_diagnostics") or {}
+    gates = diag.get("prompt_lock_gates") or {}
+    for gate_name, gate_val in gates.items():
+        badge = "PASS" if gate_val is True else ("FAIL" if gate_val is False else "N/A")
+        lines.append(f"- `{gate_name}`: **{badge}**")
+    top_modes = diag.get("top_failure_modes") or []
+    if top_modes:
+        lines.extend([
+            "",
+            "| Mã lỗi | Số lần | Bằng chứng mẫu | Gợi ý tinh chỉnh |",
+            "|---|---:|---|---|",
+        ])
+        for mode in top_modes[:8]:
+            ev = str(mode.get("sample_evidence", "")).replace("|", "/")[:110]
+            sug = str(mode.get("sample_suggestion", "")).replace("|", "/")[:110]
+            lines.append(f"| `{mode['code']}` | {mode['count']} | {ev} | {sug} |")
+    else:
+        lines.append("- Không ghi nhận lỗi hard/critic nào trong đợt chạy.")
+
+    lines.extend([
+        "",
+        "## 5. Giới hạn & Ghi chú tái lập",
         "",
     ])
     lims = summary.get("limitations") or ["Không có ghi chú giới hạn bổ sung."]

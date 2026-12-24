@@ -155,6 +155,11 @@ textarea { resize: vertical; min-height: 58px; }
 .warning-banner {
   margin-top: 12px; padding: 10px 13px; border-radius: 10px; border: 1px solid #f0cfa0; background: #fff8eb; color: #7d4309; font-size: 12px;
 }
+.warning-banner-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.warning-link {
+  padding: 2px 9px; border-radius: 999px; border: 1px solid #e6bc7c; background: #fff3da; color: #7d4309; font-size: 11px; font-weight: 700; cursor: pointer;
+}
+.warning-link:hover { background: #fbe6be; }
 .warning-banner ul { margin: 5px 0 0; padding-left: 18px; }
 
 .preview-nav { display: flex; flex-wrap: wrap; gap: 18px; padding: 0 23px; border-bottom: 1px solid var(--border); }
@@ -235,6 +240,7 @@ textarea { resize: vertical; min-height: 58px; }
 .qa-scope-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
 .qa-scope-bar label { margin: 0; white-space: nowrap; }
 .qa-scope-bar select { flex: 1 1 260px; }
+.qa-context-badge { padding: 4px 10px; border-radius: 999px; background: #eef4eb; color: #244734; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .suggestions { display: flex; flex-wrap: wrap; gap: 8px; }
 .messages { min-height: 140px; max-height: 460px; overflow: auto; display: flex; flex-direction: column; gap: 10px; padding: 14px 0; }
 .message { width: fit-content; max-width: 88%; padding: 11px 13px; border-radius: 12px; background: #eef4eb; line-height: 1.55; font-size: 14px; overflow-wrap: anywhere; }
@@ -242,6 +248,13 @@ textarea { resize: vertical; min-height: 58px; }
 .message.abstained { background: #fff6e8; border: 1px solid #efd2a6; color: #6e3d0a; }
 .abstain-tag { display: inline-block; margin-bottom: 5px; padding: 2px 7px; border-radius: 5px; background: #f7dfc0; font-size: 11px; font-weight: 700; }
 .message-text { white-space: pre-line; }
+.math-inline { display: inline; }
+.math-block { display: block; margin: 8px 0; overflow-x: auto; }
+.math-script sup, .math-script sub { font-size: 0.72em; line-height: 0; position: relative; vertical-align: baseline; }
+.math-script sup { top: -0.45em; }
+.math-script sub { bottom: -0.22em; }
+.katex { font-size: 1.02em; }
+.source-text-box .katex { font-size: 1.04em; }
 .citation-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .message small { display: block; margin-top: 6px; color: #465f4c; font-size: 11px; }
 .question-form { display: flex; gap: 8px; }

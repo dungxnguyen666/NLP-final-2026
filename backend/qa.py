@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+import re
+import unicodedata
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from threading import RLock
-from unicodedata import normalize
 
 from . import llm_client
 from .graph import LESSON_SOURCE
@@ -72,14 +73,104 @@ def _resolve_llm_client() -> StructuredLLMClient:
     )
 
 
+_OUT_OF_SCOPE_PATTERNS: tuple[tuple[str, str], ...] = (
+    # Geometry Chapter III (excluded)
+    ("dinh li cosin", "Chương III (Hệ thức lượng trong tam giác) nằm ngoài phạm vi"),
+    ("dinh ly cosin", "Chương III (Hệ thức lượng trong tam giác) nằm ngoài phạm vi"),
+    ("dinh li sin", "Chương III (Hệ thức lượng trong tam giác) nằm ngoài phạm vi"),
+    ("dinh ly sin", "Chương III (Hệ thức lượng trong tam giác) nằm ngoài phạm vi"),
+    ("he thuc luong trong tam giac", "Chương III (Hệ thức lượng trong tam giác) nằm ngoài phạm vi"),
+    ("he thuc luong", "Chương III (Hệ thức lượng trong tam giác) nằm ngoài phạm vi"),
+    # Geometry Chapter IV (excluded)
+    ("tich vo huong", "Chương IV (Vectơ) nằm ngoài phạm vi"),
+    ("vecto", "Chương IV (Vectơ) nằm ngoài phạm vi"),
+    ("vector", "Chương IV (Vectơ) nằm ngoài phạm vi"),
+    # Geometry Chapter VII (excluded)
+    ("toa do trong mat phang", "Chương VII (Tọa độ trong mặt phẳng) nằm ngoài phạm vi"),
+    ("phuong trinh duong tron", "Chương VII (Tọa độ trong mặt phẳng) nằm ngoài phạm vi"),
+    ("duong tron", "Chương VII (Tọa độ trong mặt phẳng) nằm ngoài phạm vi"),
+    ("tiep tuyen", "Chương VII (Tọa độ trong mặt phẳng) nằm ngoài phạm vi"),
+    ("elip", "Chương VII (Tọa độ trong mặt phẳng) nằm ngoài phạm vi"),
+    ("hypebol", "Chương VII (Tọa độ trong mặt phẳng) nằm ngoài phạm vi"),
+    ("parabol chinh tac", "Chương VII (Tọa độ trong mặt phẳng) nằm ngoài phạm vi"),
+    # Beyond Grade 10 (Calculus / Grade 11-12 Probability)
+    ("dao ham", "kiến thức Giải tích vượt phạm vi SGK Toán 10"),
+    ("tich phan", "kiến thức Giải tích vượt phạm vi SGK Toán 10"),
+    ("nguyen ham", "kiến thức Giải tích vượt phạm vi SGK Toán 10"),
+    ("so phuc", "kiến thức Số phức vượt phạm vi SGK Toán 10"),
+    ("cong thuc bayes", "kiến thức xác suất có điều kiện / Bayes lớp 12 vượt phạm vi Toán 10"),
+    ("bayes", "kiến thức xác suất có điều kiện / Bayes lớp 12 vượt phạm vi Toán 10"),
+    ("xac suat hau nghiem", "kiến thức xác suất hậu nghiệm vượt phạm vi Toán 10"),
+    ("xac suat co dieu kien", "kiến thức xác suất có điều kiện vượt phạm vi Toán 10"),
+    ("gioi han ham so", "kiến thức Giới hạn hàm số vượt phạm vi Toán 10"),
+    ("phan phoi chuan", "kiến thức phân phối chuẩn vượt phạm vi Toán 10"),
+    ("phan phoi nhi thuc", "kiến thức phân phối nhị thức vượt phạm vi Toán 10"),
+)
+
+
+def _normalize_for_guard(text: str) -> str:
+    lowered = text.lower().replace("đ", "d")
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFD", lowered) if unicodedata.category(ch) != "Mn"
+    )
+    return re.sub(r"\s+", " ", folded).strip()
+
+
+def _detect_out_of_scope_reason(question: str) -> str | None:
+    """Detect unambiguous out-of-scope Geometry or beyond-Grade-10 concepts before invoking the LLM."""
+    norm_q = _normalize_for_guard(question)
+    for phrase, reason in _OUT_OF_SCOPE_PATTERNS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", norm_q):
+            return reason
+    return None
+
+
 def _escape_delimiter_tags(text: str) -> str:
     """Neutralize XML closing/opening delimiter tags inside untrusted text to prevent tag breakout."""
     return (
         text.replace("<textbook_context", "&lt;textbook_context")
         .replace("</textbook_context>", "&lt;/textbook_context&gt;")
+        .replace("<conversation_history", "&lt;conversation_history")
+        .replace("</conversation_history>", "&lt;/conversation_history&gt;")
         .replace("<user_question", "&lt;user_question")
         .replace("</user_question>", "&lt;/user_question&gt;")
     )
+
+
+def _format_history_block(
+    history: Sequence[Mapping[str, str]] | None,
+    *,
+    max_history_turns: int = 6,
+) -> str:
+    if not history:
+        return ""
+    trimmed = list(history)[-max(1, max_history_turns) :]
+    lines = ["<conversation_history>"]
+    for turn in trimmed:
+        role = str(turn.get("role", "user")).strip().lower()
+        if role not in ("user", "assistant", "system"):
+            role = "user"
+        content = _escape_delimiter_tags(str(turn.get("content", "")).strip())
+        if content:
+            lines.append(f'<turn role="{role}">{content}</turn>')
+    lines.append("</conversation_history>")
+    return "\n".join(lines) if len(lines) > 2 else ""
+
+
+def _build_history_retrieval_query(
+    question: str,
+    history: Sequence[Mapping[str, str]] | None,
+) -> str:
+    if not history:
+        return question
+    prior_user_texts = [
+        str(turn.get("content", "")).strip()
+        for turn in history
+        if str(turn.get("role", "")).strip().lower() == "user" and str(turn.get("content", "")).strip()
+    ][-2:]
+    if not prior_user_texts:
+        return question
+    return " ".join([*prior_user_texts, question])
 
 
 def _format_chunks_for_qa_prompt(
@@ -167,18 +258,14 @@ def _verify_and_sanitize_answer(
     )
 
 
-# ---------------------------------------------------------------------------
-# 1. Step 0 Locked Bridge Function (DO NOT alter parameter signature)
-# ---------------------------------------------------------------------------
-
-
-def answer_qa(
+def _execute_qa_pipeline(
     question: str,
     *,
+    history: Sequence[Mapping[str, str]] | None = None,
     lesson_id: str | None = None,
     context: RetrievedContext | None = None,
+    max_history_turns: int = 6,
 ) -> ChatAnswer:
-    """Answer a textbook question with verified citations or abstain when unsupported."""
     cleaned_question = question.strip()
     if not cleaned_question:
         return ChatAnswer(
@@ -188,8 +275,20 @@ def answer_qa(
             scoped_lesson_id=lesson_id,
         )
 
-    retriever = get_default_retriever()
     effective_scope_id = lesson_id if lesson_id is not None else (context.lesson_id if context is not None else None)
+
+    # Pre-LLM out-of-scope guard (Geometry III/IV/VII, Calculus, Grade 12 Probability)
+    oos_reason = _detect_out_of_scope_reason(cleaned_question)
+    if oos_reason is not None:
+        return ChatAnswer(
+            answer=f"{ABSTAIN_FALLBACK_MESSAGE} (Lý do: {oos_reason}.)",
+            abstained=True,
+            citations=[],
+            scoped_lesson_id=effective_scope_id,
+        )
+
+    retriever = get_default_retriever()
+    retrieval_query = _build_history_retrieval_query(cleaned_question, history)
     scope_note = ""
 
     if context is not None:
@@ -200,10 +299,18 @@ def answer_qa(
             supplied_chunks = context.all_chunks()
         scope_note = context.scope_note
     elif lesson_id is not None:
-        scoped_ctx = retrieve_context(lesson_id)
+        try:
+            scoped_ctx = retrieve_context(lesson_id)
+        except (KeyError, ValueError):
+            return ChatAnswer(
+                answer=ABSTAIN_FALLBACK_MESSAGE,
+                abstained=True,
+                citations=[],
+                scoped_lesson_id=effective_scope_id,
+            )
         # Re-order or augment within allowed_lesson_ids so question-specific background chunks are included
         ranked_hits = retriever.search_chunks(
-            cleaned_question,
+            retrieval_query,
             allowed_lesson_ids=scoped_ctx.allowed_lesson_ids,
             top_k=DEFAULT_WHOLE_CORPUS_TOP_K,
         )
@@ -216,7 +323,7 @@ def answer_qa(
     else:
         # Whole-corpus lookup mode across all 16 core lessons + chapter review sections
         supplied_chunks = retriever.search_chunks(
-            cleaned_question,
+            retrieval_query,
             allowed_lesson_ids=None,
             top_k=DEFAULT_WHOLE_CORPUS_TOP_K,
         )
@@ -234,11 +341,13 @@ def answer_qa(
         scoped_lesson_id=effective_scope_id,
         scope_note=scope_note,
     )
-    user_prompt = (
-        f"{context_block}\n\n"
-        f"<user_question>\n{_escape_delimiter_tags(cleaned_question)}\n</user_question>\n\n"
-        "Hãy trả lời câu hỏi dựa đúng trên <textbook_context> theo schema ChatAnswer."
-    )
+    history_block = _format_history_block(history, max_history_turns=max_history_turns)
+    prompt_sections = [context_block]
+    if history_block:
+        prompt_sections.append(history_block)
+    prompt_sections.append(f"<user_question>\n{_escape_delimiter_tags(cleaned_question)}\n</user_question>")
+    prompt_sections.append("Hãy trả lời câu hỏi dựa đúng trên <textbook_context> theo schema ChatAnswer.")
+    user_prompt = "\n\n".join(prompt_sections)
 
     llm = _resolve_llm_client()
     raw_answer = llm.complete(
@@ -258,6 +367,39 @@ def answer_qa(
 
 
 # ---------------------------------------------------------------------------
+# 1. Step 0 Locked Bridge Function (DO NOT alter parameter signature)
+# ---------------------------------------------------------------------------
+
+
+def answer_qa(
+    question: str,
+    *,
+    lesson_id: str | None = None,
+    context: RetrievedContext | None = None,
+) -> ChatAnswer:
+    """Answer a textbook question with verified citations or abstain when unsupported."""
+    return _execute_qa_pipeline(question, lesson_id=lesson_id, context=context)
+
+
+def answer_qa_with_history(
+    question: str,
+    *,
+    history: Sequence[Mapping[str, str]] | None = None,
+    lesson_id: str | None = None,
+    context: RetrievedContext | None = None,
+    max_history_turns: int = 6,
+) -> ChatAnswer:
+    """Answer a multi-turn follow-up textbook question with XML-escaped history and verified citations."""
+    return _execute_qa_pipeline(
+        question,
+        history=history,
+        lesson_id=lesson_id,
+        context=context,
+        max_history_turns=max_history_turns,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 2. Backwards-Compatible Demo Q&A Handler (Used by backend/api.py before Merge)
 # ---------------------------------------------------------------------------
 
@@ -266,7 +408,7 @@ def answer_demo_question(text: str) -> dict[str, str | None]:
     """Curated B16 Q&A handler used by the interactive demo API."""
     question = "".join(
         character
-        for character in normalize("NFD", text.lower().replace("đ", "d"))
+        for character in unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
         if character.isascii()
     )
     if any(term in question for term in ("dinh", "truc doi xung")):

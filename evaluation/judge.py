@@ -185,10 +185,12 @@ class EnvStructuredLLMClient:
         base_url: str = "https://api.openai.com/v1",
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
+        max_retry_wait_seconds: float = 65.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.model = model
         self._max_retries = max_retries
+        self._max_retry_wait_seconds = max_retry_wait_seconds
         self._http = httpx.Client(
             base_url=base_url.rstrip("/") + "/",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -248,7 +250,15 @@ class EnvStructuredLLMClient:
             except (httpx.TimeoutException, httpx.TransportError, ValueError, KeyError) as exc:
                 last_exc = exc
             if attempt < self._max_retries:
-                sleep(min(8.0, 0.5 * (2 ** attempt)))
+                retry_after = 0.0
+                if "resp" in locals() and resp is not None:
+                    raw_ra = resp.headers.get("Retry-After", "")
+                    if raw_ra.isdigit():
+                        retry_after = float(raw_ra)
+                delay = max(min(8.0, 0.5 * (2 ** attempt)), retry_after)
+                if delay > self._max_retry_wait_seconds:
+                    raise last_exc
+                sleep(delay)
         assert last_exc is not None
         raise last_exc
 
@@ -272,6 +282,7 @@ def build_judge_llm_client_from_env(
             base_url=_get("JUDGE_LLM_BASE_URL", "https://api.openai.com/v1"),
             timeout_seconds=float(_get("LLM_TIMEOUT_SECONDS", "30")),
             max_retries=int(_get("LLM_MAX_RETRIES", "2")),
+            max_retry_wait_seconds=float(_get("LLM_MAX_RETRY_WAIT_SECONDS", "65")),
         )
         return client, model
 
@@ -289,6 +300,7 @@ def build_judge_llm_client_from_env(
             base_url=_get("LLM_BASE_URL", "https://api.openai.com/v1"),
             timeout_seconds=float(_get("LLM_TIMEOUT_SECONDS", "30")),
             max_retries=int(_get("LLM_MAX_RETRIES", "2")),
+            max_retry_wait_seconds=float(_get("LLM_MAX_RETRY_WAIT_SECONDS", "65")),
         )
         return client, model
 

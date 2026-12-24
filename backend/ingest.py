@@ -585,15 +585,48 @@ def compute_dataset_hash(
     return digest.hexdigest()
 
 
+_MATH_CANONICAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\\delta\b|\bdelta\b|b\^2\s*-\s*4ac"), "m:delta"),
+    (re.compile(r"\\omega\b|\bomega\b"), "m:omega"),
+    (re.compile(r"\\forall\b|với mọi|voi moi"), "m:forall"),
+    (re.compile(r"\\exists\b|tồn tại|ton tai"), "m:exists"),
+    (re.compile(r"\\leq?\b|<=|≤"), "m:le"),
+    (re.compile(r"\\geq?\b|>=|≥"), "m:ge"),
+    (re.compile(r"\\neq?\b|!=|≠"), "m:neq"),
+    (re.compile(r"\\cup\b"), "m:cup"),
+    (re.compile(r"\\cap\b"), "m:cap"),
+    (re.compile(r"\\subset(?:eq)?\b"), "m:subset"),
+    (re.compile(r"\\in\b"), "m:in"),
+    (re.compile(r"\bc[_^]?\{?[a-z0-9]+\}?[_^]?\{?[a-z0-9]+\}?"), "m:comb_c"),
+    (re.compile(r"\ba[_^]?\{?[a-z0-9]+\}?[_^]?\{?[a-z0-9]+\}?"), "m:perm_a"),
+    (re.compile(r"\bp_\{?n\}?\b"), "m:perm_p"),
+    (re.compile(r"\bq_?[123]\b"), "m:quartile"),
+    (re.compile(r"\\(?:bar|overline)\{?a\}?|bar\(a\)|biến cố đối|bien co doi"), "m:complement"),
+    (re.compile(r"(?<!\d)1[.,]5(?!\d)"), "m:1_5"),
+    (re.compile(r"n\(a\)\s*/\s*n\("), "m:classical_prob"),
+    (re.compile(r"[-−]b\s*/\s*\(?2a\)?"), "m:vertex_x"),
+)
+
+
+def _extract_math_canonical_tokens(lowered_text: str) -> list[str]:
+    """Emit additive canonical math tokens bridging LaTeX notation and Vietnamese prose."""
+    tokens: list[str] = []
+    for pattern, canonical in _MATH_CANONICAL_PATTERNS:
+        if pattern.search(lowered_text):
+            tokens.append(canonical)
+    return tokens
+
+
 def normalize_vietnamese_tokens(text: str) -> list[str]:
-    """Tokenize Vietnamese + LaTeX math preserving both accented and ASCII-folded stems."""
+    """Tokenize Vietnamese + LaTeX math preserving raw, ASCII-folded, and canonical math stems."""
     lowered = text.lower()
     raw_tokens = WORD_TOKEN_REGEX.findall(lowered)
     folded_text = "".join(
         ch for ch in unicodedata.normalize("NFD", lowered.replace("đ", "d")) if unicodedata.category(ch) != "Mn"
     )
     folded_tokens = WORD_TOKEN_REGEX.findall(folded_text)
-    return [*raw_tokens, *(f"f:{tok}" for tok in folded_tokens)]
+    math_tokens = _extract_math_canonical_tokens(lowered)
+    return [*raw_tokens, *(f"f:{tok}" for tok in folded_tokens), *math_tokens]
 
 
 @runtime_checkable

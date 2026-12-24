@@ -297,3 +297,75 @@ def test_patch_ignores_explicit_none_optional_fields(lesson_inputs):
     ])
     patched = patch_lesson_plan(plan, review, [], llm=MockLLMClient([patch_with_nulls]))
     assert patched.patches[0].description == "Mô tả mới rõ hơn."
+
+
+def test_draft_prompt_enforces_5512_self_contained_tasks_and_compact_patch_payload_trims_untouched_activities(
+    lesson_inputs,
+):
+    from backend.agents.curriculum import CURRICULUM_PROMPT
+    from backend.agents.designer import DRAFT_PROMPT
+
+    assert "warmup" in CURRICULUM_PROMPT and "application" in CURRICULUM_PROMPT
+    assert "4 hoạt động" in DRAFT_PROMPT
+    assert "tự đủ dữ kiện" in DRAFT_PROMPT
+    assert "$...$" in DRAFT_PROMPT
+    assert "trường answer" in DRAFT_PROMPT
+
+    plan, _, _ = lesson_inputs
+    practice = next(activity for activity in plan.activities if activity.id == "practice")
+    support, standard, extension = practice.tiers
+
+    critical_math = Issue(
+        severity="critical",
+        source="math_verifier",
+        code="MATH_VERIFICATION_FAILED",
+        activity_id="practice",
+        field_path="activities[2].tiers[0].verification",
+        evidence="Sai tọa độ đỉnh.",
+        suggestion="Sửa đáp án và verification.",
+    )
+    minor_noise = [
+        Issue(
+            severity="minor",
+            source="math_verifier",
+            code="MATH_VERIFICATION_UNSUPPORTED",
+            activity_id=act.id,
+            field_path=f"activities[{idx}].tiers[0].verification",
+            evidence="Chưa hỗ trợ tự động.",
+            suggestion="Rà soát thủ công.",
+        )
+        for idx, act in enumerate(plan.activities)
+        if act.id != "practice"
+    ]
+    review = ReviewResult(
+        passed=False,
+        blocking_count=1,
+        perspective_notes=dict.fromkeys(("support", "standard", "extension", "teacher"), "OK"),
+        issues=[critical_math, *minor_noise],
+    )
+    patch = PlanPatch(patches=[
+        ActivityPatch(
+            activity_id="practice",
+            tiers=[
+                support.model_copy(update={
+                    "answer": "Hoành độ đỉnh x = 2, tung độ y = -1.",
+                    "verification": support.verification.model_copy(update={"expected_x": 2}),
+                }),
+                standard,
+                extension,
+            ],
+        )
+    ])
+    llm = MockLLMClient([patch])
+    patch_lesson_plan(plan, review, [critical_math], llm=llm)
+
+    sent_payload = json.loads(llm.calls[-1].user_prompt)
+    assert "target_activities" in sent_payload
+    assert "other_activities_minutes" in sent_payload
+    assert "plan" not in sent_payload
+    assert [a["id"] for a in sent_payload["target_activities"]] == ["practice"]
+    other_ids = {item["id"] for item in sent_payload["other_activities_minutes"]}
+    assert "practice" not in other_ids
+    assert other_ids == {a.id for a in plan.activities if a.id != "practice"}
+    assert len(sent_payload["issues"]) == 1
+    assert sent_payload["issues"][0]["code"] == "MATH_VERIFICATION_FAILED"

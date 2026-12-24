@@ -414,3 +414,276 @@ def test_math_verifier_has_no_dynamic_eval_exec_or_sympify():
     source = MATH_VERIFIER_PATH.read_text(encoding="utf-8")
     for forbidden in ("eval(", "exec(", "sympify("):
         assert forbidden not in source
+
+
+# ---------------------------------------------------------------------------
+# 4. P2 Consistency Hardening: All 9 Specs & LaTeX Fraction Parsing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,tier",
+    [
+        (
+            "quadratic_vertex_clean",
+            TierTask(
+                tier="support",
+                task=r"Tìm tọa độ đỉnh của parabol y = \frac{1}{2}x^2 - \dfrac{3}{2}x + 2.",
+                answer=r"Đỉnh I\left(\frac{3}{2}; \dfrac{7}{8}\right).",
+                verification=QuadraticVertexSpec(
+                    a="1/2", b="-3/2", c=2, expected_x="3/2", expected_y="7/8"
+                ),
+            ),
+        ),
+        (
+            "quadratic_roots_clean_latex",
+            TierTask(
+                tier="standard",
+                task=r"Giải phương trình bậc hai 2x^2 - 5x + 2 = 0.",
+                answer=r"Phương trình có 2 nghiệm x_1 = \frac{1}{2} và x_2 = 2.",
+                verification=QuadraticRootsSpec(a=2, b=-5, c=2, expected_roots=["1/2", 2]),
+            ),
+        ),
+        (
+            "combinatorics_clean_latex",
+            TierTask(
+                tier="standard",
+                task=r"Tính số tổ hợp C_{5}^{2}.",
+                answer="Kết quả là 10.",
+                verification=CombinatoricsSpec(operation="C", n=5, k=2, expected_value=10),
+            ),
+        ),
+        (
+            "numeric_expression_clean_latex",
+            TierTask(
+                tier="support",
+                task=r"Tính giá trị biểu thức \frac{1}{3} + \dfrac{1}{6}.",
+                answer=r"Giá trị biểu thức bằng \frac{1}{2}.",
+                verification=NumericExpressionSpec(expression="1/3 + 1/6", expected_value="1/2"),
+            ),
+        ),
+        (
+            "finite_set_clean_latex",
+            TierTask(
+                tier="standard",
+                task=r"Cho A = \{\frac{1}{2}; 2; 3\} và B = \{2; 3; 4\}. Tìm tập giao A \cap B.",
+                answer=r"Tập giao A \cap B = \{2; 3\}.",
+                verification=FiniteSetSpec(
+                    operation="intersection",
+                    set_a=["0.5", 2, 3],
+                    set_b=[2, 3, 4],
+                    expected_set=[2, 3],
+                ),
+            ),
+        ),
+        (
+            "binomial_term_clean_latex",
+            TierTask(
+                tier="extension",
+                task=r"Tìm hệ số số hạng ứng với k = 0 trong khai triển \left(\frac{1}{2}x - 2\right)^3.",
+                answer=r"Số hạng là \dfrac{1}{8}x^3.",
+                verification=BinomialTermSpec(
+                    n=3, k=0, coeff_a="1/2", coeff_b=-2, expected_coeff="1/8"
+                ),
+            ),
+        ),
+        (
+            "sample_stats_clean_latex",
+            TierTask(
+                tier="standard",
+                task="Tính số trung bình cộng của mẫu số liệu: [1, 2, 4].",
+                answer=r"Số trung bình cộng \bar{x} = \dfrac{7}{3}.",
+                verification=SampleStatsSpec(values=[1, 2, 4], metric="mean", expected_value="7/3"),
+            ),
+        ),
+        (
+            "classical_probability_clean_latex",
+            TierTask(
+                tier="standard",
+                task="Gieo một con xúc xắc cân đối đồng chất. Tính xác suất xuất hiện mặt chẵn.",
+                answer=r"Xác suất của biến cố là P(A) = \frac{3}{6} = \dfrac{1}{2}.",
+                verification=ClassicalProbabilitySpec(
+                    favorable=3, total=6, expected_probability="1/2"
+                ),
+            ),
+        ),
+        (
+            "linear_inequality_clean_latex",
+            TierTask(
+                tier="support",
+                task=r"Kiểm tra điểm M\left(\frac{1}{2}; \dfrac{1}{3}\right) có thuộc miền nghiệm 2x - y <= 3 hay không.",
+                answer=r"Thay tọa độ điểm M(\frac{1}{2}; \frac{1}{3}) ta thấy điểm thuộc miền nghiệm.",
+                verification=LinearInequalityPointSpec(
+                    a=2, b=-1, c=3, relation="<=", x="1/2", y="1/3", expected_in_region=True
+                ),
+            ),
+        ),
+    ],
+)
+def test_check_tier_spec_consistency_all_9_specs_clean_with_latex_fractions(
+    case_name: str, tier: TierTask
+):
+    assert verify_math(tier.verification).status == "PASS"
+    assert check_tier_spec_consistency(tier) == []
+
+
+@pytest.mark.parametrize(
+    "case_name,tier",
+    [
+        (
+            "quadratic_vertex_wrong_vertex_latex",
+            TierTask(
+                tier="support",
+                task=r"Tìm đỉnh parabol y = \frac{1}{2}x^2 - \dfrac{3}{2}x + 2.",
+                answer=r"Đỉnh I\left(\frac{1}{2}; \dfrac{7}{8}\right).",
+                verification=QuadraticVertexSpec(
+                    a="1/2", b="-3/2", c=2, expected_x="3/2", expected_y="7/8"
+                ),
+            ),
+        ),
+        (
+            "quadratic_roots_wrong_answer_roots",
+            TierTask(
+                tier="standard",
+                task="Giải phương trình x^2 - 4x + 3 = 0.",
+                answer="Phương trình có 2 nghiệm x = -1 và x = -3.",
+                verification=QuadraticRootsSpec(a=1, b=-4, c=3, expected_roots=[1, 3]),
+            ),
+        ),
+        (
+            "quadratic_roots_empty_vs_listed_root",
+            TierTask(
+                tier="standard",
+                task="Giải phương trình x^2 + x + 1 = 0.",
+                answer="Phương trình có nghiệm x = 1.",
+                verification=QuadraticRootsSpec(a=1, b=1, c=1, expected_roots=[]),
+            ),
+        ),
+        (
+            "combinatorics_wrong_answer_and_latex",
+            TierTask(
+                tier="standard",
+                task=r"Tính C_{6}^{2}.",
+                answer="Kết quả là 15.",
+                verification=CombinatoricsSpec(operation="C", n=5, k=2, expected_value=10),
+            ),
+        ),
+        (
+            "numeric_expression_wrong_answer",
+            TierTask(
+                tier="support",
+                task=r"Tính giá trị \frac{1}{3} + \frac{1}{6}.",
+                answer=r"Kết quả bằng \frac{2}{3}.",
+                verification=NumericExpressionSpec(expression="1/3 + 1/6", expected_value="1/2"),
+            ),
+        ),
+        (
+            "finite_set_wrong_op_and_answer",
+            TierTask(
+                tier="standard",
+                task="Cho A = {1; 2; 3} và B = {2; 3; 4}. Tìm hợp A ∪ B.",
+                answer="Kết quả là {1; 2; 3; 4}.",
+                verification=FiniteSetSpec(
+                    operation="intersection",
+                    set_a=[1, 2, 3],
+                    set_b=[2, 3, 4],
+                    expected_set=[2, 3],
+                ),
+            ),
+        ),
+        (
+            "binomial_term_wrong_power_and_coeff",
+            TierTask(
+                tier="extension",
+                task="Tìm hệ số trong khai triển (x + 2)^5 với k = 2.",
+                answer="Hệ số là 80.",
+                verification=BinomialTermSpec(
+                    n=4, k=2, coeff_a=1, coeff_b=2, expected_coeff=24
+                ),
+            ),
+        ),
+        (
+            "sample_stats_wrong_metric_and_value",
+            TierTask(
+                tier="standard",
+                task="Tính trung vị của mẫu số liệu [1, 2, 4].",
+                answer="Trung vị bằng 2.",
+                verification=SampleStatsSpec(values=[1, 2, 4], metric="mean", expected_value="7/3"),
+            ),
+        ),
+        (
+            "classical_probability_wrong_fraction",
+            TierTask(
+                tier="standard",
+                task="Trong phép thử có 10 kết quả đồng khả năng và 3 kết quả thuận lợi, tính xác suất.",
+                answer=r"P(A) = \frac{3}{10}.",
+                verification=ClassicalProbabilitySpec(
+                    favorable=3, total=6, expected_probability="1/2"
+                ),
+            ),
+        ),
+        (
+            "linear_inequality_wrong_membership_conclusion",
+            TierTask(
+                tier="support",
+                task=r"Kiểm tra điểm M(\frac{1}{2}; 0) có thuộc miền nghiệm 2x - y <= 3 hay không.",
+                answer="Điểm M không thuộc miền nghiệm.",
+                verification=LinearInequalityPointSpec(
+                    a=2, b=-1, c=3, relation="<=", x="1/2", y=0, expected_in_region=True
+                ),
+            ),
+        ),
+    ],
+)
+def test_check_tier_spec_consistency_all_9_specs_flag_contradictions(
+    case_name: str, tier: TierTask
+):
+    warnings = check_tier_spec_consistency(tier)
+    assert len(warnings) >= 1
+
+
+def test_kntt_unbraced_tfrac_and_vietnamese_decimal_commas_regression():
+    # Clean KNTT unbraced TeX fractions (\tfrac12, \tfrac92, \tfrac32, \tfrac{27}2)
+    clean_vertex = TierTask(
+        tier="standard",
+        task="Tìm đỉnh parabol $y = -2x^2 - 2x + 4$.",
+        answer=r"Đỉnh $I(-\tfrac12; \tfrac92)$.",
+        verification=QuadraticVertexSpec(a=-2, b=-2, c=4, expected_x="-1/2", expected_y="9/2"),
+    )
+    assert verify_math(clean_vertex.verification).status == "PASS"
+    assert check_tier_spec_consistency(clean_vertex) == []
+
+    # Contradictory vertex using unbraced \tfrac MUST now be caught
+    bad_vertex = clean_vertex.model_copy(update={"answer": r"Đỉnh $I(\tfrac12; \tfrac92)$."})
+    assert len(check_tier_spec_consistency(bad_vertex)) >= 1
+
+    clean_roots = TierTask(
+        tier="standard",
+        task=r"Tìm nghiệm của tam thức $f(x) = -\tfrac32 x^2 + 9x - \tfrac{27}2$.",
+        answer="Tam thức có nghiệm kép $x_0 = 3$.",
+        verification=QuadraticRootsSpec(a="-3/2", b=9, c="-27/2", expected_roots=[3]),
+    )
+    assert verify_math(clean_roots.verification).status == "PASS"
+    assert check_tier_spec_consistency(clean_roots) == []
+
+    # Clean Vietnamese decimal commas (2,53 + 0,01 = 2,54 and 12,5% probability)
+    clean_vi_num = TierTask(
+        tier="support",
+        task="Tính cận trên của số gần đúng: $2,53 + 0,01$.",
+        answer="Cận trên là $2,54$.",
+        verification=NumericExpressionSpec(expression="2.53 + 0.01", expected_value="2.54"),
+    )
+    assert verify_math(clean_vi_num.verification).status == "PASS"
+    assert check_tier_spec_consistency(clean_vi_num) == []
+
+    bad_vi_num = clean_vi_num.model_copy(update={"answer": "Cận trên là $2,55$."})
+    assert len(check_tier_spec_consistency(bad_vi_num)) >= 1
+
+    clean_vi_prob = TierTask(
+        tier="standard",
+        task="Gieo 3 đồng xu ($n(\\Omega) = 8$), tính xác suất cả 3 mặt sấp (1 kết quả thuận lợi).",
+        answer="Xác suất là $12,5\\%$.",
+        verification=ClassicalProbabilitySpec(favorable=1, total=8, expected_probability="1/8"),
+    )
+    assert verify_math(clean_vi_prob.verification).status == "PASS"
+    assert check_tier_spec_consistency(clean_vi_prob) == []

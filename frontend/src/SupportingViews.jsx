@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, exportUrl } from "./api";
+import MathText from "./MathText";
 
 const defaultQuestions = [
   ["Đỉnh parabol (B16)", "Tìm tọa độ đỉnh của parabol như thế nào?"],
@@ -27,9 +28,26 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
     if (visible && log) log.scrollTop = log.scrollHeight;
   }, [visible, messages]);
 
+  const validHistoryCount = messages.filter((msg) => !msg.isError && (msg.text || msg.answer)).length;
+
+  function resetConversation() {
+    if (asking) return;
+    setMessages([]);
+    setQuestion("");
+    inputRef.current?.focus();
+  }
+
   async function ask(text) {
     const value = text.trim();
     if (!value || asking) return;
+    const recentHistory = messages
+      .filter((msg) => !msg.isError && (msg.text || msg.answer))
+      .slice(-6)
+      .map((msg) => ({
+        role: msg.role === "user" ? "user" : "assistant",
+        content: String(msg.text || msg.answer).trim().slice(0, 1800),
+      }))
+      .filter((turn) => turn.content.length > 0);
     setQuestion("");
     setMessages((current) => [...current, { text: value, role: "user", scope: scopeLessonId }]);
     setAsking(true);
@@ -37,11 +55,15 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
       const payload = {
         text: value,
         ...(scopeLessonId ? { lesson_id: scopeLessonId } : {}),
+        ...(recentHistory.length > 0 ? { history: recentHistory } : {}),
       };
       const answer = await api("/api/qa", "POST", payload);
       setMessages((current) => [...current, { ...answer, role: "answer-message" }]);
     } catch (error) {
-      setMessages((current) => [...current, { text: error.message, role: "answer-message", abstained: true }]);
+      setMessages((current) => [
+        ...current,
+        { text: error.message, role: "answer-message", abstained: true, isError: true },
+      ]);
     } finally {
       setAsking(false);
       inputRef.current?.focus();
@@ -70,6 +92,21 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
               Khóa theo bài đang soạn ({defaultLessonId})
             </button>
           )}
+          {messages.length > 0 && (
+            <>
+              <span className="qa-context-badge" aria-live="polite">
+                Ngữ cảnh: {Math.min(validHistoryCount, 6)} lượt
+              </span>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={asking}
+                onClick={resetConversation}
+              >
+                Hội thoại mới
+              </button>
+            </>
+          )}
         </div>
 
         <div className="suggestions" aria-label="Câu hỏi gợi ý">
@@ -82,7 +119,7 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
           {messages.map((msg, index) => (
             <div key={index} className={`message ${msg.role}${msg.abstained ? " abstained" : ""}`}>
               {msg.abstained && <span className="abstain-tag">Chưa đủ căn cứ trong phạm vi SGK</span>}
-              <div className="message-text">{msg.text || msg.answer}</div>
+              <div className="message-text"><MathText text={msg.text || msg.answer} /></div>
               {msg.citations?.length > 0 ? (
                 <div className="citation-list">
                   {msg.citations.map((cit) => (
@@ -187,7 +224,7 @@ export function History({ onOpen }) {
               <div className="history-row" key={plan.id}>
                 <div className="history-info">
                   <div className="badge-row">
-                    <strong>{plan.title}</strong>
+                    <strong><MathText text={plan.title} /></strong>
                     <span className="version">v{snap.version}</span>
                     <span className={`status-badge status-${(plan.review_status || "draft").toLowerCase()}`}>
                       {statusLabels[plan.review_status] || plan.review_status}
@@ -282,7 +319,7 @@ export function SourceModal({ chunkId, onClose }) {
                 <span>Loại: {chunk.block_type}</span>
                 {chunk.printed_page && <span>Trang in: {chunk.printed_page}</span>}
               </div>
-              <div className="source-text-box">{chunk.content_md}</div>
+              <div className="source-text-box"><MathText text={chunk.content_md} /></div>
             </>
           )}
         </div>

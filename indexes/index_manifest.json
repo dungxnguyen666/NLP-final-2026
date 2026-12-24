@@ -1,6 +1,6 @@
 {
   "schema_version": "4.0.0",
-  "dataset_hash": "bfea007dc21dd2035a38b910db9e3d1915b8db191f9df7dbd0506f8034dc0a78",
+  "dataset_hash": "c6e958c70b3923b2106b0bb0ca1b5c1efdad92946e5691b35eea0a62aad75143",
   "embedding_model": "text-embedding-3-large",
   "dimension": 3072,
   "chunk_count": 100,

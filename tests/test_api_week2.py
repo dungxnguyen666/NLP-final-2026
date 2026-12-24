@@ -15,6 +15,8 @@ from backend.api import app
 from backend.graph import build_demo_plan
 from backend.schemas import (
     ActivityPatch,
+    ChatAnswer,
+    ChatCitation,
     ClassroomProfile,
     GraphState,
     Issue,
@@ -465,3 +467,157 @@ def test_chat_edit_ai_local_patch_revalidates_and_replan_calls_run_graph(monkeyp
         logs = client.get("/api/sessions/run-logs").json()
         assert len(logs) == 2
         assert logs[0]["run_id"] == replan_run_id
+
+
+def test_qa_endpoint_multi_turn_history_calls_answer_qa_with_history(monkeypatch):
+    single_calls: list[tuple[str, str | None]] = []
+    history_calls: list[tuple[str, str | None, list[dict[str, str]]]] = []
+
+    sample_answer = ChatAnswer(
+        answer="Chỉnh hợp quan tâm thứ tự, tổ hợp không quan tâm thứ tự.",
+        abstained=False,
+        citations=[
+            ChatCitation(
+                chunk_id="T2_B24_DEF01",
+                lesson_id="B24",
+                printed_page=67,
+                quote="Chỉnh hợp chập k của n phần tử...",
+            )
+        ],
+        scoped_lesson_id="B24",
+    )
+
+    def _fake_answer_qa(question: str, *, lesson_id: str | None = None, context=None):
+        single_calls.append((question, lesson_id))
+        return sample_answer
+
+    def _fake_answer_qa_with_history(
+        question: str,
+        *,
+        history=None,
+        lesson_id: str | None = None,
+        context=None,
+        max_history_turns: int = 6,
+    ):
+        history_calls.append((question, lesson_id, list(history or [])))
+        return sample_answer
+
+    monkeypatch.setattr(api_mod, "answer_qa", _fake_answer_qa)
+    monkeypatch.setattr(api_mod, "answer_qa_with_history", _fake_answer_qa_with_history)
+
+    history = [
+        {"role": "user", "content": "Phân biệt chỉnh hợp và tổ hợp?"},
+        {"role": "assistant", "content": "Chỉnh hợp có xét thứ tự, tổ hợp thì không."},
+    ]
+
+    with TestClient(app) as client:
+        app.state.llm_client = MockLLMClient()
+
+        res1 = client.post(
+            "/api/qa",
+            json={"text": "Phân biệt chỉnh hợp và tổ hợp?", "lesson_id": "B24"},
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1["abstained"] is False
+        assert body1["history_turns_used"] == 0
+        assert len(single_calls) == 1
+        assert len(history_calls) == 0
+
+        res2 = client.post(
+            "/api/qa",
+            json={
+                "text": "Cho ví dụ cụ thể về hai khái niệm đó?",
+                "lesson_id": "B24",
+                "history": history,
+            },
+        )
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["abstained"] is False
+        assert body2["history_turns_used"] == 2
+        assert len(single_calls) == 1
+        assert len(history_calls) == 1
+        assert history_calls[0][0] == "Cho ví dụ cụ thể về hai khái niệm đó?"
+        assert history_calls[0][1] == "B24"
+        assert history_calls[0][2] == history
+
+
+def test_qa_endpoint_offline_follow_up_uses_history_and_rejects_invalid_lesson_id():
+    history = [
+        {"role": "user", "content": "Phân biệt chỉnh hợp và tổ hợp"},
+        {"role": "assistant", "content": "Chỉnh hợp xét thứ tự, tổ hợp không xét thứ tự."},
+    ]
+
+    with TestClient(app) as client:
+        app.state.llm_client = None
+
+        follow_up = client.post(
+            "/api/qa",
+            json={
+                "text": "Cho ví dụ cụ thể về hai khái niệm đó?",
+                "lesson_id": "B24",
+                "history": history,
+            },
+        )
+        assert follow_up.status_code == 200
+        body = follow_up.json()
+        assert body["abstained"] is False
+        assert body["history_turns_used"] == 2
+        assert len(body["citations"]) >= 1
+        assert any(c["lesson_id"] == "B24" for c in body["citations"])
+
+        for bad_lesson in ("B05", "B99"):
+            invalid_res = client.post(
+                "/api/qa",
+                json={"text": "Khái niệm cơ bản là gì?", "lesson_id": bad_lesson},
+            )
+            assert invalid_res.status_code == 200
+            invalid_body = invalid_res.json()
+            assert invalid_body["abstained"] is True
+            assert invalid_body["citations"] == []
+            assert invalid_body["source"] is None
+
+
+def test_week4_export_endpoints_cover_all_6_chapters_and_90min_profiles():
+    cases = [
+        ("B02", 45, "Toan10_T1_B02_"),
+        ("B03", 90, "Toan10_T1_B03_"),
+        ("B13", 45, "Toan10_T1_B13_"),
+        ("B16", 90, "Toan10_T2_B16_"),
+        ("B24", 45, "Toan10_T2_B24_"),
+        ("B26", 45, "Toan10_T2_B26_"),
+    ]
+    with TestClient(app) as client:
+        app.state.llm_client = None
+        for lesson_id, duration_min, expected_prefix in cases:
+            created = client.post(
+                "/api/plans",
+                json={**PROFILE_B, "duration_min": duration_min, "lesson_id": lesson_id},
+            )
+            assert created.status_code == 201, f"Failed {lesson_id}: {created.text}"
+            plan_id = created.json()["id"]
+
+            for fmt, expected_mime, magic in (
+                (
+                    "docx",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    b"PK\x03\x04",
+                ),
+                ("pdf", "application/pdf", b"%PDF-"),
+            ):
+                for include_answers in ("true", "false"):
+                    res = client.get(
+                        f"/api/plans/{plan_id}/export?fmt={fmt}&include_answers={include_answers}"
+                    )
+                    assert res.status_code == 200
+                    assert res.headers["content-type"].startswith(expected_mime)
+                    assert expected_prefix in res.headers.get("content-disposition", "")
+                    assert res.content.startswith(magic)
+
+                    if fmt == "pdf" and include_answers == "false":
+                        pdf_doc = pymupdf.open(stream=res.content, filetype="pdf")
+                        try:
+                            assert sum(len(page.get_images()) for page in pdf_doc) == 0
+                        finally:
+                            pdf_doc.close()

@@ -282,3 +282,78 @@ def test_tv3_full_pipeline_contract_for_graph(tmp_path: Path):
         png = render_plot(tier.verification, output_path=out_path)
         _assert_valid_png(png)
         assert out_path.read_bytes() == png
+
+
+# ---------------------------------------------------------------------------
+# 5. P2 Robustness Guard: Non-Finite / Overflow Bound Rejection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,spec",
+    [
+        (
+            "quadratic_vertex_huge_rational",
+            QuadraticVertexSpec(
+                a="1" + "0" * 400,
+                b=0,
+                c=0,
+                expected_x=0,
+                expected_y=0,
+            ),
+        ),
+        (
+            "quadratic_roots_y_overflow",
+            QuadraticRootsSpec(
+                a="1" + "0" * 308,
+                b="1" + "0" * 308,
+                c=0,
+                expected_roots=[0, -1],
+            ),
+        ),
+        (
+            "finite_set_overflow_span",
+            FiniteSetSpec(
+                operation="union",
+                set_a=["-" + "1" + "0" * 308],
+                set_b=["1" + "0" * 308],
+                expected_set=["-" + "1" + "0" * 308, "1" + "0" * 308],
+            ),
+        ),
+        (
+            "sample_stats_overflow_rational",
+            SampleStatsSpec(
+                values=["1" + "0" * 400, 1],
+                metric="mean",
+                expected_value=1,
+            ),
+        ),
+        (
+            "linear_inequality_overflow_denom",
+            LinearInequalityPointSpec(
+                a="1" + "0" * 200,
+                b="1" + "0" * 200,
+                c=1,
+                relation="<=",
+                x=0,
+                y=0,
+                expected_in_region=True,
+            ),
+        ),
+    ],
+)
+def test_render_plot_rejects_non_finite_and_overflow_bounds(case_name: str, spec):
+    with pytest.raises(ValueError):
+        render_plot(spec)
+
+
+@pytest.mark.parametrize(
+    "bad_intervals",
+    [
+        [{"start": "1" + "0" * 400, "end": "2" + "0" * 400, "left_closed": True, "right_closed": True}],
+        [{"start": "-" + "1" + "0" * 308, "end": "1" + "0" * 308, "left_closed": False, "right_closed": False}],
+    ],
+)
+def test_render_number_line_interval_rejects_overflow_bounds(bad_intervals):
+    with pytest.raises(ValueError):
+        render_number_line_interval(bad_intervals)

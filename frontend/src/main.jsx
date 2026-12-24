@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { api } from "./api";
 import Workspace from "./Workspace";
 import { Chat, History, SourceModal } from "./SupportingViews";
+import "katex/dist/katex.min.css";
 import "./styles.css";
 
 const pages = {

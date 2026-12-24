@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import sys
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,7 @@ from backend.schemas import (
     LessonPlan,
     LessonSyllabus,
     PlanPatch,
+    RetrievedContext,
     ReviewResult,
     SyllabusObjective,
     TextbookChunk,
@@ -79,6 +81,11 @@ MODE_DEFAULT_BASELINES: dict[str, list[BaselineId]] = {
 
 # Static reference pricing snapshot (USD per 1M tokens) stored in manifest for cost auditability
 DEFAULT_PRICING_SNAPSHOT: dict[str, dict[str, float]] = {
+    "openai/gpt-oss-120b": {"input_per_1m": 0.0, "output_per_1m": 0.0},
+    "openai/gpt-oss-20b": {"input_per_1m": 0.0, "output_per_1m": 0.0},
+    "gemini-2.5-flash": {"input_per_1m": 0.15, "output_per_1m": 0.60},
+    "gpt-4.1-mini": {"input_per_1m": 0.40, "output_per_1m": 1.60},
+    "gpt-4.1": {"input_per_1m": 2.00, "output_per_1m": 8.00},
     "gpt-4o-mini": {"input_per_1m": 0.15, "output_per_1m": 0.60},
     "gpt-4o": {"input_per_1m": 2.50, "output_per_1m": 10.00},
     "mock-model": {"input_per_1m": 0.0, "output_per_1m": 0.0},
@@ -218,6 +225,19 @@ def load_corpus_and_syllabus(
 # ---------------------------------------------------------------------------
 
 
+def _select_active_objectives(entry: LessonSyllabus | None) -> list[SyllabusObjective]:
+    """Match backend.graph._syllabus_spec: prefer confirmed -> reviewed -> all objectives."""
+    if entry is None or not entry.objectives:
+        return []
+    confirmed = [o for o in entry.objectives if o.status == "confirmed"]
+    if confirmed:
+        return confirmed
+    reviewed = [o for o in entry.objectives if o.status == "reviewed"]
+    if reviewed:
+        return reviewed
+    return list(entry.objectives)
+
+
 class BenchmarkMockLLMClient(MockLLMClient):
     """Extended offline MockLLMClient supporting all 16 lessons, 90-min profiles, Judge & Q&A."""
 
@@ -276,6 +296,7 @@ class BenchmarkMockLLMClient(MockLLMClient):
             entry = self._syllabus.get(lid)
             if entry is None:
                 return super()._default_for_schema(schema)
+            active_objs = _select_active_objectives(entry)
             dur = self._current_profile.duration_min
             buf = math.ceil(0.1 * dur)
             avail = dur - buf
@@ -291,7 +312,7 @@ class BenchmarkMockLLMClient(MockLLMClient):
                 periods=2 if dur >= 80 else 1,
                 duration_min=dur,
                 buffer_min=buf,
-                confirmed_objectives=entry.objectives,
+                confirmed_objectives=active_objs,
                 prerequisite_summary=entry.prerequisite_concepts,
                 allowed_chunk_ids=allowed_cids,
                 forbidden_concepts=entry.forbidden_future_concepts,
@@ -303,14 +324,53 @@ class BenchmarkMockLLMClient(MockLLMClient):
             lid = self._current_lesson_id
             prof = self._current_profile
             entry = self._syllabus.get(lid)
+            active_objs = _select_active_objectives(entry)
             if lid == "B16" and prof.duration_min == 45:
                 plan = LessonPlan.model_validate(
                     json.loads((FIXTURES_DIR / "mock_lesson_plan.json").read_text(encoding="utf-8"))
                 )
-                return schema.model_validate(plan.model_copy(update={"profile": prof}).model_dump())
+                b16_cids = {c.chunk_id for c in self._chunks if c.lesson_id == "B16"}
+                valid_obj_ids = [o.id for o in active_objs] if active_objs else ["B16_O1", "B16_O2"]
+                valid_obj_set = set(valid_obj_ids)
+
+                def _keep_cids(cids: list[str]) -> list[str]:
+                    if self._current_baseline == "B1":
+                        return []
+                    kept = [cid for cid in cids if cid in b16_cids]
+                    return kept if kept else sorted(b16_cids)[:1]
+
+                new_activities: list[Activity] = []
+                for act in plan.activities:
+                    kept_oids = [oid for oid in act.objective_ids if oid in valid_obj_set]
+                    if act.id == "practice":
+                        kept_oids = list(valid_obj_ids)
+                    elif not kept_oids:
+                        kept_oids = valid_obj_ids[:1]
+                    new_tiers = [
+                        t.model_copy(update={"source_chunk_ids": _keep_cids(list(t.source_chunk_ids))})
+                        for t in act.tiers
+                    ]
+                    new_activities.append(
+                        act.model_copy(
+                            update={
+                                "objective_ids": kept_oids,
+                                "source_chunk_ids": _keep_cids(list(act.source_chunk_ids)),
+                                "tiers": new_tiers,
+                            }
+                        )
+                    )
+                plan = plan.model_copy(
+                    update={
+                        "profile": prof,
+                        "objectives": [o.text for o in active_objs] if active_objs else plan.objectives,
+                        "source_chunk_ids": _keep_cids(list(plan.source_chunk_ids)),
+                        "activities": new_activities,
+                    }
+                )
+                return schema.model_validate(plan.model_dump())
 
             title = entry.title if entry else f"Bài {lid}"
-            objs = entry.objectives if entry else [SyllabusObjective(id=f"{lid}_O1", text=title, status="draft")]
+            objs = active_objs if active_objs else [SyllabusObjective(id=f"{lid}_O1", text=title, status="draft")]
             obj_ids = [o.id for o in objs]
             allowed = set(resolve_allowed_lessons_fallback(self._syllabus, lid))
             lesson_cids = [c.chunk_id for c in self._chunks if c.lesson_id == lid]
@@ -600,7 +660,17 @@ def _run_single_qa_case(
 # ---------------------------------------------------------------------------
 
 
-def _build_live_gen_client_from_env() -> tuple[EnvStructuredLLMClient, str]:
+def _build_live_gen_client_from_env() -> tuple[StructuredLLMClient, str]:
+    """Prefer TV2's production LLMClient (Groq/OpenAI completion limits + Retry-After), fallback to EnvStructuredLLMClient."""
+    try:
+        from backend.llm_client import LLMClient, LLMError, get_llm_client
+
+        client = get_llm_client(REPO_ROOT / ".env")
+        if isinstance(client, LLMClient):
+            return client, client.settings.model
+    except Exception:
+        pass
+
     from dotenv import dotenv_values
 
     env_file = REPO_ROOT / ".env"
@@ -621,6 +691,7 @@ def _build_live_gen_client_from_env() -> tuple[EnvStructuredLLMClient, str]:
         base_url=_get("LLM_BASE_URL", "https://api.openai.com/v1"),
         timeout_seconds=float(_get("LLM_TIMEOUT_SECONDS", "30")),
         max_retries=int(_get("LLM_MAX_RETRIES", "2")),
+        max_retry_wait_seconds=float(_get("LLM_MAX_RETRY_WAIT_SECONDS", "65")),
     )
     return client, model
 
@@ -635,6 +706,8 @@ def run_benchmark_suite(
     max_cases: int | None = None,
     with_judge: bool = False,
     export_human_packet_flag: bool = False,
+    auto_analyze: bool = False,
+    resume: bool = False,
     test_cases_path: Path | str = DEFAULT_TEST_CASES_PATH,
     chunks_path: Path | str = DEFAULT_CHUNKS_PATH,
     syllabus_path: Path | str = DEFAULT_SYLLABUS_PATH,
@@ -658,7 +731,35 @@ def run_benchmark_suite(
     objectives_by_lesson = {lid: entry.objectives for lid, entry in syllabus.items()}
     dataset_hash = compute_dataset_hash(test_cases_path, chunks_path, syllabus_path)
 
-    deps = BaselineDependencies(corpus_chunks=chunks, syllabus=syllabus)
+    if mock:
+        # Keep --mock strictly in-memory so offline runs never clobber real OpenAI FAISS files on disk.
+        def _mock_scoped_retrieve(
+            lesson_id: str,
+            profile: ClassroomProfile,
+            *,
+            token_budget: int = 4000,
+        ) -> RetrievedContext:
+            allowed_ids = resolve_allowed_lessons_fallback(syllabus, lesson_id)
+            allowed_set = set(allowed_ids)
+            current = [c for c in chunks if c.lesson_id == lesson_id]
+            bg = [c for c in chunks if c.lesson_id in allowed_set and c.lesson_id != lesson_id][:5]
+            return RetrievedContext(
+                lesson_id=lesson_id,
+                current_lesson_chunks=current,
+                background_chunks=bg,
+                allowed_lesson_ids=allowed_ids,
+                token_budget=token_budget,
+                truncated=False,
+                scope_note="In-memory two-tier scoped retrieval (--mock mode).",
+            )
+
+        deps = BaselineDependencies(
+            corpus_chunks=chunks,
+            syllabus=syllabus,
+            retrieve_context_fn=_mock_scoped_retrieve,
+        )
+    else:
+        deps = BaselineDependencies(corpus_chunks=chunks, syllabus=syllabus)
 
     gen_llm: StructuredLLMClient
     gen_model_name: str
@@ -697,13 +798,51 @@ def run_benchmark_suite(
 
     if mode == "qa":
         qa_cases = cases["qa"][:max_cases] if max_cases else cases["qa"]
-        for qc in qa_cases:
-            qa_runs.append(_run_single_qa_case(qc, llm=gen_llm, deps=deps, mock_mode=mock))
         qa_path = out_dir / "qa_runs.jsonl"
-        qa_path.write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in qa_runs) + ("\n" if qa_runs else ""),
-            encoding="utf-8",
-        )
+        cached_qa: dict[str, dict[str, Any]] = {}
+        if resume and qa_path.is_file():
+            for line in qa_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                prev_q = json.loads(line)
+                if not prev_q.get("error"):
+                    cached_qa[prev_q["case_id"]] = prev_q
+
+        total_qa = len(qa_cases)
+        for idx_q, qc in enumerate(qa_cases, start=1):
+            cid = qc["case_id"]
+            if cid in cached_qa:
+                qa_runs.append(cached_qa[cid])
+                if not mock:
+                    print(f"[QA {idx_q}/{total_qa}] {cid} -> CACHED", file=sys.stderr, flush=True)
+                continue
+            try:
+                qr = _run_single_qa_case(qc, llm=gen_llm, deps=deps, mock_mode=mock)
+            except Exception as exc:
+                qr = {
+                    "case_id": cid,
+                    "qa_type": qc["qa_type"],
+                    "expected_abstain": bool(qc.get("expected_abstain", False)),
+                    "expected_source_lesson_ids": qc.get("expected_source_lesson_ids", []),
+                    "answer": ChatAnswer(
+                        answer="",
+                        abstained=False,
+                        citations=[],
+                        scoped_lesson_id=qc.get("scoped_lesson_id") or qc.get("lesson_id"),
+                    ).model_dump(),
+                    "error": str(exc),
+                }
+            qa_runs.append(qr)
+            qa_path.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in qa_runs) + "\n",
+                encoding="utf-8",
+            )
+            if not mock:
+                status_lbl = f"ERR={qr['error']}" if qr.get("error") else f"abstained={qr['answer'].get('abstained')}"
+                print(f"[QA {idx_q}/{total_qa}] {cid} -> {status_lbl}", file=sys.stderr, flush=True)
+
+        if not qa_runs:
+            qa_path.write_text("", encoding="utf-8")
         artifacts["qa_runs"] = str(qa_path)
 
         if with_judge and judge_llm is not None:
@@ -757,10 +896,35 @@ def run_benchmark_suite(
         if max_cases is not None:
             scheduled = scheduled[:max_cases]
 
-        for lrow, pid, b, seed in scheduled:
+        runs_path = out_dir / "runs.jsonl"
+        cached_ok: dict[tuple[str, str, str, int], BaselineRunResult] = {}
+        if resume and runs_path.is_file():
+            for line in runs_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                prev = BaselineRunResult.model_validate_json(line)
+                if prev.status != "FAILED":
+                    cached_ok[(prev.baseline, prev.lesson_id, prev.profile_id, prev.seed)] = prev
+
+        total_cases = len(scheduled)
+        for idx_case, (lrow, pid, b, seed) in enumerate(scheduled, start=1):
             lid = lrow["lesson_id"]
+            cache_key = (b, lid, pid, seed)
+            if cache_key in cached_ok:
+                runs.append(cached_ok[cache_key])
+                if not mock:
+                    print(
+                        f"[{idx_case}/{total_cases}] {b} {lid} {pid} -> CACHED ({cached_ok[cache_key].status})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                continue
             prof = profiles_by_id[pid]
-            objs = [SyllabusObjective.model_validate(o) for o in lrow.get("objectives", [])]
+            # Prefer confirmed objectives from TV1's locked syllabus_index.json (matching backend.graph._syllabus_spec)
+            if lid in syllabus and syllabus[lid].objectives:
+                objs = _select_active_objectives(syllabus[lid])
+            else:
+                objs = [SyllabusObjective.model_validate(o) for o in lrow.get("objectives", [])]
             if isinstance(gen_llm, BenchmarkMockLLMClient):
                 gen_llm.set_context(lesson_id=lid, profile=prof, baseline=b)
             res = run_baseline(
@@ -777,12 +941,22 @@ def run_benchmark_suite(
                 model_name=gen_model_name,
             )
             runs.append(res)
+            # Incremental checkpoint flush so completed API calls are never lost on interruption
+            runs_path.write_text(
+                "\n".join(r.model_dump_json() for r in runs) + "\n",
+                encoding="utf-8",
+            )
+            if not mock:
+                err_suffix = f" err={res.technical_error}" if res.technical_error else ""
+                print(
+                    f"[{idx_case}/{total_cases}] {b} {lid} {pid} -> {res.status} "
+                    f"({res.total_latency_ms / 1000:.1f}s, {res.token_usage.total_tokens} tok){err_suffix}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-        runs_path = out_dir / "runs.jsonl"
-        runs_path.write_text(
-            "\n".join(r.model_dump_json() for r in runs) + ("\n" if runs else ""),
-            encoding="utf-8",
-        )
+        if not runs:
+            runs_path.write_text("", encoding="utf-8")
         artifacts["runs"] = str(runs_path)
 
     if (with_judge or mode == "judge") and runs and judge_llm is not None:
@@ -837,10 +1011,80 @@ def run_benchmark_suite(
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     artifacts["manifest"] = str(manifest_path)
 
-    if isinstance(gen_llm, EnvStructuredLLMClient):
-        gen_llm.close()
-    if isinstance(judge_llm, EnvStructuredLLMClient):
-        judge_llm.close()
+    if auto_analyze and (runs or qa_runs):
+        from .analyze_results import analyze_all, render_markdown_report
+
+        runs_loaded = (
+            runs
+            if runs
+            else (
+                [
+                    BaselineRunResult.model_validate_json(line)
+                    for line in (out_dir / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                if (out_dir / "runs.jsonl").is_file()
+                else []
+            )
+        )
+        qa_runs_loaded = (
+            qa_runs
+            if qa_runs
+            else (
+                [
+                    json.loads(line)
+                    for line in (out_dir / "qa_runs.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                if (out_dir / "qa_runs.jsonl").is_file()
+                else []
+            )
+        )
+        judgments_loaded = (
+            [
+                BlindJudgeRecord.model_validate_json(line)
+                for line in (out_dir / "judgments.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if (out_dir / "judgments.jsonl").is_file()
+            else []
+        )
+        qa_judgments_loaded = (
+            [
+                QABlindJudgeRecord.model_validate_json(line)
+                for line in (out_dir / "qa_judgments.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if (out_dir / "qa_judgments.jsonl").is_file()
+            else []
+        )
+        expected_obj_ids = {
+            lid: [o.id for o in _select_active_objectives(entry)]
+            for lid, entry in syllabus.items()
+        }
+        summary = analyze_all(
+            runs_loaded,
+            judgments=judgments_loaded,
+            qa_runs=qa_runs_loaded,
+            qa_judgments=qa_judgments_loaded,
+            chunks=chunks,
+            expected_objectives_by_lesson=expected_obj_ids,
+            pricing_snapshot=DEFAULT_PRICING_SNAPSHOT,
+            manifest=manifest,
+        )
+        sum_json = out_dir / "summary.json"
+        sum_md = out_dir / "summary.md"
+        sum_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        sum_md.write_text(render_markdown_report(summary), encoding="utf-8")
+        artifacts["summary_json"] = str(sum_json)
+        artifacts["summary_md"] = str(sum_md)
+
+    close_gen = getattr(gen_llm, "close", None)
+    if callable(close_gen):
+        close_gen()
+    close_judge = getattr(judge_llm, "close", None)
+    if callable(close_judge):
+        close_judge()
 
     return {"manifest": manifest, "artifacts": artifacts}
 
@@ -860,6 +1104,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-cases", type=int, default=None, help="Cap number of scheduled cases.")
     parser.add_argument("--with-judge", action="store_true", help="Run independent blind LLM judge.")
     parser.add_argument("--export-human-packet", action="store_true", help="Export stratified human blind packet.")
+    parser.add_argument("--auto-analyze", action="store_true", help="Automatically write summary.json and summary.md.")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse already-completed non-FAILED runs from existing runs.jsonl in --output-dir.",
+    )
     args = parser.parse_args(argv)
 
     result = run_benchmark_suite(
@@ -871,6 +1121,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_cases=args.max_cases,
         with_judge=args.with_judge,
         export_human_packet_flag=args.export_human_packet,
+        auto_analyze=args.auto_analyze,
+        resume=args.resume,
     )
     print(json.dumps(result["manifest"], ensure_ascii=False, indent=2))
     return 0
