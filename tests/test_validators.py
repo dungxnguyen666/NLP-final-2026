@@ -676,3 +676,68 @@ def test_citations_zero_citations_and_mixed_hallucinated_pages():
     valid_range_plan = _clone_plan(_load_mock_plan())
     valid_range_plan.source = "Toán 10 · Tập 2 · Bài 16 · tr. 11-12"
     assert run_validators(valid_range_plan, spec=spec, context=context) == []
+
+
+def _counting_tier(task: str, answer: str, **spec) -> TierTask:
+    return TierTask(tier="standard", task=task, answer=answer, verification={"problem_type": "combinatorics", **spec})
+
+
+# Live run of B24: the answer 96 was right, but the declared check was only C(10, 3) = 120.
+LIVE_COUNTING_TASK = (
+    "Câu 1 [Áp dụng]: Tính số cách chọn 1 nam và 2 nữ.\nCâu 2 [Áp dụng]: Tính số cách chọn 2 nam và 1 nữ.\n"
+    "Câu 3 [Áp dụng]: Tổng hợp hai kết quả để có số cách chọn nhóm 3 có cả nam và nữ."
+)
+
+
+@pytest.mark.parametrize(
+    ("task", "spec"),
+    [
+        (LIVE_COUNTING_TASK, {"operation": "C", "n": 10, "k": 3, "expected_value": 120}),
+        (
+            "Tổ có 6 nam và 4 nữ. Tính số cách chọn 3 học sinh trong 10 bạn sao cho có cả nam và nữ.",
+            {"operation": "C", "n": 10, "k": 3, "expected_value": 120},
+        ),
+    ],
+)
+def test_formula_that_is_not_the_counting_task_needs_review(task, spec):
+    from backend.math_verifier import check_tier_spec_consistency
+
+    assert check_tier_spec_consistency(_counting_tier(task, "Kết quả: $C_{10}^3 = 120$ cách.", **spec))
+
+
+@pytest.mark.parametrize(
+    ("task", "answer", "spec"),
+    [
+        ("Có bao nhiêu cách chọn 3 học sinh từ 10 học sinh?", "120", ("C", 10, 3, 120)),
+        ("Tổ có 6 nam và 4 nữ. Chọn ba bạn bất kì, có bao nhiêu cách?", "120", ("C", 10, 3, 120)),
+        ("Nhóm có 4 nam và 4 nữ. Có bao nhiêu cách chọn 2 bạn?", "28", ("C", 8, 2, 28)),
+        ("Từ các chữ số 1, 3, 5, 7 lập được bao nhiêu số có 2 chữ số khác nhau?", "12", ("A", 4, 2, 12)),
+        ("Có bao nhiêu cách xếp năm bạn vào một hàng dọc?", "120", ("P", 5, None, 120)),
+        (
+            "Câu 1: Chọn 2 bạn từ 7 bạn, có bao nhiêu cách?\nCâu 2: Có bao nhiêu cách nếu có ít nhất 1 nữ?",
+            "21", ("C", 7, 2, 21),
+        ),
+    ],
+)
+def test_formula_that_matches_the_counting_task_is_accepted(task, answer, spec):
+    from backend.math_verifier import check_tier_spec_consistency
+
+    operation, n, k, value = spec
+    tier = _counting_tier(task, f"Kết quả là {answer}.", operation=operation, n=n, k=k, expected_value=value)
+    assert check_tier_spec_consistency(tier) == []
+
+
+def test_failed_check_with_the_wrong_formula_does_not_offer_its_result_as_the_answer():
+    """Live run of B24: told that the answer "must be 120", the model replaced the correct answer 96."""
+    plan = LessonPlan.model_validate_json((FIXTURES_DIR / "mock_lesson_plan.json").read_text(encoding="utf-8"))
+    practice = next(activity for activity in plan.activities if activity.tiers)
+    from backend.validators import run_validators_with_math
+
+    def suggestion(task):
+        practice.tiers[1] = _counting_tier(task, "Kết quả: 96.", operation="C", n=10, k=3, expected_value=96)
+        issues, _ = run_validators_with_math(plan, None, None)
+        return next(i.suggestion for i in issues if i.code == "MATH_VERIFICATION_FAILED")
+
+    wrong_formula = suggestion(LIVE_COUNTING_TASK)
+    assert "KHÔNG lấy 120" in wrong_formula and "phải là 120" not in wrong_formula
+    assert "phải là 120" in suggestion("Có bao nhiêu cách chọn 3 học sinh từ 10 học sinh?")

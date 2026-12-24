@@ -8,8 +8,11 @@ from unicodedata import normalize
 
 from pydantic import ValidationError
 
-from .math_verifier import check_tier_spec_consistency, verify_plan_math
+from .answer_check import plan_questions
+from .arithmetic_check import find_wrong_equalities
+from .math_verifier import check_tier_spec_consistency, counting_formula_warning, verify_plan_math
 from .schemas import CurriculumSpec, Issue, LessonPlan, MathVerificationResult, RetrievedContext
+from .student_safety import find_answer_leaks
 
 _CHUNK_LESSON_RE = re.compile(
     r"^T[12]_(?:(B\d{2})_[A-Z0-9_]+|(C\d{2})_(?:REV|EXR?)(?:_[A-Z0-9_]+|\d+[A-Z0-9_]*))$"
@@ -533,6 +536,9 @@ def _validate_citations(
     has_spec_chunks = spec is not None and bool(spec.allowed_chunk_ids)
     citation_fields = _iter_citation_fields(plan)
     total_citations = sum(len(chunk_ids) for _, _, chunk_ids in citation_fields)
+    # The patch agent never sees the retrieved chunks, so the finding itself must name valid IDs.
+    current_ids = [chunk.chunk_id for chunk in context.current_lesson_chunks] if context is not None else []
+    valid_hint = ", ".join((current_ids or sorted(valid_chunk_ids))[:8]) or "không có mã nào"
 
     if (has_context_chunks or has_spec_chunks) and total_citations == 0:
         issues.append(
@@ -602,7 +608,7 @@ def _validate_citations(
                             activity_id=activity_id,
                             field_path=field_path,
                             evidence=f"Mã nguồn '{cid}' không tồn tại trong tập context được cấp.",
-                            suggestion="Thay bằng mã chunk hợp lệ có trong RetrievedContext.",
+                            suggestion=f"Thay bằng mã chunk hợp lệ có trong RetrievedContext: {valid_hint}.",
                         )
                     )
 
@@ -695,6 +701,46 @@ def _validate_scope_keywords(plan: LessonPlan, spec: CurriculumSpec | None = Non
     return issues
 
 
+def _validate_student_text(plan: LessonPlan) -> list[Issue]:
+    """Flag student-facing text (hints, shared core, tasks) that states an answer."""
+    return [
+        Issue(
+            severity="major",
+            source="validator",
+            code="ANSWER_LEAK_IN_STUDENT_TEXT",
+            activity_id=leak.activity_id,
+            field_path=leak.field_path,
+            evidence=f"Nội dung học sinh nhìn thấy có vẻ nêu luôn đáp án: '{leak.excerpt}'.",
+            suggestion="Chuyển đáp án sang trường answer và viết lại phần này thành gợi ý từng bước.",
+        )
+        for leak in find_answer_leaks(plan)
+    ]
+
+
+def _validate_arithmetic(plan: LessonPlan) -> list[Issue]:
+    """Recompute every numeric equality written in an answer, such as "\\frac{73}{10} = 7.4"."""
+    fields = [(question.activity_id, question.field_path, question.answer) for question in plan_questions(plan)]
+    fields.extend(
+        (activity.id, f"activities[{i}].tiers[{j}].expected_product", tier.expected_product)
+        for i, activity in enumerate(plan.activities)
+        for j, tier in enumerate(activity.tiers)
+    )
+    fields.append((None, "answer", plan.answer))
+    return [
+        Issue(
+            severity="critical",
+            source="validator",
+            code="ARITHMETIC_ERROR",
+            activity_id=activity_id,
+            field_path=field_path,
+            evidence=f"Phép tính sai: {wrong[0]}.",
+            suggestion="Tính lại rồi sửa phép tính này và mọi kết quả suy ra từ nó.",
+        )
+        for activity_id, field_path, text in fields
+        if (wrong := find_wrong_equalities(text or ""))
+    ]
+
+
 def _validate_math(plan: LessonPlan, results: list[MathVerificationResult]) -> list[Issue]:
     """Group 7: Verify tier math specifications via SymPy and check task-vs-spec consistency."""
     issues: list[Issue] = []
@@ -706,6 +752,7 @@ def _validate_math(plan: LessonPlan, results: list[MathVerificationResult]) -> l
     for (i, j, act, tier), res in zip(tier_slots, results, strict=True):
         verif_path = f"activities[{i}].tiers[{j}].verification"
         if res.status == "FAIL":
+            wrong_formula = counting_formula_warning(tier)
             issues.append(
                 Issue(
                     severity="critical",
@@ -714,8 +761,14 @@ def _validate_math(plan: LessonPlan, results: list[MathVerificationResult]) -> l
                     activity_id=act.id,
                     field_path=verif_path,
                     evidence=res.reason or f"Kiểm chứng toán học thất bại tại '{verif_path}'.",
+                    # The declared formula may be the wrong part, so never tell the model to copy its result.
                     suggestion=(
-                        f"Cập nhật đáp án và verification theo kết quả tính chính xác: {res.computed_answer}."
+                        f"Tự giải lại đề trước khi sửa. {wrong_formula} Vì vậy KHÔNG lấy {res.computed_answer} làm đáp án: "
+                        "thay verification bằng numeric_expression tính trọn kết quả của đề, chỉ sửa đáp án nếu giải "
+                        "lại thấy sai."
+                        if wrong_formula else
+                        "Tự giải lại đề trước khi sửa. Nếu verification mô tả đúng đề thì đáp án phải là "
+                        f"{res.computed_answer}. Nếu đáp án đang đúng thì giữ đáp án và sửa verification cho khớp đề."
                     ),
                 )
             )
@@ -783,6 +836,8 @@ def run_validators_with_math(
     issues.extend(_validate_objectives(plan, spec))
     issues.extend(_validate_citations(plan, spec, context))
     issues.extend(_validate_scope_keywords(plan, spec))
+    issues.extend(_validate_student_text(plan))
+    issues.extend(_validate_arithmetic(plan))
     math_results = verify_plan_math(plan)
     issues.extend(_validate_math(plan, math_results))
     return issues, math_results
