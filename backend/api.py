@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from . import validators
 from .agents import critic, designer
+from .diagnostic import calibrate_classroom_profile, generate_diagnostic_quiz
 from .exporter import (
     build_export_filename,
     export_markdown,
@@ -43,9 +44,13 @@ from .router import RequestRouter
 from .schemas import (
     Activity,
     ActivityPatch,
+    BloomAssessmentItem,
     ChatCitation,
     ClassroomProfile,
     CurriculumSpec,
+    DiagnosticCalibrationRequest,
+    DiagnosticCalibrationResult,
+    DiagnosticQuiz,
     GraphState,
     Issue,
     LessonPlan,
@@ -226,33 +231,99 @@ def _build_grounded_plan(
     tiers = [
         TierTask(
             tier="support",
-            task=f"[Mức A — Hỗ trợ] Dựa vào khung kiến thức mẫu của '{entry.title}', thực hiện theo từng bước gợi ý và kiểm tra lại kết quả trọng tâm.",
+            bloom_level="understand",
+            task=(
+                f"Câu 1 [Nhận biết]: Nêu công thức hoặc kiến thức nền cần nhớ cho bài '{entry.title}'.\n"
+                f"Câu 2 [Thông hiểu]: Dựa vào khung mẫu SGK, áp dụng trực tiếp từng bước gợi ý và kiểm tra lỗi thường gặp ({misconception_note})."
+            ),
             hints=[
                 f"Ôn lại kiến thức nền: {gap_text or 'khái niệm mở đầu trong SGK'}.",
                 f"Tránh lỗi sai phổ biến: {misconception_note}",
             ],
             expected_product=f"Hoàn thành đúng các bước cơ bản của bài toán trọng tâm trong '{entry.title}'.",
-            answer=f"Đáp án chuẩn mức A bám sát nguồn {', '.join(practice_ids) or entry.lesson_id}: áp dụng trực tiếp quy trình từng bước từ định nghĩa/ví dụ SGK.",
+            answer=(
+                f"Câu 1: Nêu đúng công thức/khái niệm nền từ nguồn {', '.join(theory_ids) or entry.lesson_id}.\n"
+                f"Câu 2: Áp dụng trực tiếp quy trình từng bước từ ví dụ mẫu SGK ({', '.join(practice_ids) or entry.lesson_id})."
+            ),
             source_chunk_ids=practice_ids[:2],
         ),
         TierTask(
             tier="standard",
-            task=f"[Mức B — Tiêu chuẩn] Tự lập luận và giải bài tập chuẩn mực của '{entry.title}' theo yêu cầu cần đạt, trình bày rõ các bước biến đổi.",
+            bloom_level="apply",
+            task=(
+                f"Câu 1 [Thông hiểu]: Giải thích ngắn gọn điều kiện áp dụng công thức chính của bài '{entry.title}'.\n"
+                f"Câu 2 [Vận dụng]: Tự lập luận và giải bài tập chuẩn mực của '{entry.title}' theo yêu cầu cần đạt, trình bày rõ các bước biến đổi."
+            ),
             hints=[f"Đối chiếu với ví dụ mẫu SGK ({', '.join(practice_ids) or entry.lesson_id})."],
             expected_product=f"Bài giải hoàn chỉnh, đúng quy trình và kí hiệu toán học cho '{entry.title}'.",
-            answer=f"Đáp án chuẩn mức B ({entry.lesson_id}): trình bày đầy đủ điều kiện, công thức và kết luận khớp ví dụ mẫu SGK.",
+            answer=(
+                f"Câu 1: Nêu đúng điều kiện và ký hiệu trong bài '{entry.title}'.\n"
+                f"Câu 2: Trình bày đầy đủ điều kiện, công thức và kết luận khớp ví dụ mẫu SGK ({', '.join(practice_ids) or entry.lesson_id})."
+            ),
             source_chunk_ids=practice_ids[:2],
         ),
         TierTask(
             tier="extension",
-            task=f"[Mức C — Mở rộng] Giải bài toán vận dụng sâu hơn hoặc biến đổi điều kiện trong phạm vi '{entry.title}' và giải thích lập luận (không dùng kiến thức vượt chương trình).",
+            bloom_level="analyze",
+            task=(
+                f"Câu 1 [Vận dụng]: Giải biến thể bài toán trong phạm vi '{entry.title}' với dữ kiện tổng hợp.\n"
+                f"Câu 2 [Phân tích]: Nhận xét điều kiện ảnh hưởng đến kết quả và kiểm tra tính hợp lý (không dùng kiến thức vượt chương trình)."
+            ),
             hints=[
                 "Chỉ sử dụng kiến thức trong phạm vi Toán 10 KNTT đã học.",
                 f"Không sử dụng khái niệm vượt khung: {', '.join(entry.forbidden_future_concepts[:2]) or 'kiến thức lớp trên'}.",
             ],
             expected_product=f"Lời giải mở rộng chặt chẽ kèm nhận xét tổng quát cho '{entry.title}'.",
-            answer=f"Đáp án chuẩn mức C ({entry.lesson_id}): mở rộng biến thể trong đúng phạm vi bài học và đối chiếu kết quả với nhiệm vụ chung.",
+            answer=(
+                f"Câu 1: Mở rộng biến thể trong đúng phạm vi bài học '{entry.title}'.\n"
+                "Câu 2: Phân tích điều kiện hợp lý và đối chiếu kết quả với nhiệm vụ chung."
+            ),
             source_chunk_ids=practice_ids[:2],
+        ),
+    ]
+
+    exit_ticket = [
+        BloomAssessmentItem(
+            id="ET1",
+            bloom_level="remember",
+            question=f"Nội dung nào thuộc trọng tâm cần nhớ của bài '{entry.title}'?",
+            options=[
+                f"A. {objectives_texts[0]}",
+                "B. Kiến thức đạo hàm lớp 11",
+                "C. Tích phân xác định lớp 12",
+                "D. Số phức nâng cao",
+            ],
+            answer=f"A. Đây là mục tiêu trọng tâm trực tiếp của bài '{entry.title}'.",
+            misconception_target=gap_text or entry.title,
+            source_chunk_ids=theory_ids[:1],
+        ),
+        BloomAssessmentItem(
+            id="ET2",
+            bloom_level="understand",
+            question=f"Khi giải bài tập về '{entry.title}', lỗi sai nào cần tránh nhất?",
+            options=[
+                "A. Kiểm tra kỹ điều kiện bài toán trước khi kết luận.",
+                f"B. {misconception_note}",
+                "C. Đối chiếu lại kết quả bằng ví dụ mẫu SGK.",
+                "D. Trình bày rõ từng bước biến đổi.",
+            ],
+            answer=f"B. Cần tránh lỗi sai phổ biến: {misconception_note}.",
+            misconception_target=misconception_note,
+            source_chunk_ids=practice_ids[:1],
+        ),
+        BloomAssessmentItem(
+            id="ET3",
+            bloom_level="apply",
+            question=f"Thứ tự bước làm đúng nhất để hoàn thành bài toán vận dụng trong '{entry.title}' là gì?",
+            options=[
+                "A. Viết ngay đáp số cuối cùng không cần kiểm tra.",
+                "B. Áp dụng công thức ngẫu nhiên ngoài chương trình.",
+                "C. Xác định dữ kiện & điều kiện → áp dụng công thức đúng → tính toán → đối chiếu kết luận.",
+                "D. Bỏ qua điều kiện dấu và đơn vị.",
+            ],
+            answer="C. Quy trình chuẩn giúp hạn chế sai sót ở mức Vận dụng.",
+            misconception_target=f"Quy trình giải bài '{entry.title}'",
+            source_chunk_ids=review_ids[:1],
         ),
     ]
 
@@ -350,6 +421,7 @@ def _build_grounded_plan(
         buffer_min=buffer_min,
         shared_core_task=shared_core,
         pivot_rules=pivot_rules,
+        exit_ticket=exit_ticket,
         source_chunk_ids=all_chunk_ids,
         review_status="DRAFT",
         warnings=[],
@@ -438,6 +510,29 @@ def read_chunk(chunk_id: str):
     if chunk is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy đoạn nguồn SGK '{chunk_id}'.")
     return chunk.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic Pre-check & 0-PII Class Calibration Endpoints (Bloom Loop)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/lessons/{lesson_id}/diagnostic", response_model=DiagnosticQuiz)
+def create_diagnostic_quiz(lesson_id: str, request: Request):
+    """Generate a scoped 5-minute Bloom-tagged pre-check quiz for a lesson."""
+    client = getattr(request.app.state, "llm_client", None)
+    try:
+        return generate_diagnostic_quiz(lesson_id, llm=client)
+    except KeyError:
+        raise HTTPException(
+            status_code=404, detail=f"Không tìm thấy bài học '{lesson_id}'."
+        ) from None
+
+
+@app.post("/api/diagnostic/calibrate", response_model=DiagnosticCalibrationResult)
+def calibrate_diagnostic(payload: DiagnosticCalibrationRequest):
+    """Compute zero-PII tier ratios (sum == 100%) and suggested learning gaps from class counts."""
+    return calibrate_classroom_profile(payload)
 
 
 # ---------------------------------------------------------------------------

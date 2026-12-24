@@ -251,3 +251,64 @@ def test_groq_json_validate_failed_retries_with_latex_hint(monkeypatch):
     assert len(sent_bodies) == 3
     assert "LaTeX backslashes" in sent_bodies[1]["messages"][2]["content"]
     assert "LaTeX backslashes" in sent_bodies[2]["messages"][2]["content"]
+
+
+def test_from_env_defaults_groq_retry_wait_to_65_and_keeps_non_groq_at_8(tmp_path, monkeypatch):
+    for name in ("LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL", "LLM_TIMEOUT_SECONDS", "LLM_MAX_RETRIES", "LLM_MAX_RETRY_WAIT_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+
+    groq_env = tmp_path / "groq.env"
+    groq_env.write_text(
+        "LLM_API_KEY=fake\nLLM_MODEL=openai/gpt-oss-120b\nLLM_BASE_URL=https://api.groq.com/openai/v1\n",
+        encoding="utf-8",
+    )
+    groq_settings = LLMSettings.from_env(groq_env)
+    assert groq_settings.timeout_seconds == 45
+    assert groq_settings.max_retries == 4
+    assert groq_settings.max_retry_wait_seconds == 65
+
+    other_env = tmp_path / "other.env"
+    other_env.write_text(
+        "LLM_API_KEY=fake\nLLM_MODEL=gpt-4o-mini\nLLM_BASE_URL=https://api.openai.com/v1\n",
+        encoding="utf-8",
+    )
+    other_settings = LLMSettings.from_env(other_env)
+    assert other_settings.timeout_seconds == 20
+    assert other_settings.max_retries == 2
+    assert other_settings.max_retry_wait_seconds == 8
+
+
+def test_groq_413_steps_down_completion_cap_and_retries(monkeypatch):
+    sleeps = []
+    sent_bodies = []
+    monkeypatch.setattr(module, "sleep", sleeps.append)
+    replies = iter([
+        httpx.Response(413),
+        reply('{"score": 10}'),
+    ])
+
+    def send(request):
+        sent_bodies.append(json.loads(request.content))
+        return next(replies)
+
+    with closing(LLMClient(
+        LLMSettings(
+            model="openai/gpt-oss-120b",
+            api_key="key",
+            base_url="https://api.groq.com/openai/v1",
+            max_retries=2,
+            max_retry_wait_seconds=65,
+        ),
+        transport=httpx.MockTransport(send),
+    )) as client:
+        result = client.complete(
+            system_prompt="Draft",
+            user_prompt="Prompt",
+            schema=Answer,
+            operation="lesson_draft",
+            prompt_version="lesson_draft-v3",
+        )
+
+    assert result.score == 10
+    assert [b["max_completion_tokens"] for b in sent_bodies] == [4200, 3000]
+    assert sleeps == [6.0]

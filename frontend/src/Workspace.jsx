@@ -21,6 +21,32 @@ const tierMeta = {
   standard: ["B", "Tiêu chuẩn"],
   extension: ["C", "Mở rộng"],
 };
+const bloomMeta = {
+  remember: { moet: "Nhận biết", badge: "Nhận biết · Bloom 1", short: "Nhớ" },
+  understand: { moet: "Thông hiểu", badge: "Thông hiểu · Bloom 2", short: "Hiểu" },
+  apply: { moet: "Vận dụng", badge: "Vận dụng · Bloom 3", short: "Vận dụng" },
+  analyze: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 4", short: "Phân tích" },
+  evaluate: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 5", short: "Đánh giá" },
+  create: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 6", short: "Sáng tạo" },
+};
+const defaultTierBloom = {
+  support: "understand",
+  standard: "apply",
+  extension: "analyze",
+};
+function resolveTaskBloom(task) {
+  if (task?.bloom_level && bloomMeta[task.bloom_level]) return task.bloom_level;
+  return defaultTierBloom[task?.tier] || "understand";
+}
+function inferObjectiveBloom(text) {
+  const lower = String(text || "").toLowerCase();
+  if (/sáng tạo|thiết kế|đề xuất bài toán|mô hình mới/.test(lower)) return "create";
+  if (/đánh giá|biện luận|phản biện|kiểm chứng/.test(lower)) return "evaluate";
+  if (/phân tích|so sánh|tổng hợp|tối ưu|mở rộng/.test(lower)) return "analyze";
+  if (/vận dụng|giải quyết|mô hình hóa|thực tiễn|thực tế/.test(lower)) return "apply";
+  if (/nhận biết|nêu|phát biểu|kể tên/.test(lower)) return "remember";
+  return "understand";
+}
 const statusLabels = {
   VERIFIED: "Đã kiểm chứng",
   DRAFT: "Bản nháp",
@@ -133,6 +159,196 @@ function NumberField({ id, name, label, unit, value, min, max, onChange, indicat
         <span>{unit}</span>
       </div>
     </div>
+  );
+}
+
+function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile, clearMessage }) {
+  const [quiz, setQuiz] = useState(null);
+  const [loadingQuiz, setLoadingQuiz] = useState(false);
+  const [lowCount, setLowCount] = useState(Math.round((profile.class_size * profile.support_pct) / 100));
+  const [midCount, setMidCount] = useState(Math.round((profile.class_size * profile.standard_pct) / 100));
+  const [highCount, setHighCount] = useState(
+    Math.max(
+      0,
+      profile.class_size -
+        Math.round((profile.class_size * profile.support_pct) / 100) -
+        Math.round((profile.class_size * profile.standard_pct) / 100),
+    ),
+  );
+  const [selectedGaps, setSelectedGaps] = useState([]);
+  const [calibrating, setCalibrating] = useState(false);
+  const [resultNote, setResultNote] = useState(null);
+
+  useEffect(() => {
+    setQuiz(null);
+    setSelectedGaps([]);
+    setResultNote(null);
+  }, [selectedLessonId]);
+
+  const gapCandidates = useMemo(() => {
+    const items = [];
+    const seen = new Set();
+    const push = (val) => {
+      const clean = String(val || "").trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push(clean);
+    };
+    for (const q of quiz?.questions || []) push(q.misconception_target);
+    for (const m of currentLesson?.common_misconceptions || []) push(m);
+    for (const p of currentLesson?.prerequisite_concepts || []) push(p);
+    return items.slice(0, 6);
+  }, [quiz, currentLesson]);
+
+  function toggleGap(gap) {
+    setSelectedGaps((prev) => (prev.includes(gap) ? prev.filter((item) => item !== gap) : [...prev, gap]));
+  }
+
+  async function generateQuiz() {
+    setLoadingQuiz(true);
+    setResultNote(null);
+    try {
+      const data = await api(`/api/lessons/${encodeURIComponent(selectedLessonId)}/diagnostic`, "POST");
+      setQuiz(data);
+      setResultNote({
+        text: `Đã sinh ${data.questions?.length || 0} câu chẩn đoán 5 phút (${data.source_mode === "llm" ? "AI bám SGK" : "chuẩn đề cương"}).`,
+      });
+    } catch (error) {
+      setResultNote({ text: error.message, error: true });
+    } finally {
+      setLoadingQuiz(false);
+    }
+  }
+
+  async function applyCalibration() {
+    const total = Number(lowCount) + Number(midCount) + Number(highCount);
+    if (total < 1 || total > 100) {
+      setResultNote({ text: "Tổng số học sinh phải từ 1 đến 100.", error: true });
+      return;
+    }
+    setCalibrating(true);
+    setResultNote(null);
+    try {
+      const cal = await api("/api/diagnostic/calibrate", "POST", {
+        lesson_id: selectedLessonId,
+        low_count: Number(lowCount),
+        mid_count: Number(midCount),
+        high_count: Number(highCount),
+        missed_misconceptions: selectedGaps,
+      });
+      setProfile((prev) => ({
+        ...prev,
+        class_size: cal.class_size,
+        support_pct: cal.support_pct,
+        standard_pct: cal.standard_pct,
+        extension_pct: cal.extension_pct,
+        learning_gap: cal.learning_gap_text || prev.learning_gap,
+      }));
+      clearMessage();
+      setResultNote({ text: cal.bloom_readiness_summary });
+    } catch (error) {
+      setResultNote({ text: error.message, error: true });
+    } finally {
+      setCalibrating(false);
+    }
+  }
+
+  return (
+    <details className="diagnostic-box">
+      <summary>
+        <span>Chẩn đoán năng lực đầu giờ (Bloom · 0 PII)</span>
+        <small>Tùy chọn</small>
+      </summary>
+      <div className="diagnostic-body">
+        <p className="muted-note">
+          Sinh 4–5 câu khảo sát 5 phút đầu giờ rồi nhập <strong>số lượng học sinh</strong> (không lưu tên/mã HS) để tự tính tỷ lệ 3 nhóm và lỗ hổng kiến thức.
+        </p>
+        <button type="button" className="secondary-button" disabled={loadingQuiz} onClick={generateQuiz}>
+          {loadingQuiz ? "Đang sinh câu chẩn đoán…" : "Sinh bộ câu hỏi chẩn đoán 5 phút"}
+        </button>
+
+        {quiz?.questions?.length > 0 && (
+          <div className="diag-quiz-list">
+            {quiz.questions.map((q) => {
+              const b = bloomMeta[q.bloom_level] || bloomMeta.understand;
+              return (
+                <article key={q.id} className="diag-question">
+                  <div className="diag-q-head">
+                    <strong>{q.id}</strong>
+                    <span className={`bloom-badge bloom-${q.bloom_level || "understand"}`}>{b.badge}</span>
+                  </div>
+                  <p><MathText text={q.question} /></p>
+                  {q.options?.length > 0 && (
+                    <ul>
+                      {q.options.map((opt, idx) => (
+                        <li key={idx}><MathText text={opt} /></li>
+                      ))}
+                    </ul>
+                  )}
+                  <details className="diag-answer">
+                    <summary>Đáp án GV</summary>
+                    <p><MathText text={q.answer} /></p>
+                  </details>
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="diag-calibrate">
+          <span className="picker-label">Nhập thống kê lớp (0 PII) → Tự tính % A / B / C</span>
+          <div className="three-fields">
+            <NumberField
+              id="diag-low"
+              name="diag_low"
+              label="Mức A (0–2)"
+              unit="HS"
+              min={0}
+              max={100}
+              value={lowCount}
+              onChange={(e) => setLowCount(Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : 0)}
+            />
+            <NumberField
+              id="diag-mid"
+              name="diag_mid"
+              label="Mức B (3–4)"
+              unit="HS"
+              min={0}
+              max={100}
+              value={midCount}
+              onChange={(e) => setMidCount(Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : 0)}
+            />
+            <NumberField
+              id="diag-high"
+              name="diag_high"
+              label="Mức C (5–6)"
+              unit="HS"
+              min={0}
+              max={100}
+              value={highCount}
+              onChange={(e) => setHighCount(Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : 0)}
+            />
+          </div>
+          {gapCandidates.length > 0 && (
+            <div className="diag-gaps">
+              <span className="picker-label">Lỗi sai / kiến thức nền nhiều HS vướng:</span>
+              {gapCandidates.map((gap) => (
+                <label key={gap} className="objective-check">
+                  <input type="checkbox" checked={selectedGaps.includes(gap)} onChange={() => toggleGap(gap)} />
+                  <span><MathText text={gap} /></span>
+                </label>
+              ))}
+            </div>
+          )}
+          <button type="button" className="secondary-button diag-apply" disabled={calibrating} onClick={applyCalibration}>
+            {calibrating ? "Đang tính toán…" : "Áp dụng vào Hồ sơ lớp"}
+          </button>
+        </div>
+        <Feedback message={resultNote} />
+      </div>
+    </details>
   );
 }
 
@@ -258,6 +474,13 @@ function Settings({
           <NumberField id="duration" name="duration_min" label="Thời lượng" unit="phút" min={30} max={120} value={profile.duration_min} onChange={change} />
           <NumberField id="size" name="class_size" label="Sĩ số" unit="HS" min={1} max={100} value={profile.class_size} onChange={change} />
         </div>
+        <DiagnosticPanel
+          selectedLessonId={selectedLessonId}
+          currentLesson={currentLesson}
+          profile={profile}
+          setProfile={setProfile}
+          clearMessage={clearMessage}
+        />
         <fieldset className="distribution">
           <legend>Phân bố học sinh <output className={ratio !== 100 ? "invalid" : undefined}>{ratio}%</output></legend>
           <div className="distribution-bar" aria-hidden="true">
@@ -610,7 +833,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
             </div>
           )}
         </div>
-        <h2 id="preview-title">{plan?.title ? <MathText text={plan.title} /> : "Xem trước giáo án"}</h2>
+        <h2 id="preview-title">{plan?.title ? <MathText text={String(plan.title).normalize("NFC")} /> : "Xem trước giáo án"}</h2>
         <p>{plan?.source || loadError || "Đang tải giáo án mẫu…"}</p>
         {plan && (
           <div className="preview-meta" id="preview-meta">
@@ -691,6 +914,80 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                 <p><MathText text={plan.shared_core_task} /></p>
               </div>
             )}
+
+            <h3>Ma trận mục tiêu × Thang đo Bloom (2001)</h3>
+            <div className="table-scroll">
+              <table className="bloom-table">
+                <thead>
+                  <tr>
+                    <th>Mục tiêu</th>
+                    <th>Mức Bộ GD&amp;ĐT</th>
+                    <th>Bậc Bloom</th>
+                    <th>Hoạt động / Tầng</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {plan.objectives.map((item, idx) => {
+                    const level = inferObjectiveBloom(item);
+                    const meta = bloomMeta[level] || bloomMeta.understand;
+                    const linkedTiers = structuredTiers
+                      .filter(({ task }) => (bloomMeta[resolveTaskBloom(task)]?.moet || "") === meta.moet)
+                      .map(({ task }) => `Mức ${tierMeta[task.tier]?.[0] || task.tier}`);
+                    const linkedExit = (plan.exit_ticket || [])
+                      .filter((et) => (bloomMeta[et.bloom_level]?.moet || "") === meta.moet)
+                      .map((et) => et.id);
+                    const linkedText = [...new Set([...linkedTiers, ...linkedExit])].join(", ") || `${plan.activities.length} HĐ trên lớp`;
+                    return (
+                      <tr key={idx}>
+                        <td><strong>MT{idx + 1}:</strong> <MathText text={item} /></td>
+                        <td>{meta.moet}</td>
+                        <td><span className={`bloom-badge bloom-${level}`}>{meta.badge}</span></td>
+                        <td>{linkedText}</td>
+                      </tr>
+                    );
+                  })}
+                  {plan.exit_ticket?.length > 0 && (
+                    <tr>
+                      <td><strong>Exit Ticket ({plan.exit_ticket.length} câu cuối giờ)</strong></td>
+                      <td>Nhận biết / Thông hiểu / Vận dụng</td>
+                      <td><span className="bloom-badge bloom-apply">Bloom 1–3</span></td>
+                      <td>{plan.exit_ticket.map((et) => et.id).join(", ")}</td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <h3>Rubric đánh giá nhanh theo 3 mức</h3>
+            <div className="table-scroll">
+              <table className="bloom-table">
+                <thead>
+                  <tr>
+                    <th>Mức độ</th>
+                    <th>Bậc Bloom</th>
+                    <th>Tiêu chí đạt</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Cần hỗ trợ thêm (Mức A)</strong></td>
+                    <td>Nhận biết → Thông hiểu cơ bản (Bloom 1–2)</td>
+                    <td>Nhận diện đúng công thức/dữ kiện khi có gợi ý từng bước (~{plan.profile.support_pct}% HS).</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Đạt chuẩn (Mức B)</strong></td>
+                    <td>Thông hiểu → Vận dụng (Bloom 2–3)</td>
+                    <td>Tự giải đúng các bước chuẩn SGK, trình bày rõ ký hiệu toán (~{plan.profile.standard_pct}% HS).</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Đạt tốt / Vượt chuẩn (Mức C)</strong></td>
+                    <td>Phân tích → Đánh giá / Sáng tạo (Bloom 4–6)</td>
+                    <td>Phân tích điều kiện, kiểm chứng tính hợp lý hoặc mở rộng trong phạm vi bài (~{plan.profile.extension_pct}% HS).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
             {plan.pivot_rules?.length > 0 && (
               <>
                 <h3>Phương án điều phối linh hoạt (Live Pivot)</h3>
@@ -708,10 +1005,15 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
               <div className="tier-grid">
                 {structuredTiers.map(({ activity, task }, idx) => {
                   const [code, label] = tierMeta[task.tier] || ["?", task.tier];
+                  const bloomKey = resolveTaskBloom(task);
+                  const bloomInfo = bloomMeta[bloomKey] || bloomMeta.understand;
                   return (
                     <article key={`${activity.id}-${task.tier}-${idx}`} className={`tier-card tier-${task.tier}`}>
                       <header>
-                        <span className="tier-badge">Mức {code} — {label}</span>
+                        <div className="badge-row">
+                          <span className="tier-badge">Mức {code} — {label}</span>
+                          <span className={`bloom-badge bloom-${bloomKey}`}>{bloomInfo.badge}</span>
+                        </div>
                         <small><MathText text={activity.title} /></small>
                       </header>
                       <p className="tier-task"><MathText text={task.task} /></p>
@@ -736,6 +1038,33 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
               </ul>
             )}
 
+            {plan.exit_ticket?.length > 0 && (
+              <div className="exit-ticket-box">
+                <h3>Phiếu kiểm tra nhanh cuối giờ (Exit Ticket · 3–5 phút)</h3>
+                <div className="diag-quiz-list">
+                  {plan.exit_ticket.map((item, idx) => {
+                    const b = bloomMeta[item.bloom_level] || bloomMeta.understand;
+                    return (
+                      <article key={item.id || idx} className="diag-question">
+                        <div className="diag-q-head">
+                          <strong>{item.id || `ET${idx + 1}`}</strong>
+                          <span className={`bloom-badge bloom-${item.bloom_level || "understand"}`}>{b.badge}</span>
+                        </div>
+                        <p><MathText text={item.question} /></p>
+                        {item.options?.length > 0 && (
+                          <ul>
+                            {item.options.map((opt, optIdx) => (
+                              <li key={optIdx}><MathText text={opt} /></li>
+                            ))}
+                          </ul>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <details className="answer">
               <summary>Xem đáp án dành cho giáo viên (ẩn khỏi Phiếu học sinh)</summary>
               <p><MathText text={plan.answer} /></p>
@@ -749,6 +1078,16 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                       </p>
                     );
                   })}
+                </div>
+              )}
+              {plan.exit_ticket?.length > 0 && (
+                <div className="tier-answers">
+                  <strong>Đáp án Exit Ticket:</strong>
+                  {plan.exit_ticket.map((item, idx) => (
+                    <p key={`et-ans-${item.id || idx}`}>
+                      <strong>{item.id || `ET${idx + 1}`}:</strong> <MathText text={item.answer} />
+                    </p>
+                  ))}
                 </div>
               )}
             </details>
