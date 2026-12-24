@@ -66,6 +66,8 @@ def settle_answers(
         key = question.id.casefold()
         verdict = reviewed.get(key)
         result = verdict.result if verdict is not None else ""
+        field_path = question.field_path
+        suggestion = "Tự giải lại câu này rồi sửa đáp án; nếu đề hoặc các phương án có lỗi thì sửa cả phần đó."
         if solutions is not None:
             solved = solutions.get(key)
             if solved is None:
@@ -76,6 +78,13 @@ def settle_answers(
                 if found is None:
                     continue
                 verdict = AnswerVerdict(id=question.id, result=solved.result, correct=found == stated)
+                if found == "NONE":
+                    # Choosing another letter cannot repair this, so the finding points at the options.
+                    field_path = question.field_path.removesuffix("answer") + "options"
+                    suggestion = (
+                        "Đổi chữ cái là chưa đủ. Sửa options để đúng một phương án bằng kết quả trên; nếu dữ kiện "
+                        "trong đề mâu thuẫn thì sửa question cho đúng. Sau đó ghi lại answer."
+                    )
                 result = f"{solved.result} ({'không có đúng một phương án đúng' if found == 'NONE' else f'phương án {found}'})"
             else:
                 result = result or solved.result
@@ -88,14 +97,28 @@ def settle_answers(
                 source="critic",
                 code="ANSWER_INCORRECT",
                 activity_id=question.activity_id,
-                field_path=question.field_path,
+                field_path=field_path,
                 evidence=f"Giải lại câu {question.id} được: {result[:400] or 'kết quả khác'}. Đáp án đang ghi không khớp.",
-                suggestion="Tự giải lại câu này rồi sửa đáp án; nếu đề hoặc các phương án có lỗi thì sửa cả phần đó.",
+                suggestion=suggestion,
             ))
     # The finding built here carries the recomputed result, so a second one about the same answer adds nothing.
-    settled_paths = {issue.field_path for issue in issues}
-    kept = [issue for issue in review.issues if issue.field_path not in settled_paths]
+    wrong_ids = {verdict.id for verdict in verdicts if not verdict.correct}
+    settled_paths = {question.field_path for question in plan_questions(plan) if question.id in wrong_ids}
+    exit_answer_wrong = any(path.startswith("exit_ticket") for path in settled_paths)
+    kept = [
+        issue for issue in review.issues
+        if issue.field_path not in settled_paths and not (exit_answer_wrong and _is_about_exit_answers(issue))
+    ]
     return review.model_copy(update={"answer_checks": verdicts, "issues": [*kept, *issues]})
+
+
+def _is_about_exit_answers(issue: Issue) -> bool:
+    """Whether a reviewer finding filed under the plan summary really discusses exit-ticket answers.
+
+    Its advice comes from someone who has read the stored answer, and may contradict the recomputed result.
+    """
+    text = f"{issue.code} {issue.evidence}".casefold().replace("_", " ")
+    return issue.activity_id is None and issue.field_path == "answer" and "exit ticket" in text
 
 
 def _solved_choice(solved: SolvedQuestion) -> str | None:

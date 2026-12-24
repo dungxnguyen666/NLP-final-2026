@@ -98,8 +98,8 @@ def test_reviews_v2_and_stops_at_first_unblocked_plan(monkeypatch, workflow_inpu
 
     assert validated == [0, 1, 2]
     assert [call.schema_name for call in llm.calls] == [
-        "CurriculumSpec", "LessonPlan", "IndependentSolutions", "ReviewResult",
-        "PlanPatchReply", "IndependentSolutions", "ReviewResult", "PlanPatchReply", "IndependentSolutions", "ReviewResult",
+        "CurriculumSpec", "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult",
+        "PlanPatchReply", "IndependentSolutions", "AnswerComparison", "ReviewResult", "PlanPatchReply", "IndependentSolutions", "AnswerComparison", "ReviewResult",
     ]
     assert result.status == result.plan.review_status == "VERIFIED"
     assert result.attempt == result.plan.version == 2
@@ -119,7 +119,7 @@ def test_clean_draft_exits_without_repair(monkeypatch, workflow_inputs):
     result = graph.run_graph(state)
     assert result.status == "VERIFIED"
     assert result.attempt == 0
-    assert [call.schema_name for call in llm.calls] == ["CurriculumSpec", "LessonPlan", "IndependentSolutions", "ReviewResult"]
+    assert [call.schema_name for call in llm.calls] == ["CurriculumSpec", "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult"]
 
 
 def test_wrong_exit_ticket_answer_is_repaired_in_place(monkeypatch, workflow_inputs):
@@ -195,7 +195,7 @@ def test_real_math_results_are_saved_and_trigger_patch(monkeypatch, workflow_inp
 
     assert result.status == "VERIFIED", result.hard_issues
     assert [call.schema_name for call in llm.calls] == [
-        "LessonPlan", "IndependentSolutions", "ReviewResult", "PlanPatchReply", "IndependentSolutions", "ReviewResult",
+        "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult", "PlanPatchReply", "IndependentSolutions", "AnswerComparison", "ReviewResult",
     ]
     first, final = result.history
     assert first.math_results[0].status == "FAIL"
@@ -302,7 +302,7 @@ def test_global_blocker_redrafts_and_reviews_with_same_scope(monkeypatch, workfl
     assert result.attempt == result.plan.version == 1
     assert result.plan.worksheet == rewritten.worksheet
     assert result.plan.parent_id == result.history[0].plan.id
-    assert json.loads(llm.calls[4].user_prompt)["repair_issues"][0]["code"] == "TIME"
+    assert json.loads(llm.calls[5].user_prompt)["repair_issues"][0]["code"] == "TIME"
 
 
 def test_exhausted_repairs_select_best_reviewed_version(monkeypatch, workflow_inputs):
@@ -453,7 +453,7 @@ def test_fabricated_citation_is_removed_without_llm_patch(monkeypatch, workflow_
     result = graph.run_graph(state)
 
     assert [call.schema_name for call in llm.calls] == [
-        "CurriculumSpec", "LessonPlan", "IndependentSolutions", "ReviewResult", "IndependentSolutions", "ReviewResult",
+        "CurriculumSpec", "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult", "IndependentSolutions", "AnswerComparison", "ReviewResult",
     ]
     assert any(issue.code == "CITATION_NOT_FOUND" for issue in result.history[0].hard_issues)
     assert result.plan.activities[2].source_chunk_ids == plan.activities[2].source_chunk_ids
