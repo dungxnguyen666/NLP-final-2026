@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from backend.api import app
 from backend.schemas import SCHEMA_VERSION, LessonPlan
+from tests.fixtures.export_text import is_hidden, shown
 
 PROFILES = {
     "A": {
@@ -58,7 +59,7 @@ def test_create_plan_with_benchmark_profiles(profile_name):
     plan = LessonPlan.model_validate(response.json())
     assert plan.version == 1
     assert plan.lesson_id == "B16"
-    assert sum(activity.minutes for activity in plan.activities) == PROFILES[profile_name]["duration_min"]
+    assert sum(activity.minutes for activity in plan.activities) + plan.buffer_min == PROFILES[profile_name]["duration_min"]
 
 
 def test_create_plan_rejects_invalid_percentage_sum():
@@ -102,7 +103,7 @@ def test_patch_activity_versioning_markdown_export_and_session_isolation():
         )
 
         # Markdown export matches updated version and contains Vietnamese content
-        markdown = owner.get(f"/api/plans/{plan_v2['id']}/markdown")
+        markdown = owner.get(f"/api/plans/{plan_v2['id']}/markdown?include_answers=true")
         assert markdown.status_code == 200
         assert "# Hàm số bậc hai" in markdown.text
         assert "Cả lớp khảo sát y = x^2 - 4x + 3" in markdown.text
@@ -204,7 +205,7 @@ def test_patch_activity_preserves_other_activities_and_supports_rollback():
 
         student_md = exporter.export_plan(LessonPlan.model_validate(v2), fmt="md", include_answers=False)
         assert isinstance(student_md, str)
-        assert v2["answer"] not in student_md
+        assert is_hidden(v2["answer"], student_md)
         assert "Đáp án dành cho giáo viên" not in student_md
 
 
@@ -270,7 +271,7 @@ def test_week3_export_docx_pdf_md_integrity_and_zero_student_answer_leakage():
         md_student = client.get(f"/api/plans/{plan_id}/export?fmt=md&include_answers=false")
         assert md_teacher.status_code == 200 and md_student.status_code == 200
         assert plan["answer"] in md_teacher.text
-        assert plan["answer"] not in md_student.text
+        assert is_hidden(plan["answer"], md_student.text)
 
         # 2. DOCX
         docx_teacher = client.get(f"/api/plans/{plan_id}/export?fmt=docx&include_answers=true")
@@ -279,11 +280,11 @@ def test_week3_export_docx_pdf_md_integrity_and_zero_student_answer_leakage():
         teacher_doc = Document(io.BytesIO(docx_teacher.content))
         teacher_text = "\n".join(p.text for p in teacher_doc.paragraphs)
         assert plan["title"] in teacher_text
-        assert plan["answer"] in teacher_text
+        assert shown(plan["answer"]) in teacher_text
 
         with zipfile.ZipFile(io.BytesIO(docx_student.content), "r") as zf:
             student_xml = zf.read("word/document.xml").decode("utf-8")
-        assert plan["answer"] not in student_xml
+        assert is_hidden(plan["answer"], student_xml)
         assert "đáp án" not in student_xml.lower()
 
         # 3. PDF (P1)
@@ -296,7 +297,7 @@ def test_week3_export_docx_pdf_md_integrity_and_zero_student_answer_leakage():
             student_pdf_text = "\n".join(page.get_text() for page in pdf_doc)
         finally:
             pdf_doc.close()
-        assert plan["answer"] not in student_pdf_text
+        assert is_hidden(plan["answer"], student_pdf_text)
         assert "đáp án" not in student_pdf_text.lower()
 
 

@@ -6,11 +6,13 @@ import ast
 import concurrent.futures
 import re
 import time
+from itertools import combinations
 from typing import Any
 
 from sympy import Rational, binomial, factorial, ff, simplify, sqrt
 
 from .schemas import (
+    NUMERIC_EXPRESSION_PATTERN,
     BinomialTermSpec,
     ClassicalProbabilitySpec,
     CombinatoricsSpec,
@@ -28,7 +30,7 @@ from .schemas import (
     _parse_rational,
 )
 
-_NUMERIC_EXPR_RE = re.compile(r"^[0-9+\-*/().\s]+$")
+_NUMERIC_EXPR_RE = re.compile(NUMERIC_EXPRESSION_PATTERN)
 _MAX_EXPR_LENGTH = 120
 _MAX_AST_NODES = 128
 _MAX_POW_EXPONENT = 20
@@ -105,6 +107,17 @@ def _check_rational_size(value: Rational) -> Rational:
     if value.p.bit_length() > _MAX_RATIONAL_BITS or value.q.bit_length() > _MAX_RATIONAL_BITS:
         raise OverflowError("Intermediate rational value exceeds safe bit-length limit.")
     return value
+
+
+def _matches_declared(computed: Rational, declared: NumberLike) -> bool:
+    """Compare exactly, but accept a declared decimal that is the computed value rounded to the same digits."""
+    expected = _to_rational(declared)
+    difference = simplify(computed - expected)
+    if difference == 0:
+        return True
+    decimals = len(str(declared).strip().partition(".")[2]) if re.fullmatch(r"\s*[+-]?\d+\.\d+\s*", str(declared)) else 0
+    # Half a unit in the last place; whole numbers must be exact.
+    return decimals > 0 and abs(difference) <= Rational(1, 2 * 10**decimals)
 
 
 def _format_rational(value: Rational) -> str:
@@ -214,7 +227,24 @@ def _eval_numeric_ast(node: ast.AST, counter: list[int]) -> Rational:
 
         raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")
 
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        numbers = [arg.value for arg in node.args if isinstance(arg, ast.Constant) and type(arg.value) is int]
+        if len(numbers) != len(node.args) or len(numbers) != {"C": 2, "A": 2, "P": 1}.get(node.func.id):
+            raise ValueError("Only C(n,k), A(n,k) and P(n) with whole numbers are supported.")
+        return _check_rational_size(Rational(_count(node.func.id, *numbers)))
+
     raise ValueError(f"Unsupported AST node: {type(node).__name__}")
+
+
+def _count(operation: str, n: int, k: int | None = None) -> int:
+    """C(n, k), A(n, k) or P(n) within the range used at school."""
+    if not (0 <= n <= 100):
+        raise ValueError("Parameter 'n' must satisfy 0 <= n <= 100.")
+    if operation == "P":
+        return int(factorial(n))
+    if k is None or not (0 <= k <= n):
+        raise ValueError(f"Operation '{operation}' requires 0 <= k <= n.")
+    return int(binomial(n, k)) if operation == "C" else int(ff(n, k))
 
 
 def _verify_quadratic_vertex(spec: QuadraticVertexSpec) -> MathVerificationResult:
@@ -317,26 +347,12 @@ def _verify_quadratic_roots(spec: QuadraticRootsSpec) -> MathVerificationResult:
 def _verify_combinatorics(spec: CombinatoricsSpec) -> MathVerificationResult:
     n = spec.n
     k = spec.k
-    if not (0 <= n <= 100):
-        raise ValueError("Parameter 'n' must satisfy 0 <= n <= 100.")
-
-    if spec.operation == "C":
-        if k is None or not (0 <= k <= n):
-            raise ValueError("Operation 'C' requires 0 <= k <= n.")
-        computed = int(binomial(n, k))
-        expr_label = f"C({n}, {k})"
-    elif spec.operation == "A":
-        if k is None or not (0 <= k <= n):
-            raise ValueError("Operation 'A' requires 0 <= k <= n.")
-        computed = int(ff(n, k))
-        expr_label = f"A({n}, {k})"
-    elif spec.operation == "P":
-        if k is not None and k != n:
-            raise ValueError("Operation 'P' requires k to be omitted or equal to n.")
-        computed = int(factorial(n))
-        expr_label = f"P({n})"
-    else:
+    if spec.operation not in ("C", "A", "P"):
         raise ValueError(f"Unsupported combinatorics operation: {spec.operation!r}")
+    if spec.operation == "P" and k is not None and k != n:
+        raise ValueError("Operation 'P' requires k to be omitted or equal to n.")
+    computed = _count(spec.operation, n, k)
+    expr_label = f"P({n})" if spec.operation == "P" else f"{spec.operation}({n}, {k})"
 
     passed = computed == spec.expected_value
     return MathVerificationResult(
@@ -356,7 +372,7 @@ def _verify_numeric_expression(spec: NumericExpressionSpec) -> MathVerificationR
     tree = ast.parse(expr, mode="eval")
     computed = simplify(_eval_numeric_ast(tree, [0]))
     expected = _to_rational(spec.expected_value)
-    passed = simplify(computed - expected) == 0
+    passed = _matches_declared(computed, spec.expected_value)
 
     return MathVerificationResult(
         status="PASS" if passed else "FAIL",
@@ -383,7 +399,29 @@ def _canonicalize_set(items: list[int | str]) -> list[int | str]:
     return sorted(result, key=lambda v: (0, v) if isinstance(v, int) else (1, v))
 
 
+_INTERVAL_ELEMENT_RE = re.compile(r"[<>≤≥∞]|\\(?:le|ge|lt|gt|infty|mathbb)|^[\[\]].*[;,]|[;,].*[\[\]]$")
+_PAIR_ELEMENT_RE = re.compile(r"^\(.*[;,].*\)$")
+
+
+def _describes_interval(spec: FiniteSetSpec) -> bool:
+    """Tell whether an infinite set such as "(-2;3]" or "1 < x <= 3" was declared as a single set element."""
+    elements = [value.strip() for value in (*spec.set_a, *spec.set_b, *spec.expected_set) if isinstance(value, str)]
+    if any(_INTERVAL_ELEMENT_RE.search(value) for value in elements):
+        return True
+    # "(1;3)" may also be a point, but one lone pair on each side is how a model writes two open intervals.
+    return len(spec.set_a) == len(spec.set_b) == 1 and all(
+        isinstance(value, str) and _PAIR_ELEMENT_RE.match(value.strip()) for value in (*spec.set_a, *spec.set_b)
+    )
+
+
 def _verify_finite_set(spec: FiniteSetSpec) -> MathVerificationResult:
+    if _describes_interval(spec):
+        # Comparing intervals as plain labels would reject a correct answer or confirm a wrong one.
+        return MathVerificationResult(
+            status="UNSUPPORTED",
+            problem_type=spec.problem_type,
+            reason="Phép toán trên khoảng, đoạn hoặc nửa khoảng chưa được kiểm chứng tự động; cần giáo viên soát đáp án.",
+        )
     set_a_list = _canonicalize_set(spec.set_a)
     set_b_list = _canonicalize_set(spec.set_b)
     expected_list = _canonicalize_set(spec.expected_set)
@@ -468,7 +506,7 @@ def _verify_sample_stats(spec: SampleStatsSpec) -> MathVerificationResult:
     else:
         raise ValueError(f"Unsupported sample_stats metric: {spec.metric!r}")
 
-    passed = simplify(computed - expected) == 0
+    passed = _matches_declared(computed, spec.expected_value)
     return MathVerificationResult(
         status="PASS" if passed else "FAIL",
         problem_type=spec.problem_type,
@@ -490,7 +528,7 @@ def _verify_classical_probability(spec: ClassicalProbabilitySpec) -> MathVerific
         raise ValueError("Probability must lie in [0, 1].")
 
     computed = Rational(spec.favorable, spec.total)
-    passed = simplify(computed - expected) == 0
+    passed = _matches_declared(computed, spec.expected_probability)
 
     return MathVerificationResult(
         status="PASS" if passed else "FAIL",
@@ -855,6 +893,70 @@ def _detect_set_operations(text: str) -> set[str]:
     return ops
 
 
+_VIETNAMESE_COUNTS = {
+    "một": 1, "hai": 2, "ba": 3, "bốn": 4, "năm": 5, "sáu": 6, "bảy": 7, "tám": 8, "chín": 9, "mười": 10,
+}
+_COUNT_WORD_RE = re.compile(rf"(?<!\w)(?:{'|'.join(_VIETNAMESE_COUNTS)})(?!\w)", re.IGNORECASE)
+_COUNT_CONDITION_RE = re.compile(
+    r"(?<!\w)(?:có\s+cả|ít\s+nhất|nhiều\s+nhất|tối\s+thiểu|tối\s+đa|không\s+quá|cạnh\s+nhau|xen\s+kẽ)(?!\w)",
+    re.IGNORECASE,
+)
+_SECOND_QUESTION_RE = re.compile(r"(?<!\w)Câu\s*2(?!\d)", re.IGNORECASE)
+_QUESTION_LABEL_RE = re.compile(r"(?<!\w)Câu\s*\d+", re.IGNORECASE)
+
+
+def _counting_story_warning(task: str, spec: CombinatoricsSpec) -> str | None:
+    """Check that one C/A/P formula can describe a counting task written in words.
+
+    SymPy only recomputes the declared formula. If that formula is not the task, a wrong answer would still PASS.
+    """
+    story = _QUESTION_LABEL_RE.sub(" ", task)
+    digits = [int(value) for value in _extract_numeric_tokens(story) if value.is_integer and value >= 0]
+    numbers = digits + [_VIETNAMESE_COUNTS[word.lower()] for word in _COUNT_WORD_RE.findall(story)]
+    # n may be given, be a total ("6 nam và 4 nữ"), or be the length of a list ("các chữ số 1, 3, 5, 7").
+    totals = {*numbers, len(digits), *(sum(group) for size in (2, 3) for group in combinations(numbers[:12], size))}
+    if spec.n not in totals or (spec.k is not None and spec.k not in numbers):
+        return (
+            f"Đề không có dữ kiện ứng với công thức kiểm chứng ({spec.operation}, n={spec.n}, k={spec.k}); "
+            "kết quả SymPy có thể thuộc một bài toán khác."
+        )
+    if _COUNT_CONDITION_RE.search(_SECOND_QUESTION_RE.split(task, maxsplit=1)[0]):
+        return (
+            f"Đề có điều kiện chọn hoặc xếp, nhưng kiểm chứng chỉ dùng một công thức "
+            f"({spec.operation}, n={spec.n}, k={spec.k})."
+        )
+    return None
+
+
+def counting_formula_warning(tier: TierTask) -> str | None:
+    """Say why the declared C/A/P formula does not describe the task, whatever result it gives."""
+    spec = tier.verification
+    if not isinstance(spec, CombinatoricsSpec):
+        return None
+    norm_task = _normalize_latex_math(tier.task)
+    calls: list[tuple[str, int, int | None]] = []
+    for op, raw_n, raw_k in _COMBINATORICS_CALL_RE.findall(norm_task):
+        if op in ("C", "A") and raw_k:
+            calls.append((op, int(raw_n), int(raw_k)))
+        elif op == "P" and not raw_k:
+            calls.append((op, int(raw_n), None))
+    for m in _COMBINATORICS_LATEX_RE.finditer(norm_task):
+        if m.group(1):
+            calls.append((m.group(1), int(m.group(2)), int(m.group(3))))
+        elif m.group(4):
+            calls.append((m.group(4), int(m.group(6)), int(m.group(5))))
+        elif m.group(7):
+            calls.append(("P", int(m.group(8)), None))
+    if not calls:
+        return _counting_story_warning(norm_task, spec)
+    if any(op == spec.operation and n == spec.n and k == spec.k for op, n, k in calls):
+        return None
+    return (
+        f"Biểu thức tổ hợp trong đề {calls} không khớp với verification "
+        f"({spec.operation}, n={spec.n}, k={spec.k})."
+    )
+
+
 def check_tier_spec_consistency(tier: TierTask) -> list[str]:
     """Detect clear numeric contradictions between tier.task / tier.answer and tier.verification."""
     spec = tier.verification
@@ -928,27 +1030,8 @@ def check_tier_spec_consistency(tier: TierTask) -> list[str]:
                 )
 
     elif isinstance(spec, CombinatoricsSpec):
-        calls: list[tuple[str, int, int | None]] = []
-        for op, raw_n, raw_k in _COMBINATORICS_CALL_RE.findall(norm_task):
-            if op in ("C", "A") and raw_k:
-                calls.append((op, int(raw_n), int(raw_k)))
-            elif op == "P" and not raw_k:
-                calls.append((op, int(raw_n), None))
-        for m in _COMBINATORICS_LATEX_RE.finditer(norm_task):
-            if m.group(1):
-                calls.append((m.group(1), int(m.group(2)), int(m.group(3))))
-            elif m.group(4):
-                calls.append((m.group(4), int(m.group(6)), int(m.group(5))))
-            elif m.group(7):
-                calls.append(("P", int(m.group(8)), None))
-        if calls and not any(
-            op == spec.operation and n == spec.n and k == spec.k
-            for op, n, k in calls
-        ):
-            warnings.append(
-                f"Biểu thức tổ hợp trong đề {calls} không khớp với verification "
-                f"({spec.operation}, n={spec.n}, k={spec.k})."
-            )
+        if formula_warning := counting_formula_warning(tier):
+            warnings.append(formula_warning)
         ans_nums = set(_extract_numeric_tokens(norm_answer))
         if ans_nums and Rational(spec.expected_value) not in ans_nums:
             warnings.append(

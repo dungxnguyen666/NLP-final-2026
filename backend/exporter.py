@@ -31,13 +31,16 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Inches, Pt, RGBColor
 
 from .bloom import (
+    BLOOM_MOET_NOTE,
     build_bloom_matrix,
     build_bloom_rubric,
     format_bloom_badge,
     resolve_tier_bloom,
 )
 from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
+from .math_verifier import verify_plan_math
 from .plotter import render_plot
+from .quality_gate import math_coverage_note
 from .schemas import (
     Activity,
     ExportFormat,
@@ -54,6 +57,7 @@ from .schemas import (
     TierTask,
     _parse_rational,
 )
+from .student_safety import student_safe_plan
 from .validators import map_citation_pages
 
 logger = logging.getLogger(__name__)
@@ -79,7 +83,7 @@ BLOCK_TYPE_LABELS: dict[str, str] = {
 }
 
 REVIEW_STATUS_LABELS: dict[str, str] = {
-    "VERIFIED": "ĐÃ KIỂM CHỨNG",
+    "VERIFIED": "ĐÃ QUA KIỂM ĐỊNH TỰ ĐỘNG",
     "DRAFT": "BẢN NHÁP",
     "NEEDS_REVIEW": "CẦN GIÁO VIÊN RÀ SOÁT",
 }
@@ -134,6 +138,9 @@ _EXPORT_WARNING_MESSAGES: dict[str, str] = {
     ),
     "INVALID_CITATION": (
         "Một vài trích dẫn nguồn SGK chưa hợp lệ — vui lòng kiểm tra bảng nguồn SGK ở cuối giáo án."
+    ),
+    "ANSWER_LEAK_IN_STUDENT_TEXT": (
+        "Có gợi ý hoặc đề bài ghi sẵn đáp án — hệ thống đã ẩn câu đó trong phiếu học sinh, giáo viên nên viết lại."
     ),
 }
 
@@ -232,7 +239,7 @@ def _summarize_export_warnings(warnings: Sequence[str] | None, review_status: st
             unsupported_count += 1
             continue
         if code == "MATH_VERIFICATION_FAILED":
-            core = re.split(r"\s*Cập nhật đáp án và verification", detail, maxsplit=1)[0].strip()
+            core = re.split(r"\s*(?:Cập nhật đáp án và verification|Tự giải lại đề trước khi sửa)", detail, maxsplit=1)[0].strip()
             msg = f"Phát hiện phép tính sai lệch so với SymPy: {core}" if core else "Phát hiện phép tính sai lệch so với kiểm chứng SymPy."
             if msg not in summarized:
                 summarized.append(msg)
@@ -326,7 +333,18 @@ def _collect_source_chunk_ids(plan: LessonPlan) -> list[str]:
         add(act.source_chunk_ids)
         for task in act.tiers:
             add(task.source_chunk_ids)
+    for item in plan.exit_ticket:
+        add(item.source_chunk_ids)
     return ordered
+
+
+def _status_banner_lines(plan: LessonPlan) -> list[str]:
+    """Explain the review status to the teacher, including what SymPy did not check."""
+    lines = _summarize_export_warnings(plan.warnings, plan.review_status)
+    if plan.review_status == "DRAFT" and not lines:
+        lines.append("Bản nháp chưa qua kiểm định. Giáo viên cần rà soát trước khi dùng.")
+    lines.append(math_coverage_note(plan, verify_plan_math(plan)))
+    return lines
 
 
 def _resolve_citation_page_map(
@@ -411,9 +429,12 @@ def export_plan(
     plan: LessonPlan,
     fmt: ExportFormat = "md",
     *,
-    include_answers: bool = True,
+    include_answers: bool = False,
 ) -> bytes | str:
-    """Export a validated LessonPlan into Markdown, DOCX, or PDF without calling an LLM."""
+    """Export a validated LessonPlan into Markdown, DOCX, or PDF without calling an LLM.
+
+    The student edition is the default, so forgetting the flag can never hand out the answer key.
+    """
     if fmt == "md":
         return export_markdown(plan, include_answers=include_answers)
     if fmt == "docx":
@@ -435,6 +456,8 @@ def export_markdown(
     chunk_lookup: Mapping[str, TextbookChunk] | None = None,
 ) -> str:
     """Render a LessonPlan into clean Markdown with optional teacher answer key."""
+    if not include_answers:
+        plan = student_safe_plan(plan)
     lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
     grouped_tiers = _collect_tiered_tasks(plan)
     has_tiers = _has_structured_tiers(grouped_tiers)
@@ -450,12 +473,8 @@ def export_markdown(
     if include_answers:
         status_label = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
         lines.extend(["", f"**Trạng thái kiểm chứng:** {status_label}"])
-        if plan.review_status == "NEEDS_REVIEW" or plan.warnings:
-            lines.extend(["", "> **Cảnh báo rà soát:**"])
-            if plan.warnings:
-                lines.extend(f"> - {warning}" for warning in plan.warnings)
-            else:
-                lines.append("> - Giáo án cần giáo viên rà soát lại trước khi sử dụng trên lớp.")
+        lines.extend(["", "> **Ghi chú rà soát:**"])
+        lines.extend(f"> - {line}" for line in _status_banner_lines(plan))
 
         lines.extend(["", "## Thông tin lớp học", ""])
         lines.extend(f"- {item}" for item in _format_profile_summary(plan))
@@ -501,13 +520,14 @@ def export_markdown(
         matrix_rows = build_bloom_matrix(plan)
         if matrix_rows:
             lines.extend(["", "## Ma trận mục tiêu × Thang đo Bloom (2001)", ""])
-            lines.append("| Mục tiêu | Mức Bộ GD&ĐT | Bậc Bloom | Hoạt động / Tầng | Tiêu chí đạt |")
+            lines.append("| Mục tiêu | Mức nhận thức | Bậc Bloom | Hoạt động / Tầng | Tiêu chí đạt |")
             lines.append("|---|---|---|---|---|")
             for row in matrix_rows:
                 lines.append(
                     f"| {row['objective']} | {row['moet_level']} | {row['bloom_label']} | "
                     f"{row['activities_or_tiers']} | {row['assessment_criteria']} |"
                 )
+            lines.extend(["", f"*{BLOOM_MOET_NOTE}*"])
 
     lines.extend(["", "## Phiếu phân hóa"])
     if has_tiers:
@@ -596,6 +616,9 @@ _RICH_MATH_DELIM_RE = re.compile(
 _BARE_COMB_MATH_RE = re.compile(
     r"(?<![A-Za-z0-9_])([CAP]_(\{[^{}]+\}|[0-9n])\^(\{[^{}]+\}|[0-9k])|P_(\{[^{}]+\}|[0-9]+|n))(?![A-Za-z0-9_])"
 )
+# Models often forget the $ around math, so powers such as x^2 and commands such as \exists appear in plain text.
+_BARE_POWER_RE = re.compile(r"(?<=[A-Za-z0-9)])\^(?:\{([^{}]+)\}|([+-]?\d+|[nk](?![A-Za-z0-9])))")
+_BARE_COMMAND_RE = re.compile(r"\\[A-Za-z]{2,}")
 _LATEX_SYMBOL_MAP: tuple[tuple[str, str], ...] = (
     (r"\mathbb{R}", "ℝ"),
     (r"\mathbb{N}", "ℕ"),
@@ -627,6 +650,34 @@ _LATEX_SYMBOL_MAP: tuple[tuple[str, str], ...] = (
     (r"\ne", "≠"),
     (r"\pm", "±"),
     (r"\pi", "π"),
+    (r"\varnothing", "∅"),
+    (r"\emptyset", "∅"),
+    (r"\complement", "∁"),
+    (r"\supset", "⊃"),
+    (r"\supseteq", "⊇"),
+    (r"\mapsto", "↦"),
+    (r"\iff", "⇔"),
+    (r"\implies", "⇒"),
+    (r"\ldots", "…"),
+    (r"\cdots", "⋯"),
+    (r"\dots", "…"),
+    (r"\lbrace", "{"),
+    (r"\rbrace", "}"),
+    (r"\mid", "|"),
+    (r"\nmid", "∤"),
+    (r"\neg", "¬"),
+    (r"\lnot", "¬"),
+    (r"\land", "∧"),
+    (r"\wedge", "∧"),
+    (r"\lor", "∨"),
+    (r"\vee", "∨"),
+    (r"\equiv", "≡"),
+    (r"\alpha", "α"),
+    (r"\beta", "β"),
+    (r"\degree", "°"),
+    (r"\circ", "∘"),
+    (r"\div", "÷"),
+    (r"\sum", "∑"),
     (r"\in", "∈"),
     (r"\to", "→"),
 )
@@ -634,6 +685,15 @@ _LATEX_NOISE_RE = re.compile(r"\\(?:left|right|[Bb]igg?[lr]?)(?![A-Za-z])")
 _LATEX_SPACING_RE = re.compile(r"\\(?:quad|qquad|,|;|!)")
 _BRACED_CMD_RE = re.compile(r"\\(?:text|mathrm|textbf|operatorname)\{([^{}]*)\}")
 _OVERLINE_RE = re.compile(r"\\(?:overline|bar)\{([^{}]*)\}")
+_CASES_RE = re.compile(r"\\begin\{(cases|aligned|array)\}(?:\{[^{}]*\})?([\s\S]*?)\\end\{\1\}")
+_BINOM_RE = re.compile(r"\\[dt]?binom\{([^{}]*)\}\{([^{}]*)\}")
+
+
+def _flatten_cases(match: re.Match[str]) -> str:
+    """Write a system on one line, "{ a; b", because DOCX/PDF text runs cannot stack rows."""
+    rows = [re.sub(r"\s*&\s*", " ", row).strip() for row in re.split(r"\\\\", match.group(2))]
+    body = "; ".join(row for row in rows if row)
+    return r"\{ " + body if match.group(1) == "cases" else body
 
 
 def _read_braced_group(src: str, pos: int) -> tuple[str, int] | None:
@@ -715,6 +775,8 @@ def _normalize_latex_expr(expr: str) -> str:
     cleaned = re.sub(r"(?<!\\)\bDelta\b", "Δ", cleaned)
     cleaned = re.sub(r"(?<!\\)\bOmega\b", "Ω", cleaned)
     cleaned = cleaned.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
+    cleaned = _CASES_RE.sub(_flatten_cases, cleaned)
+    cleaned = _BINOM_RE.sub(r"C_{\1}^{\2}", cleaned)
     cleaned = _replace_frac_and_sqrt(cleaned)
     cleaned = _BRACED_CMD_RE.sub(r"\1", cleaned)
     cleaned = _OVERLINE_RE.sub(lambda m: m.group(1) + "\u0304", cleaned)
@@ -779,16 +841,26 @@ def _tokenize_rich_math(text: str | None) -> list[tuple[str, str]]:
         else:
             segs.append((kind, val))
 
+    def emit_powers(chunk: str) -> None:
+        p = 0
+        for bm in _BARE_POWER_RE.finditer(chunk):
+            push("text", chunk[p : bm.start()])
+            push("sup", bm.group(1) or bm.group(2))
+            p = bm.end()
+        push("text", chunk[p:])
+
     def emit_plain(chunk: str) -> None:
+        if _BARE_COMMAND_RE.search(chunk):
+            stripped = chunk.strip()
+            start = chunk.index(stripped)
+            chunk = chunk[:start] + _normalize_latex_expr(stripped) + chunk[start + len(stripped):]
         p = 0
         for bm in _BARE_COMB_MATH_RE.finditer(chunk):
-            if bm.start() > p:
-                push("text", chunk[p : bm.start()])
+            emit_powers(chunk[p : bm.start()])
             for k, v in _parse_scripts_to_segments(bm.group(0)):
                 push(k, v)
             p = bm.end()
-        if p < len(chunk):
-            push("text", chunk[p:])
+        emit_powers(chunk[p:])
 
     last = 0
     for m in _RICH_MATH_DELIM_RE.finditer(raw):
@@ -897,7 +969,8 @@ def _add_banner_box(doc: Document, title: str, lines: Sequence[str], *, fill_hex
     run = p.add_run(title)
     run.bold = True
     for line in lines:
-        lp = cell.add_paragraph(f"• {line}")
+        lp = cell.add_paragraph()
+        _add_rich_runs(lp, f"• {line}")
         lp.paragraph_format.space_before = Pt(2)
         lp.paragraph_format.space_after = Pt(2)
 
@@ -920,10 +993,9 @@ def _add_plot_images(
         p_img = doc.add_paragraph()
         p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
         p_img.add_run().add_picture(stream, width=Inches(5.0))
-        p_cap = doc.add_paragraph(caption)
+        p_cap = doc.add_paragraph()
         p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        if p_cap.runs:
-            p_cap.runs[0].italic = True
+        _add_rich_runs(p_cap, caption, italic=True)
 
 
 def _plot_dedup_key(spec: MathVerificationSpec) -> str:
@@ -1082,7 +1154,7 @@ def _add_bloom_matrix_and_rubric_docx(doc: Document, plan: LessonPlan) -> None:
         tbl = doc.add_table(rows=1, cols=5)
         tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
         _set_table_borders(tbl)
-        headers = ("Mục tiêu", "Mức Bộ GD&ĐT", "Bậc Bloom", "Hoạt động / Tầng", "Tiêu chí đạt")
+        headers = ("Mục tiêu", "Mức nhận thức", "Bậc Bloom", "Hoạt động / Tầng", "Tiêu chí đạt")
         for col_idx, text in enumerate(headers):
             cell = tbl.rows[0].cells[col_idx]
             _set_cell_shading(cell, "D9E2F3")
@@ -1094,13 +1166,14 @@ def _add_bloom_matrix_and_rubric_docx(doc: Document, plan: LessonPlan) -> None:
             cells[2].paragraphs[0].text = row["bloom_label"]
             cells[3].paragraphs[0].text = row["activities_or_tiers"]
             cells[4].paragraphs[0].text = row["assessment_criteria"]
+        doc.add_paragraph().add_run(BLOOM_MOET_NOTE).italic = True
 
 
 def _add_bloom_rubric_docx(doc: Document, plan: LessonPlan) -> None:
     rubric_rows = build_bloom_rubric(plan)
     if not rubric_rows:
         return
-    doc.add_heading("Rubric đánh giá nhanh theo 3 mức (Bloom / Bộ GD&ĐT)", level=2)
+    doc.add_heading("Rubric đánh giá nhanh theo 3 mức", level=2)
     tbl = doc.add_table(rows=1, cols=4)
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     _set_table_borders(tbl)
@@ -1143,7 +1216,7 @@ def _add_fallback_worksheet_pages(
             doc.add_paragraph(
                 "Họ và tên học sinh: ....................................................   Lớp: ..............."
             )
-        doc.add_paragraph(entry)
+        _add_rich_runs(doc.add_paragraph(), entry)
         if for_student:
             doc.add_paragraph("Phần trình bày bài làm của học sinh:").runs[0].bold = True
             for _ in range(4):
@@ -1159,6 +1232,8 @@ def export_docx(
     auto_render_plots: bool = True,
 ) -> bytes:
     """Export ``LessonPlan`` to a DOCX byte buffer (Teacher Edition or Student Worksheet)."""
+    if not include_answers:
+        plan = student_safe_plan(plan)
     doc = Document()
     _configure_document_styles(doc)
 
@@ -1221,21 +1296,13 @@ def export_docx(
     meta_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
     status_label = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
-    if plan.review_status == "NEEDS_REVIEW" or plan.warnings:
-        warn_lines = _summarize_export_warnings(plan.warnings, plan.review_status)
-        _add_banner_box(
-            doc,
-            f"TRẠNG THÁI KIỂM CHỨNG: {status_label}",
-            warn_lines,
-            fill_hex="FFF4E5",
-        )
-    else:
-        _add_banner_box(
-            doc,
-            f"TRẠNG THÁI KIỂM CHỨNG: {status_label}",
-            ["Đã kiểm tra cấu trúc, thời lượng và nguồn trích dẫn từ JSON giáo án chuẩn."],
-            fill_hex="EDF4FC",
-        )
+    is_clean = plan.review_status == "VERIFIED" and not plan.warnings
+    _add_banner_box(
+        doc,
+        f"TRẠNG THÁI KIỂM CHỨNG: {status_label}",
+        _status_banner_lines(plan),
+        fill_hex="EDF4FC" if is_clean else "FFF4E5",
+    )
 
     # I. Objectives (5512: Kiến thức / Năng lực / Phẩm chất)
     doc.add_heading("I. MỤC TIÊU", level=2)
@@ -1612,7 +1679,7 @@ def _build_pdf_html(
                 body_parts.append(
                     '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
                 )
-                body_parts.append(f"<p>{_html_esc(entry)}</p>")
+                body_parts.append(f"<p>{_html_rich(entry)}</p>")
                 body_parts.append("<p><b>Phần trình bày bài làm của học sinh:</b></p>")
                 body_parts.extend(
                     '<p class="write-line">....................................................................................................................................</p>'
@@ -1629,13 +1696,9 @@ def _build_pdf_html(
             )
     else:
         status_label = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
-        is_warn = plan.review_status == "NEEDS_REVIEW" or bool(plan.warnings)
-        banner_cls = "banner warn" if is_warn else "banner ok"
-        banner_lines = (
-            _summarize_export_warnings(plan.warnings, plan.review_status)
-            if is_warn
-            else ["Đã kiểm tra cấu trúc, thời lượng và nguồn trích dẫn từ JSON giáo án chuẩn."]
-        )
+        is_clean = plan.review_status == "VERIFIED" and not plan.warnings
+        banner_cls = "banner ok" if is_clean else "banner warn"
+        banner_lines = _status_banner_lines(plan)
 
         body_parts.append(f'<h1 class="center">KẾ HOẠCH BÀI DẠY: {_html_esc(clean_title.upper())}</h1>')
         body_parts.append(
@@ -1645,7 +1708,7 @@ def _build_pdf_html(
             f'<p class="center muted">{_html_esc(source_display)} &nbsp;|&nbsp; Thời lượng: {plan.profile.duration_min} phút &nbsp;|&nbsp; Phiên bản v{plan.version}</p>'
         )
         body_parts.append(f'<div class="{banner_cls}"><b>TRẠNG THÁI KIỂM CHỨNG: {_html_esc(status_label)}</b><ul>')
-        body_parts.extend(f"<li>{_html_esc(line)}</li>" for line in banner_lines)
+        body_parts.extend(f"<li>{_html_rich(line)}</li>" for line in banner_lines)
         body_parts.append("</ul></div>")
 
         # I. Objectives (MOET Công văn 5512)
@@ -1671,7 +1734,7 @@ def _build_pdf_html(
         if matrix_rows:
             body_parts.append("<p><b>4. Ma trận mục tiêu × Thang đo Bloom (2001):</b></p>")
             body_parts.append(
-                "<table><thead><tr><th>Mục tiêu</th><th>Mức Bộ GD&amp;ĐT</th><th>Bậc Bloom</th><th>Hoạt động / Tầng</th><th>Tiêu chí đạt</th></tr></thead><tbody>"
+                "<table><thead><tr><th>Mục tiêu</th><th>Mức nhận thức</th><th>Bậc Bloom</th><th>Hoạt động / Tầng</th><th>Tiêu chí đạt</th></tr></thead><tbody>"
             )
             for row in matrix_rows:
                 body_parts.append(
@@ -1679,7 +1742,7 @@ def _build_pdf_html(
                     f"<td>{_html_esc(row['bloom_label'])}</td><td>{_html_esc(row['activities_or_tiers'])}</td>"
                     f"<td>{_html_esc(row['assessment_criteria'])}</td></tr>"
                 )
-            body_parts.append("</tbody></table>")
+            body_parts.append(f"</tbody></table><p><i>{_html_esc(BLOOM_MOET_NOTE)}</i></p>")
 
         # II. Equipment, materials & class profile
         body_parts.append("<h2>II. THIẾT BỊ DẠY HỌC, HỌC LIỆU VÀ HỒ SƠ LỚP HỌC</h2>")
@@ -1732,7 +1795,7 @@ def _build_pdf_html(
 
         rubric_rows = build_bloom_rubric(plan)
         if rubric_rows:
-            body_parts.append("<h2>Rubric đánh giá nhanh theo 3 mức (Bloom / Bộ GD&amp;ĐT)</h2>")
+            body_parts.append("<h2>Rubric đánh giá nhanh theo 3 mức</h2>")
             body_parts.append(
                 "<table><thead><tr><th>Mức độ</th><th>Bậc Bloom</th><th>Tiêu chí đánh giá</th><th>Định hướng tiếp theo</th></tr></thead><tbody>"
             )
@@ -1751,7 +1814,7 @@ def _build_pdf_html(
             for idx, (caption, _) in enumerate(plot_entries, start=1):
                 body_parts.append(
                     f'<p class="center"><img src="plot_{idx}.png" width="380"/></p>'
-                    f'<p class="center muted"><i>{_html_esc(caption)}</i></p>'
+                    f'<p class="center muted"><i>{_html_rich(caption)}</i></p>'
                 )
             body_parts.append("</div>")
 
@@ -1781,7 +1844,7 @@ def _build_pdf_html(
                 body_parts.append('<div class="pb">')
                 body_parts.append(f'<h1 class="center">{_html_esc(heading)}</h1>')
                 body_parts.append(f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display)}</p>')
-                body_parts.append(f"<p>{_html_esc(entry)}</p>")
+                body_parts.append(f"<p>{_html_rich(entry)}</p>")
                 body_parts.append("</div>")
 
         if plan.exit_ticket:
@@ -1865,6 +1928,8 @@ def export_pdf(
     auto_render_plots: bool = True,
 ) -> bytes:
     """Export ``LessonPlan`` to a compact A4 PDF (Vietnamese + math + embedded Teacher plots)."""
+    if not include_answers:
+        plan = student_safe_plan(plan)
     lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
     plot_entries = _resolve_plot_entries(
         plan,

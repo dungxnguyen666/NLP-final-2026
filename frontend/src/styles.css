@@ -260,6 +260,7 @@ textarea { resize: vertical; min-height: 58px; }
 .diag-apply { width: 100%; }
 
 .table-scroll { overflow-x: auto; margin-bottom: 14px; }
+.bloom-table .bloom-badge { white-space: normal; border-radius: 8px; }
 .bloom-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .bloom-table th, .bloom-table td { border: 1px solid #dde6da; padding: 7px 9px; text-align: left; vertical-align: top; line-height: 1.45; }
 .bloom-table th { background: #edf4ea; color: #214632; font-weight: 740; }

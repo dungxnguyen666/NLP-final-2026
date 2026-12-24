@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 from contextlib import closing
 from functools import lru_cache
@@ -17,7 +18,8 @@ from . import validators
 from .agents import critic, curriculum, designer
 from .agents._shared import PROMPT_VERSION_TAG, dataset_hash_context, scope_context, teacher_request_context
 from .llm_client import LLMError, StructuredLLMClient, get_llm_client
-from .patching import merge_allowed_fields
+from .patching import INVALID_CITATION_CODES, drop_invalid_citations, merge_allowed_fields
+from .quality_gate import decide_review_status, finding_warnings, is_blocked, unchecked_answers_warning
 from .schemas import (
     Activity,
     ClassroomProfile,
@@ -106,12 +108,6 @@ def choose_reviewed_version(versions: Sequence[VersionSnapshot]) -> VersionSnaps
     return min(reviewed, key=_rank)
 
 
-def _blocked(hard_issues: Sequence[Issue], review: ReviewResult) -> bool:
-    return review.blocking_count > 0 or any(
-        issue.severity == "critical" for issue in (*hard_issues, *review.issues)
-    )
-
-
 def _rank(snapshot: VersionSnapshot) -> tuple[bool, int, float, int]:
     review = snapshot.review
     assert review is not None
@@ -119,7 +115,7 @@ def _rank(snapshot: VersionSnapshot) -> tuple[bool, int, float, int]:
         (issue.code, issue.activity_id, issue.field_path)
         for issue in (*snapshot.hard_issues, *review.issues) if issue.severity == "major"
     }
-    return _blocked(snapshot.hard_issues, review), len(major), -review.quality_score, -snapshot.version
+    return is_blocked(snapshot.hard_issues, review), len(major), -review.quality_score, -snapshot.version
 
 
 def _failure(stage: str, error: Exception) -> Issue:
@@ -259,17 +255,30 @@ def _repair(flow: _Flow, llm: StructuredLLMClient) -> _Flow:
     plan, review, spec, context = last.plan, last.review, state.spec, state.context
     assert review is not None and spec is not None and context is not None
     state = state.model_copy(update={"attempt": state.attempt + 1})
+
+    # Fabricated citations need no LLM: remove them first, then patch whatever is still blocking.
+    cleaned, removed = drop_invalid_citations(plan, last.hard_issues, context.all_chunk_ids())
+    hard_issues = last.hard_issues
+    if removed:
+        logger.info("Removed %d invalid citations before repair", len(removed))
+        hard_issues = [issue for issue in hard_issues if issue.code not in INVALID_CITATION_CODES]
+        if not is_blocked(hard_issues, review.model_copy(update={"blocking_count": 0})):
+            return {"state": state.model_copy(update={"plan": cleaned}), "parent": plan, "failure": None}
     try:
-        patch = designer.patch_lesson_plan(plan, review, last.hard_issues, llm=llm)
+        patch = designer.patch_lesson_plan(cleaned, review, hard_issues, llm=llm)
         if patch.requires_replan:
             candidate = designer.redraft_lesson_plan(spec, context, state.profile, [
                 *last.hard_issues, *review.issues,
-            ], llm=llm).model_copy(update={"version": plan.version + 1, "parent_id": plan.id})
+            ], llm=llm)
         else:
-            candidate = merge_allowed_fields(plan, patch)
+            candidate = merge_allowed_fields(cleaned, patch)
             if candidate is plan:
                 raise ValueError("Patch did not change the plan.")
+        candidate = candidate.model_copy(update={"version": plan.version + 1, "parent_id": plan.id})
     except WORKFLOW_ERRORS as error:
+        if removed:
+            _failure("PATCH", error)
+            return {"state": state.model_copy(update={"plan": cleaned}), "parent": plan, "failure": None}
         return {**flow, "state": state, "failure": _failure("PATCH", error)}
     return {"state": state.model_copy(update={"plan": candidate}), "parent": plan, "failure": None}
 
@@ -287,16 +296,17 @@ def _finish(flow: _Flow) -> _Flow:
         plan, issues, review = best.plan, best.hard_issues, best.review
         math_results = best.math_results
         assert review is not None
-        status = "NEEDS_REVIEW" if _blocked(issues, review) else "VERIFIED"
+        status = decide_review_status(plan, issues, review, math_results)
 
     if plan is not None:
         warnings = list(plan.warnings)
         if status != "VERIFIED":
             warnings.append("Giáo án chưa qua đầy đủ kiểm định và cần giáo viên rà soát.")
-            findings = [*issues, *(review.issues if review else [])]
-            if failure is not None:
-                findings.append(failure)
-            warnings.extend(f"{issue.code}: {issue.evidence} {issue.suggestion}" for issue in findings)
+        warnings.extend(finding_warnings(
+            issues, review.issues if review else [], [failure] if failure is not None else [],
+        ))
+        if review is not None:
+            warnings.extend(unchecked_answers_warning(plan, review))
         if state.spec and any(obj.status != "confirmed" for obj in state.spec.confirmed_objectives):
             warnings.append("Đang dùng mục tiêu tạm từ đề cương. Giáo viên cần xác nhận mục tiêu trước khi dùng giáo án.")
             if status == "VERIFIED":
@@ -337,7 +347,7 @@ def _workflow():
             return "finish"
         last = state.history[-1]
         assert last.review is not None
-        return "repair" if _blocked(last.hard_issues, last.review) else "finish"
+        return "repair" if is_blocked(last.hard_issues, last.review) else "finish"
 
     def after_draft(flow: _Flow) -> str:
         return "review" if flow["failure"] is None else "finish"
@@ -357,10 +367,11 @@ def _workflow():
 
 def build_demo_plan(profile: ClassroomProfile, *, sample: bool = False) -> LessonPlan:
     """Build the curated B16 demo using the classroom settings."""
+    buffer_min = math.ceil(0.1 * profile.duration_min)
     warmup = profile.duration_min // 9
     theory = profile.duration_min * 4 // 15
-    practice = profile.duration_min * 4 // 9
-    review = profile.duration_min - warmup - theory - practice
+    practice = profile.duration_min * 4 // 9 - buffer_min
+    review = profile.duration_min - warmup - theory - practice - buffer_min
     equipment = profile.equipment.strip() or "bảng lớp"
     warmup_notes = f"Dùng {equipment.lower()} để minh họa dạng parabol. Học sinh dự đoán đỉnh và chiều mở."
     if profile.learning_gap.strip():
@@ -429,4 +440,6 @@ def build_demo_plan(profile: ClassroomProfile, *, sample: bool = False) -> Lesso
             "Nếu lớp chậm tiến độ: dùng 5 phút đệm hoặc ưu tiên hoàn thành câu Hỗ trợ trước khi chốt đỉnh.",
             "Nếu lớp làm nhanh: giao thêm câu Mở rộng so sánh dịch chuyển đồ thị parabol.",
         ],
+        buffer_min=buffer_min,
+        warnings=[] if sample else ["Giáo án mẫu dựng sẵn cho Bài 16, chưa chạy AI và chưa qua kiểm định."],
     )

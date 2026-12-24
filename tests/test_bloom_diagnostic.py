@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import pymupdf
@@ -67,6 +68,8 @@ def _extract_pdf_text(raw: bytes) -> str:
         ("Vận dụng", "apply"),
         ("apply", "apply"),
         ("Vận dụng cao", "analyze"),
+        ("Vận dụng cao (Bloom 4 · Phân tích)", "analyze"),
+        ("Vận dụng (Bloom 3)", "apply"),
         ("Phân tích", "analyze"),
         ("Đánh giá", "evaluate"),
         ("Sáng tạo", "create"),
@@ -176,6 +179,14 @@ def test_diagnostic_quiz_llm_filters_out_of_scope_citations():
                         question="Tọa độ đỉnh của $y = x^2 - 2x + 3$ là?",
                         options=["A. (1; 2)", "B. (-1; 6)", "C. (2; 3)", "D. (0; 3)"],
                         answer="A. $x_I = 1, y_I = 2$.",
+                        source_chunk_ids=["T2_B16_DEF01"],
+                    ),
+                    BloomAssessmentItem(
+                        id="D4",
+                        bloom_level="Vận dụng",
+                        question="Giá trị nhỏ nhất của $y = x^2 - 2x + 3$ là?",
+                        options=["A. 2", "B. 3", "C. 1", "D. 0"],
+                        answer="A. Đạt tại $x = 1$.",
                         source_chunk_ids=[],
                     ),
                 ]
@@ -183,10 +194,9 @@ def test_diagnostic_quiz_llm_filters_out_of_scope_citations():
 
     quiz = diagnostic.generate_diagnostic_quiz("B16", llm=FakeDiagnosticLLM())
     assert quiz.source_mode == "llm"
-    assert len(quiz.questions) == 3
-    for q in quiz.questions:
-        assert "T2_B17_DEF01" not in q.source_chunk_ids
-        assert q.source_chunk_ids  # replaced with valid in-scope chunk
+    assert len(quiz.questions) == 4
+    # Invalid citations are dropped, and no other chunk is presented as the source instead.
+    assert [q.source_chunk_ids for q in quiz.questions] == [[], [], ["T2_B16_DEF01"], []]
 
 
 @pytest.mark.parametrize("counts", [(1, 1, 1), (7, 11, 13), (0, 0, 10), (12, 20, 8), (33, 33, 34)])
@@ -445,3 +455,76 @@ def test_draft_lesson_plan_canonicalizes_wrong_llm_volume_source():
     assert "Chương V" in drafted.source
     assert "Bài 12" in drafted.source
     assert "Tập 2" not in drafted.source
+
+
+def _quiz_item(number, **changes):
+    data = {
+        "id": f"D{number}",
+        "bloom_level": "apply",
+        "question": f"Tính giá trị của $x^2$ khi $x = {number}$.",
+        "options": [f"{letter}. {value}" for letter, value in zip("ABCD", (number**2, -1, -2, -3))],
+        "answer": f"A. $x^2 = {number**2}$.",
+    }
+    return BloomAssessmentItem(**{**data, **changes})
+
+
+class _QuizLLM:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.prompts = []
+
+    def complete(self, *, user_prompt, schema, **_kwargs):
+        self.prompts.append(user_prompt)
+        return schema(questions=self.answers.pop(0))
+
+
+# Seen in a live run: the quiz asked students to sort other students into tiers.
+GROUPING_QUESTION = {
+    "question": "Học sinh tính đúng đỉnh nhưng nhầm chiều mở. Phân nhóm học sinh:",
+    "options": ["A. Hỗ trợ", "B. Tiêu chuẩn", "C. Mở rộng", "D. Không xếp lớp"],
+}
+
+
+def test_diagnostic_asks_again_when_a_question_is_not_for_students():
+    good = [_quiz_item(n) for n in range(1, 5)]
+    llm = _QuizLLM([*good[:3], _quiz_item(4, **GROUPING_QUESTION)], good)
+    quiz = diagnostic.generate_diagnostic_quiz("B16", llm=llm)
+    assert [q.question for q in quiz.questions] == [q.question for q in good]
+    assert "D4" in json.loads(llm.prompts[1])["fix_previous_errors"][0]
+    assert "fix_previous_errors" not in llm.prompts[0]
+
+
+def test_diagnostic_replaces_only_the_question_that_stays_invalid():
+    bad = [*[_quiz_item(n) for n in range(1, 4)], _quiz_item(4, **GROUPING_QUESTION)]
+    quiz = diagnostic.generate_diagnostic_quiz("B16", llm=_QuizLLM(bad, bad))
+    prepared = diagnostic.generate_diagnostic_quiz("B16", llm=None)
+    assert [q.question for q in quiz.questions[:3]] == [q.question for q in bad[:3]]
+    assert quiz.questions[3].question == prepared.questions[3].question
+
+
+def test_every_prepared_diagnostic_question_passes_the_same_checks():
+    for lesson_id in diagnostic.load_syllabus(diagnostic.DEFAULT_SYLLABUS_PATH):
+        for item in diagnostic.generate_diagnostic_quiz(lesson_id, llm=None).questions:
+            assert diagnostic._question_problem(item) is None, (lesson_id, item.id)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"options": ["A. 1", "B. 2", "C. 3"]},
+        {"options": ["1", "2", "3", "4"]},
+        {"options": ["A. 1", "B. 2", "C. 2", "D. 3"]},
+        {"answer": "Vì bình phương luôn không âm."},
+    ],
+)
+def test_diagnostic_rejects_unusable_options_and_answers(changes):
+    assert diagnostic._question_problem(_quiz_item(1)) is None
+    assert diagnostic._question_problem(_quiz_item(1, **changes)) is not None
+
+
+def test_activity_phase_is_shown_in_vietnamese():
+    from backend.schemas import Activity
+
+    assert Activity(id="a", phase="warmup", title="t", minutes=5).phase == "Khởi động"
+    assert Activity(id="a", phase="Warm-up", title="t", minutes=5).phase == "Khởi động"
+    assert Activity(id="a", phase="Luyện tập phân hóa", title="t", minutes=5).phase == "Luyện tập phân hóa"

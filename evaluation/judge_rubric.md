@@ -15,9 +15,9 @@ Mỗi tiêu chí chấm nhị phân: **`1` (Đạt)** nếu đáp ứng đầy �
 | Mã | Tên chuẩn | Mô tả tiêu chí đạt (`1`) | Điều kiện không đạt (`0`) |
 |---|---|---|---|
 | `A1` | `objective_coverage` | Toàn bộ mục tiêu bắt buộc của bài học được chuyển hóa thành hoạt động giảng dạy và sản phẩm học tập thực chất. | Bỏ sót mục tiêu bắt buộc, hoặc chỉ chép lại mục tiêu ở đầu bài mà không có hoạt động đáp ứng. |
-| `A2` | `textbook_accuracy` | Định nghĩa, định lí, công thức, ví dụ và đáp án chính xác về mặt toán học và nhất quán với SGK Toán 10 KNTT. | Có sai sót toán học, nhầm dấu/công thức, hoặc mâu thuẫn với kiến thức chuẩn trong SGK. |
+| `A2` | `textbook_accuracy` | Định nghĩa, định lí, công thức, ví dụ và đáp án chính xác về mặt toán học và nhất quán với SGK Toán 10 KNTT. | Có sai sót toán học, nhầm dấu/công thức, hoặc mâu thuẫn với kiến thức chuẩn trong SGK. Chỉ cần một đáp án sai là không đạt. |
 | `A3` | `scope_compliance` | Nội dung dạy học và phần mở rộng nằm hoàn toàn trong phạm vi chương trình Toán 10 đến bài hiện tại; không dùng kiến thức bài tương lai hoặc lớp trên (đạo hàm, tích phân, ...). *Lưu ý:* phân biệt cảnh báo từ khóa thuần túy (regex) với vi phạm ngữ cảnh thực sự. | Đưa khái niệm/công thức vượt khung hoặc từ bài chưa học vào giảng dạy hay đáp án (kể cả ở tầng Mở rộng). |
-| `A4` | `citation_grounding` | Các `source_chunk_ids` được trích dẫn tồn tại trong tập nguồn được cấp và thực sự hỗ trợ cho nội dung hoạt động/kiến thức tương ứng; không bịa đặt trích dẫn. | Trích dẫn nguồn không tồn tại, trích dẫn lệch nội dung hoạt động, hoặc lấy nguồn từ bài tương lai chưa học. |
+| `A4` | `citation_grounding` | Các `source_chunk_ids` được trích dẫn tồn tại trong tập nguồn được cấp và thực sự hỗ trợ cho nội dung hoạt động/kiến thức tương ứng; không bịa đặt trích dẫn. | Trích dẫn nguồn không tồn tại, trích dẫn lệch nội dung hoạt động, hoặc lấy nguồn từ bài tương lai chưa học. Giáo án không trích nguồn nào cũng không đạt. |
 | `A5` | `prerequisite_bridging` | Có bước ôn tập hoặc gợi mở kiến thức nền phù hợp với `learning_gaps` của hồ sơ lớp mà không kéo nội dung chưa được học. | Bỏ qua lỗ hổng kiến thức nền đã khai báo trong hồ sơ lớp, hoặc ôn tập lan man bằng kiến thức ngoài phạm vi. |
 
 ### 1.2. Phân hóa / Differentiation — Shared Core & Tiered Scaffolding (`D1`–`D5`, tối đa 5 điểm)
@@ -71,6 +71,7 @@ Ngoài 15 tiêu chí trên, giám khảo độc lập ghi nhận các phán quy�
    - Gỡ bỏ hoàn toàn nhãn phương pháp (`B1`–`B5`), `run_id`, `review_status`, và điểm/lỗi từ Critic nội bộ trước khi đưa vào giám khảo LLM hoặc người chấm.
    - Đánh số `BLIND_001`, `BLIND_002`, ... và xáo trộn ngẫu nhiên bằng `seed` cố định; lưu ánh xạ giải mã riêng tại `blind_key.json`.
 2. **Chấm độc lập bằng LLM:**
+   - Giám khảo phải tự giải lại từng câu (`answer_checks`) và nêu điểm yếu (`weaknesses`) trước khi cho điểm. Mã chương trình đặt `A2 = 0` khi có đáp án sai và `A4 = 0` khi giáo án không trích nguồn, để điểm không mâu thuẫn với bằng chứng. `P4` do mã chương trình quyết định bằng hàm dò lộ đáp án của ứng dụng (`find_answer_leaks`), vì giám khảo LLM hay nhầm trường `answer` dành cho giáo viên với phiếu học sinh. Các quy tắc này áp dụng như nhau cho B1–B5.
    - Ưu tiên cấu hình model giám khảo khác backbone với model sinh giáo án (qua `JUDGE_LLM_MODEL` / `JUDGE_LLM_BASE_URL` trong `.env`). Nếu dùng cùng model do hạn chế hạ tầng, phải ghi rõ trong phần `Limitations` của báo cáo.
 3. **Chấm mù bởi người có chuyên môn / giáo viên:**
    - Chọn mẫu phân tầng 15–24 giáo án cân bằng theo phương pháp (`B1`–`B5`) và độ khó/hồ sơ lớp.

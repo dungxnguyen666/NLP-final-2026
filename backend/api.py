@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from . import validators
 from .agents import critic, designer
+from .bloom import BLOOM_MOET_NOTE, build_bloom_matrix, build_bloom_rubric
 from .diagnostic import calibrate_classroom_profile, generate_diagnostic_quiz
 from .exporter import (
     build_export_filename,
@@ -30,6 +31,7 @@ from .graph import build_demo_plan, run_graph
 from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
 from .llm_client import LLMClient, LLMError, LLMSettings
 from .patching import merge_allowed_fields
+from .privacy import personal_data_message
 from .qa import (
     ABSTAIN_FALLBACK_MESSAGE,
     _build_history_retrieval_query,
@@ -39,7 +41,8 @@ from .qa import (
     answer_qa_with_history,
     qa_llm_override,
 )
-from .retrieval import get_default_retriever, retrieve_context
+from .quality_gate import decide_review_status, finding_warnings, unchecked_answers_warning
+from .retrieval import full_scope_context, get_default_retriever, retrieve_context
 from .router import RequestRouter
 from .schemas import (
     Activity,
@@ -70,6 +73,12 @@ from .storage import PlanHistory
 
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 logger = logging.getLogger(__name__)
+OFFLINE_PLAN_WARNING = (
+    "Bản khung offline: hệ thống chưa kết nối AI nên phần đáp án chỉ là hướng dẫn chung, chưa phải lời giải. "
+    "Bản này chưa qua Critic và SymPy."
+)
+MANUAL_EDIT_WARNING = "Giáo viên đã sửa tay sau lần kiểm định gần nhất; Critic chưa đọc lại bản này."
+
 
 class CreatePlanRequest(ClassroomProfile):
     """Backwards-compatible plan creation payload supporting all 16 lessons + 6 reviews."""
@@ -115,6 +124,19 @@ def _normalize_ascii(text: str) -> str:
     )
 
 
+def _reject_personal_data(*texts: str | None) -> None:
+    """Stop identifiable student data before it is stored or sent to an external LLM."""
+    message = personal_data_message(texts)
+    if message is not None:
+        raise HTTPException(status_code=422, detail=message)
+
+
+def _profile_texts(profile: ClassroomProfile | None) -> list[str]:
+    if profile is None:
+        return []
+    return [profile.learning_gap, *profile.learning_gaps, profile.equipment, *profile.equipment_items]
+
+
 def _load_syllabus_map() -> dict[str, LessonSyllabus]:
     try:
         return load_syllabus(DEFAULT_SYLLABUS_PATH)
@@ -155,8 +177,44 @@ def _apply_activity_patch(plan: LessonPlan, activity_id: str, patch: ActivityPat
             "id": uuid4().hex,
             "parent_id": plan.id,
             "activities": new_activities,
+            # The previous verdict described different content.
+            "review_status": "DRAFT",
         }
     )
+
+
+def _snapshot_after_manual_edit(
+    sid: str,
+    plan: LessonPlan,
+    activity_id: str,
+    diff_summary: list[str] | None = None,
+) -> VersionSnapshot:
+    """Save an unreviewed edit as DRAFT together with fresh deterministic findings (no LLM call)."""
+    spec = context = None
+    syllabus_map = _load_syllabus_map()
+    if plan.lesson_id and plan.lesson_id in syllabus_map:
+        context = full_scope_context(
+            plan.lesson_id,
+            plan.profile,
+            syllabus=syllabus_map,
+            chunks=list(_load_chunk_map().values()),
+        )
+        spec = _build_local_edit_spec(plan, context)
+    hard_issues, math_results = validators.run_validators_with_math(plan, spec, context)
+    next_version = max((p.version for p in history.list(sid)), default=0) + 1
+    draft = plan.model_copy(update={
+        "version": next_version,
+        "review_status": "DRAFT",
+        "warnings": [MANUAL_EDIT_WARNING, *finding_warnings(hard_issues)],
+    })
+    return history.save_version(sid, VersionSnapshot(
+        version=next_version,
+        plan=draft,
+        hard_issues=hard_issues,
+        math_results=math_results,
+        patched_activity_ids=[activity_id],
+        diff_summary=diff_summary or [],
+    ))
 
 
 def _build_grounded_plan(
@@ -196,16 +254,12 @@ def _build_grounded_plan(
     practice_ids = [c.chunk_id for c in ex_chunks[:2]] or all_chunk_ids[:2]
     review_ids = [c.chunk_id for c in ex_chunks[-1:]] or all_chunk_ids[-1:]
 
-    # Exact duration partition matching ClassroomProfile.duration_min
+    # Activities plus the 10% buffer add up to exactly ClassroomProfile.duration_min
+    buffer_min = math.ceil(0.1 * profile.duration_min)
     warmup = max(5, profile.duration_min // 9)
     theory = max(8, profile.duration_min * 4 // 15)
-    practice = max(10, profile.duration_min * 4 // 9)
-    review = max(5, profile.duration_min - warmup - theory - practice)
-    # Adjust practice if rounding caused drift so sum == profile.duration_min
-    diff = profile.duration_min - (warmup + theory + practice + review)
-    practice = max(1, practice + diff)
-
-    buffer_min = math.ceil(0.1 * profile.duration_min)
+    review = max(5, profile.duration_min // 5 - 1)
+    practice = profile.duration_min - buffer_min - warmup - theory - review
     equipment = ", ".join(profile.effective_equipment) if profile.effective_equipment else "Bảng lớp"
     gaps = profile.effective_learning_gaps
     gap_text = "; ".join(gaps) if gaps else (entry.prerequisite_concepts[0] if entry.prerequisite_concepts else "")
@@ -424,7 +478,7 @@ def _build_grounded_plan(
         exit_ticket=exit_ticket,
         source_chunk_ids=all_chunk_ids,
         review_status="DRAFT",
-        warnings=[],
+        warnings=[OFFLINE_PLAN_WARNING],
     )
 
 
@@ -531,7 +585,8 @@ def create_diagnostic_quiz(lesson_id: str, request: Request):
 
 @app.post("/api/diagnostic/calibrate", response_model=DiagnosticCalibrationResult)
 def calibrate_diagnostic(payload: DiagnosticCalibrationRequest):
-    """Compute zero-PII tier ratios (sum == 100%) and suggested learning gaps from class counts."""
+    """Compute tier ratios (sum == 100%) and suggested learning gaps from class-level counts only."""
+    _reject_personal_data(*payload.missed_misconceptions, *payload.missed_question_labels)
     return calibrate_classroom_profile(payload)
 
 
@@ -695,6 +750,15 @@ def _build_local_edit_spec(plan: LessonPlan, context: Any) -> CurriculumSpec:
     )
 
 
+_TIME_REQUEST_RE = re.compile(r"phút|thời\s+(?:lượng|gian)|rút\s+ngắn|kéo\s+dài", re.IGNORECASE)
+
+
+def _editable_activity_fields(instruction: str) -> tuple[str, ...]:
+    """Fields one AI edit may change. Minutes stay fixed unless asked for, so the lesson keeps its length."""
+    fields = ("description", "teacher_action", "student_action", "expected_product", "tiers")
+    return (*fields, "minutes") if _TIME_REQUEST_RE.search(normalize("NFC", instruction)) else fields
+
+
 def _apply_ai_local_edit(
     sid: str,
     plan: LessonPlan,
@@ -709,14 +773,6 @@ def _apply_ai_local_edit(
     if not isinstance(usage_before, TokenUsage):
         usage_before = TokenUsage()
 
-    editable_fields = (
-        "description",
-        "teacher_action",
-        "student_action",
-        "expected_product",
-        "tiers",
-        "minutes",
-    )
     directive_issues = [
         Issue(
             severity="major",
@@ -727,7 +783,7 @@ def _apply_ai_local_edit(
             evidence=f"Yêu cầu chỉnh sửa cục bộ của giáo viên: {instruction}",
             suggestion=instruction,
         )
-        for field in editable_fields
+        for field in _editable_activity_fields(instruction)
     ]
     teacher_review = ReviewResult(
         passed=False,
@@ -746,8 +802,6 @@ def _apply_ai_local_edit(
     hard_issues: list[Issue] = []
     math_results: list[Any] = []
     review: ReviewResult | None = None
-    review_status = "VERIFIED"
-    warnings = list(candidate.warnings)
 
     syllabus_map = _load_syllabus_map()
     if plan.lesson_id and plan.lesson_id in syllabus_map:
@@ -755,20 +809,19 @@ def _apply_ai_local_edit(
         spec = _build_local_edit_spec(candidate, context)
         hard_issues, math_results = validators.run_validators_with_math(candidate, spec, context)
         review = critic.review_lesson_plan(candidate, spec, context, hard_issues, llm=client)
-        blocked = review.blocking_count > 0 or any(
-            issue.severity == "critical" for issue in (*hard_issues, *review.issues)
-        )
-        if blocked:
-            review_status = "NEEDS_REVIEW"
-            warnings.append("Giáo án sau chỉnh sửa cục bộ còn cảnh báo cần giáo viên rà soát.")
-            warnings.extend(
-                f"{issue.code}: {issue.evidence} {issue.suggestion}"
-                for issue in (*hard_issues, *review.issues)
-            )
+        review_status = decide_review_status(candidate, hard_issues, review, math_results)
     else:
+        # Without a known lesson there is no scope to check and no Critic review.
         hard_issues, math_results = validators.run_validators_with_math(candidate, None, None)
-        if any(issue.severity == "critical" for issue in hard_issues):
-            review_status = "NEEDS_REVIEW"
+        review_status = "NEEDS_REVIEW"
+
+    # The findings below describe the edited plan, so findings of the previous version are dropped.
+    warnings = [
+        *finding_warnings(hard_issues, review.issues if review else []),
+        *unchecked_answers_warning(candidate, review),
+    ]
+    if review_status == "NEEDS_REVIEW":
+        warnings.insert(0, "Giáo án sau chỉnh sửa cục bộ còn cảnh báo cần giáo viên rà soát.")
 
     existing_plans = history.list(sid)
     next_version = max((p.version for p in existing_plans), default=0) + 1
@@ -776,7 +829,7 @@ def _apply_ai_local_edit(
         update={
             "version": next_version,
             "review_status": review_status,
-            "warnings": list(dict.fromkeys(warnings)),
+            "warnings": warnings,
         }
     )
     saved_snapshot = history.save_version(
@@ -834,6 +887,7 @@ def list_session_run_logs(
 @app.post("/api/plans", response_model=LessonPlan, status_code=201)
 def create_plan(payload: CreatePlanRequest, request: Request, response: Response):
     sid = session_id(request, response)
+    _reject_personal_data(*_profile_texts(payload), payload.natural_request, *(payload.objectives or []))
     profile = ClassroomProfile.model_validate(
         payload.model_dump(exclude={"lesson_id", "objectives", "natural_request"})
     )
@@ -864,6 +918,13 @@ def read_plan(plan_id: str, request: Request, response: Response):
     return get_plan(session_id(request, response), plan_id)
 
 
+@app.get("/api/plans/{plan_id}/bloom")
+def plan_bloom(plan_id: str, request: Request, response: Response):
+    """Serve the same objective matrix and rubric as the exported files, so the UI never recomputes them."""
+    plan = get_plan(session_id(request, response), plan_id)
+    return {"matrix": build_bloom_matrix(plan), "rubric": build_bloom_rubric(plan), "note": BLOOM_MOET_NOTE}
+
+
 @app.get("/api/plans/{plan_id}/versions", response_model=list[VersionSnapshot])
 def list_plan_versions(plan_id: str, request: Request, response: Response):
     sid = session_id(request, response)
@@ -885,13 +946,17 @@ def patch_activity(
 ):
     session = session_id(request, response)
     plan = get_plan(session, plan_id)
+    _reject_personal_data(
+        patch.description, patch.teacher_action, patch.student_action, patch.expected_product, patch.shared_core,
+        *(text for tier in patch.tiers or [] for text in (tier.task, *tier.hints, tier.expected_product, tier.answer)),
+    )
     try:
         updated = _apply_activity_patch(plan, activity_id, patch)
     except KeyError:
         raise HTTPException(status_code=404, detail="Không tìm thấy hoạt động.") from None
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    return history.save(session, updated)
+    return _snapshot_after_manual_edit(session, updated, activity_id).plan
 
 
 @app.post("/api/plans/{plan_id}/rollback", response_model=VersionSnapshot)
@@ -914,6 +979,7 @@ def chat_edit_plan(
     """Route a natural-language edit request to either local activity patch or confirmed global replan."""
     sid = session_id(request, response)
     plan = get_plan(sid, plan_id)
+    _reject_personal_data(payload.text, *_profile_texts(payload.profile), *(payload.objectives or []))
 
     routing_req = RoutingRequest(
         mode="edit",
@@ -972,21 +1038,20 @@ def chat_edit_plan(
             target.id,
             ActivityPatch(activity_id=target.id, description=updated_desc[:900]),
         )
-        next_version = max((p.version for p in history.list(sid)), default=0) + 1
-        saved_snapshot = history.save_version(
+        saved_snapshot = _snapshot_after_manual_edit(
             sid,
-            VersionSnapshot(
-                version=next_version,
-                plan=updated_plan.model_copy(update={"version": next_version}),
-                patched_activity_ids=[target.id],
-                diff_summary=[f"Chỉnh sửa cục bộ hoạt động '{target.id}': {payload.text.strip()}"],
-            ),
+            updated_plan,
+            target.id,
+            [f"Chỉnh sửa cục bộ hoạt động '{target.id}': {payload.text.strip()}"],
         )
         return ChatEditResponse(
             action="edit_activity",
             activity_id=target.id,
             requires_confirmation=False,
-            message=f"Đã chỉnh sửa cục bộ hoạt động '{target.title}' và lưu phiên bản v{saved_snapshot.version}.",
+            message=(
+                f"Đã ghi chú yêu cầu vào hoạt động '{target.title}' và lưu bản nháp v{saved_snapshot.version}. "
+                "AI chưa viết lại nội dung, giáo viên cần tự chỉnh phần này."
+            ),
             decision=decision,
             plan=saved_snapshot.plan,
             snapshot=saved_snapshot,
@@ -1069,7 +1134,7 @@ def chat_edit_plan(
 def download_markdown(
     plan_id: str,
     request: Request,
-    include_answers: bool = Query(default=True),
+    include_answers: bool = Query(default=False),
 ):
     plan = get_plan(request.cookies.get("soan_toan_session", ""), plan_id)
     filename = build_export_filename(plan, "md", include_answers=include_answers)
@@ -1084,7 +1149,7 @@ def download_export(
     plan_id: str,
     request: Request,
     fmt: Literal["docx", "md", "pdf"] = Query(default="docx"),
-    include_answers: bool = Query(default=True),
+    include_answers: bool = Query(default=False),
 ):
     """Export a validated LessonPlan as DOCX, PDF (Teacher/Student), or Markdown."""
     plan = get_plan(request.cookies.get("soan_toan_session", ""), plan_id)
@@ -1213,7 +1278,11 @@ def _offline_rag_qa(
 
     top = hits[0]
     snippets = [f"• {c.content_md.strip()}" for c in hits[:2]]
-    answer_text = "Theo học liệu SGK Toán 10 KNTT:\n" + "\n".join(snippets)
+    # Without an LLM nothing judges relevance, so do not present the nearest excerpts as an answer.
+    answer_text = (
+        "Hiện chưa dùng được AI để trả lời. Dưới đây là đoạn SGK Toán 10 KNTT gần nhất với câu hỏi, "
+        "có thể chưa đúng ý bạn cần:\n" + "\n".join(snippets)
+    )
     citations = [
         ChatCitation(
             chunk_id=c.chunk_id,
@@ -1237,6 +1306,7 @@ def _offline_rag_qa(
 
 @app.post("/api/qa")
 def ask(question: QARequest, request: Request):
+    _reject_personal_data(question.text, *(turn.content for turn in question.history if turn.role == "user"))
     history_payload = [{"role": t.role, "content": t.content} for t in question.history]
     turns_used = len(history_payload)
     client = getattr(request.app.state, "llm_client", None)
@@ -1272,6 +1342,7 @@ def ask(question: QARequest, request: Request):
 
 @app.post("/api/route", response_model=RouteDecision)
 def route_request(payload: RoutingRequest, request: Request, response: Response):
+    _reject_personal_data(payload.text, *_profile_texts(payload.profile), *(payload.objectives or []))
     plan = None
     if payload.plan_id and payload.mode in ("edit", "free"):
         plan = get_plan(session_id(request, response), payload.plan_id)

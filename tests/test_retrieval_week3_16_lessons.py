@@ -364,15 +364,19 @@ def test_s5_hybrid_decision_gate_logic_and_env_override(monkeypatch: pytest.Monk
 
 
 # ---------------------------------------------------------------------------
-# S6 — Q&A Hardening on All 38 test_cases.jsonl Cases
+# S6 — Q&A Hardening on All test_cases.jsonl Cases
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "case",
-    QA_CASES_BY_TYPE["out_of_scope"],
-    ids=[c["case_id"] for c in QA_CASES_BY_TYPE["out_of_scope"]],
-)
+OOS_WITH_KEYWORD = [c for c in QA_CASES_BY_TYPE["out_of_scope"] if _detect_out_of_scope_reason(c["question"])]
+
+
+def test_s6_some_out_of_scope_cases_can_only_be_refused_by_the_model():
+    """The keyword guard alone must not be able to score 100% on abstention."""
+    assert len(QA_CASES_BY_TYPE["out_of_scope"]) - len(OOS_WITH_KEYWORD) >= 4
+
+
+@pytest.mark.parametrize("case", OOS_WITH_KEYWORD, ids=[c["case_id"] for c in OOS_WITH_KEYWORD])
 def test_s6_out_of_scope_qa_abstains_before_llm_call(case: dict):
     mock_llm = MockLLMClient()
     with qa_llm_override(mock_llm):
