@@ -27,8 +27,16 @@ NLP-final-2026/
 |   |-- qa.py
 |   |-- llm_client.py
 |   |-- router.py
+|   |-- answer_check.py
+|   |-- arithmetic_check.py
+|   |-- bloom.py
+|   |-- diagnostic.py
+|   |-- privacy.py
+|   |-- quality_gate.py
+|   |-- student_safety.py
 |   |-- agents/
 |   |   |-- __init__.py
+|   |   |-- _shared.py
 |   |   |-- curriculum.py
 |   |   |-- designer.py
 |   |   `-- critic.py
@@ -56,6 +64,7 @@ NLP-final-2026/
 |-- evaluation/
 |   |-- baselines.py
 |   |-- run_benchmark.py
+|   |-- judge.py
 |   |-- analyze_results.py
 |   `-- judge_rubric.md
 `-- tests/
@@ -71,7 +80,7 @@ NLP-final-2026/
         `-- mock_llm_client.py
 ```
 
-`frontend/` chứa giao diện React và CSS, được build bằng Vite. FastAPI phục vụ bản build và API trên cùng địa chỉ. Luồng demo hỗ trợ soạn Bài 16 theo hồ sơ lớp, sửa từng hoạt động, xem phiên bản, hỏi đáp theo chủ đề và tải Markdown.
+`frontend/` chứa giao diện React và CSS, được build bằng Vite. FastAPI phục vụ bản build và API trên cùng địa chỉ. Ứng dụng soạn giáo án cho 16 bài trong phạm vi theo hồ sơ lớp, sửa từng hoạt động, xem và khôi phục phiên bản, hỏi đáp SGK, khảo sát đầu giờ và tải Markdown, DOCX hoặc PDF.
 
 ## Môi trường phát triển
 
@@ -84,7 +93,7 @@ if (-not (Test-Path -LiteralPath .env)) {
 }
 ```
 
-Git chỉ theo dõi mẫu `.env.example`. Demo dùng nội dung mẫu của Bài 16, chạy từ thư mục gốc bằng các lệnh sau.
+Git chỉ theo dõi mẫu `.env.example`. Chạy ứng dụng từ thư mục gốc bằng các lệnh sau.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -93,7 +102,15 @@ npm.cmd --prefix frontend run build
 .\.venv\Scripts\python.exe -m frontend.app
 ```
 
-Mở `http://127.0.0.1:8000` để dùng giao diện hoặc `http://127.0.0.1:8000/docs` để xem API. Lịch sử demo lưu theo trình duyệt trong bộ nhớ máy chủ và sẽ mất khi khởi động lại. RAG, 3 agent, kiểm chứng SymPy và xuất DOCX/PDF thuộc phần tích hợp tiếp theo.
+Mở `http://127.0.0.1:8000` để dùng giao diện hoặc `http://127.0.0.1:8000/docs` để xem API. Giáo án và phiên bản lưu trong SQLite tại `outputs/storage.sqlite3` (đổi bằng biến `STORAGE_DB_PATH`), nên vẫn còn sau khi khởi động lại.
+
+Khi đã cấu hình LLM, giáo án đi qua 3 agent, bộ kiểm tra tất định và SymPy. Khi chưa cấu hình LLM, ứng dụng trả bản khung dựng sẵn kèm cảnh báo và để trạng thái chờ giáo viên rà soát.
+
+- Trước khi phản biện, một lượt AI giải lại mọi câu có đáp án (ba tầng và Exit Ticket) mà không được xem đáp án của giáo án. Đáp án khác nhau là lỗi chặn và được sửa đúng câu đó, không soạn lại cả bài. Một bộ kiểm tra không dùng AI tính lại các đẳng thức số viết trong đáp án.
+- Nhãn "Qua kiểm định tự động" chỉ gắn khi không còn lỗi chặn, mọi đáp án đều khớp với lượt giải lại và SymPy xác minh được ít nhất một nhiệm vụ. AI giải lại vẫn có thể sai, nên nhãn này không thay cho giáo viên duyệt. Bài không có dạng toán SymPy hỗ trợ luôn ở trạng thái cần rà soát.
+- Sửa tay một giáo án sẽ đưa nó về bản nháp và chạy lại bộ kiểm tra.
+- `GET /api/plans/{id}/markdown` và `/export` mặc định trả **bản học sinh** (không có đáp án). Thêm `include_answers=true` để lấy bản giáo viên.
+- API từ chối (HTTP 422) nội dung có vẻ chứa họ tên, số điện thoại, email hoặc số căn cước. Bộ lọc này không bắt được mọi trường hợp, chẳng hạn biệt danh.
 
 Khi sửa giao diện, giữ FastAPI ở cổng 8000 và chạy Vite trong terminal thứ hai.
 
@@ -107,9 +124,9 @@ Mở địa chỉ Vite in trong terminal (thường là `http://127.0.0.1:5173`)
 
 Để bật LLM, điền khóa Groq vào `LLM_API_KEY` trong `.env` rồi khởi động lại backend. `.env.example` dùng model `openai/gpt-oss-120b` và endpoint `https://api.groq.com/openai/v1`. [Groq API Keys](https://console.groq.com/keys) · [Groq Chat Completions](https://console.groq.com/docs/openai)
 
-Mẫu `.env.example` đặt timeout 20 giây mỗi lần gọi, tối đa 2 lần thử lại và chờ tối đa 65 giây mỗi lần thử lại theo `Retry-After`. Ba biến tương ứng là `LLM_TIMEOUT_SECONDS`, `LLM_MAX_RETRIES` và `LLM_MAX_RETRY_WAIT_SECONDS`. Backend dùng luật định tuyến khi chưa cấu hình LLM. Bản ghi `llm_call` có trường `rate_limit_retry_after_seconds` để kiểm tra thời gian Groq yêu cầu chờ.
+Mẫu `.env.example` đặt timeout 45 giây mỗi lần gọi, tối đa 4 lần thử lại và chờ tối đa 65 giây mỗi lần thử lại theo `Retry-After`. Ba biến tương ứng là `LLM_TIMEOUT_SECONDS`, `LLM_MAX_RETRIES` và `LLM_MAX_RETRY_WAIT_SECONDS`. Backend dùng luật định tuyến khi chưa cấu hình LLM. Bản ghi `llm_call` có trường `rate_limit_retry_after_seconds` để kiểm tra thời gian Groq yêu cầu chờ.
 
-Thử `POST /api/route` tại `/docs` với một trong các chế độ `qa`, `create`, `edit`, `free`. Ví dụ `{"mode":"edit","plan_id":"sample","text":"Thêm gợi ý ở phần luyện tập phân hóa"}` trả về `edit_activity` với `activity_id` là `practice`. Thay đổi thiết lập cả tiết trả về `replan`. Endpoint phân luồng chỉ trả quyết định, còn các endpoint giáo án hiện vẫn chạy nội dung demo trong lúc nhóm hoàn thiện ba agent.
+Thử `POST /api/route` tại `/docs` với một trong các chế độ `qa`, `create`, `edit`, `free`. Ví dụ `{"mode":"edit","plan_id":"sample","text":"Thêm gợi ý ở phần luyện tập phân hóa"}` trả về `edit_activity` với `activity_id` là `practice`. Thay đổi thiết lập cả tiết trả về `replan`. Endpoint phân luồng chỉ trả quyết định. Việc tạo và sửa giáo án nằm ở các endpoint `/api/plans`.
 
 ## Phân công theo nhánh
 
@@ -140,6 +157,8 @@ Thử `POST /api/route` tại `/docs` với một trong các chế độ `qa`, `
 
 ## Đánh giá & Benchmark (TV5 — `feat/eval-ci`)
 
+> Các thay đổi mới nhất, kế hoạch tiếp theo và hướng dẫn từng bước để chạy phần đo cuối trên máy khác: [docs/cap-nhat-he-thong-va-ke-hoach-tiep-theo.md](docs/cap-nhat-he-thong-va-ke-hoach-tiep-theo.md).
+
 Chạy benchmark Pilot ngoại tuyến (không tốn API) với `--mock`, chấm mù độc lập (`--with-judge`), xuất gói chấm mù chuyên gia và tự động tổng hợp 10 nhóm metric + chẩn đoán khóa prompt Tuần 3 (`--auto-analyze`):
 
 ```powershell
@@ -148,4 +167,18 @@ Chạy benchmark Pilot ngoại tuyến (không tốn API) với `--mock`, chấm
 .\.venv\Scripts\python.exe -m evaluation.analyze_results --runs outputs/pilot_mock/runs.jsonl --judgments outputs/pilot_mock/judgments.jsonl --qa-runs outputs/pilot_mock/qa_runs.jsonl --qa-judgments outputs/pilot_mock/qa_judgments.jsonl --manifest outputs/pilot_mock/manifest.json --output-json outputs/pilot_mock/summary.json --output-md outputs/pilot_mock/summary.md
 ```
 
-Các chế độ `--mode` hỗ trợ: `smoke` (16 bài + 6 ôn chương `C01_REV..C09_REV` + 3 bài 90 phút), `pilot` (24 giáo án), `main` (120 giáo án), `fallback` (60 giáo án), `full` (240 giáo án), `qa` (38 câu Q&A), `judge`. Khi chạy **Pilot / Benchmark thật bằng LLM API**, bỏ cờ `--mock` và cấu hình `LLM_*` (Groq/OpenAI/Gemini) cùng `JUDGE_LLM_*` (model giám khảo độc lập khác backbone) trong `.env`.
+Các chế độ `--mode` hỗ trợ: `smoke` (16 bài + 6 ôn chương `C01_REV..C09_REV` + 3 bài 90 phút), `pilot` (30 giáo án), `main` (120 giáo án), `heldout` (120 giáo án, 8 bài không nằm trong `main`), `fallback` (75 giáo án), `full` (240 giáo án), `qa` (42 câu Q&A), `judge`. Khi chạy **Pilot / Benchmark thật bằng LLM API**, bỏ cờ `--mock` và cấu hình `LLM_*` (Groq/OpenAI/Gemini) cùng `JUDGE_LLM_*` (model giám khảo độc lập khác backbone) trong `.env`.
+
+Khi đọc kết quả:
+
+- 8 bài của `main` (B02, B03, B13, B14, B17, B24, B25, B26) đã được dùng để tìm lỗi và cải tiến hệ thống, nên chỉ là bộ phát triển. Điểm so sánh cuối cùng lấy từ `--mode heldout` (B01, B04, B12, B15, B16, B18, B23, B27) và không chỉnh prompt sau khi đã xem điểm của bộ này. B01 và B16 từng xuất hiện khi chạy thử và làm demo; hãy ghi rõ điều đó trong báo cáo.
+- B1–B5 dùng cùng yêu cầu đầu ra, cùng mục tiêu bài học, cùng bộ kiểm tra cuối và cùng nguồn SGK khi giám khảo chấm. B1 không được cấp SGK nên luôn trượt phần trích dẫn; hãy so B1 bằng cột "Hard Pass (không tính trích dẫn)".
+- Cột "Rubric (lỗi = 0)" tính cả lượt chạy lỗi. Báo cáo cột này cùng điểm trung bình thường.
+- Giám khảo (`judge-v2`) phải tự giải lại từng câu ở ba tầng và Exit Ticket trước khi cho điểm. `A2`, `A4`, `P4` được mã chương trình đối chiếu theo cùng một quy tắc cho B1–B5 (xem `evaluation/judge_rubric.md`).
+- Chấm lại cùng một giáo án có thể lệch 1–2 điểm. Không kết luận từ một bài; so trung bình trên nhiều bài và đối chiếu với điểm của giáo viên.
+- `seed` chỉ là nhãn để ghép cặp lượt chạy; LLM client không gửi seed cho nhà cung cấp.
+- Chi phí hiện `N/A` khi model chưa có trong bảng giá `DEFAULT_PRICING_SNAPSHOT` của `evaluation/run_benchmark.py`. Kiểm tra lại giá trước khi đưa vào báo cáo.
+- Trước khi chạy thật, kiểm tra hạn mức của tài khoản. Chạy thử một bài (12/2026) tốn khoảng 105.000 token cho đủ 5 phương pháp (B1 5.000, B2 7.000, B3 38.000, B4 11.000, B5 45.000), nên `pilot` cần khoảng 0,6 triệu và `main` khoảng 2–2,5 triệu token. [Gói miễn phí của Groq](https://console.groq.com/docs/rate-limits) cho `openai/gpt-oss-120b` 200.000 token mỗi ngày và 8.000 token mỗi phút: `main` sẽ mất ít nhất 10 ngày, và bước viết lại toàn bài của B3 vượt giới hạn mỗi phút nên B3 phải giữ bản chưa sửa. Nếu không trả phí: chạy `--mode pilot --profiles A` trước (3 bài × 5 phương pháp, khoảng 0,3 triệu token), rồi `--mode qa`. Còn hạn mức thì chạy `--mode pilot --profiles A B --resume` để thêm hồ sơ lớp thứ hai. Ghi cỡ mẫu và giới hạn của B3 vào báo cáo.
+- Để chạy nhiều giáo án mà không trả phí: [Cerebras](https://inference-docs.cerebras.ai/support/rate-limits) phục vụ cùng `gpt-oss-120b`, bản dùng thử cho 1 triệu token mỗi ngày và 5 yêu cầu mỗi phút, chạy `main` mất khoảng 2 ngày và đủ chỗ cho bước viết lại của B3. Phần đo cuối dùng `--mode heldout --profiles A --resume`; chỉ thêm hồ sơ `B`, `C` khi còn hạn mức để dừng lúc nào kết quả cũng cân đối. LLM client không bật chế độ JSON ép buộc của Cerebras vì chế độ đó làm hỏng lệnh LaTeX như `\Delta`. Điền `BENCHMARK_LLM_*` trong `.env`; app vẫn dùng `LLM_*`. Không trộn lượt chạy của hai nhà cung cấp trong một báo cáo; `--resume` tự loại lượt có tên model khác. Không ghép nhiều tài khoản Groq để vượt hạn mức vì [chính sách sử dụng](https://console.groq.com/docs/legal/ai-policy) cấm. Nếu trả phí được thì nâng lên gói Developer: giữ nguyên model và cấu hình, [250.000 token mỗi phút](https://console.groq.com/docs/models), và đặt trần chi tiêu ở mục Spend Limits. Theo giá 12/2026, `main` tốn khoảng 1,2 USD tiền sinh giáo án và 1,1 USD tiền giám khảo `gpt-4.1-mini`.
+- Khi nhà cung cấp báo hết hạn mức, benchmark dừng với mã thoát 3 và không lưu lượt dở dang. Chạy lại đúng lệnh cũ và thêm `--resume`.
+- `--resume` chỉ dùng lại lượt chạy cùng model, cùng phiên bản prompt và cùng dữ liệu. Kết quả cũ không dùng lại được sao lưu thành `runs.<thời gian>.jsonl` hoặc `qa_runs.<thời gian>.jsonl`.

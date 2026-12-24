@@ -126,6 +126,8 @@ Không cần biến đồ án thành LMS đăng nhập học sinh như `hoctap.s
 | **3. Làm dày Phiếu học tập + Quick Prompt Chips** | Nâng mỗi tầng phiếu HS từ 1 bài lẻ lên **2–3 câu tăng dần theo bậc Bloom** (giữ kiểm chứng SymPy cho mọi câu định lượng); học từ `hoctap.space` để thêm các **chip câu hỏi gợi ý nhanh** ở tab `Hỏi đáp theo bài`. | `backend/agents/designer.py`, `backend/exporter.py`, `frontend/` |
 | **4. Hoàn tất Benchmark thực nghiệm thật (TV5)** | Chạy thực nghiệm thật với LLM live + Judge độc lập (thay vì `--mock`) để có bảng số liệu định lượng hoàn chỉnh đưa vào báo cáo (lấp khoảng trống *Evaluation* §5.3). | `evaluation/` |
 
+> **Cập nhật 24/12/2026:** kế hoạch benchmark ở hạng mục 4 đã thay đổi (điểm cuối lấy từ 8 bài chưa dùng để chỉnh hệ thống). Xem [cap-nhat-he-thong-va-ke-hoach-tiep-theo.md](cap-nhat-he-thong-va-ke-hoach-tiep-theo.md).
+
 ### Mức 2 — Làm thêm nếu dư thời gian
 - **Rubric chấm nhanh 3 mức** (Đạt tốt / Đạt / Cần hỗ trợ) trình bày thành bảng gọn ở trang cuối bản Giáo viên DOCX/PDF.
 - **Chế độ sinh Ma trận đề kiểm tra 15 phút / 45 phút** theo đúng 4 mức độ nhận thức Bộ GD&ĐT từ cùng nguồn Scoped Hybrid RAG + SymPy.
