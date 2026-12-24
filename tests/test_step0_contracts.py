@@ -53,6 +53,7 @@ from backend.schemas import (
     RunMetadata,
     SampleStatsSpec,
     TextbookChunk,
+    TierTask,
     TokenUsage,
     VersionSnapshot,
 )
@@ -458,3 +459,17 @@ def test_retrieved_context_helper_methods():
     assert "T2_B16_DEF01" in ids
     assert "T2_B15_DEF01" in ids
     assert "T2_B17_DEF01" not in ids
+
+
+@pytest.mark.parametrize("check", [
+    {"problem_type": "quadratic_vertex", "a": 1, "b": 2, "c": 1, "expected_x": -1, "expected_y": None},
+    {"problem_type": "numeric_expression", "expression": "(-inf,-1] U [3,inf)", "expected_value": 0},
+    {"problem_type": "numeric_expression", "expression": "__import__('os')", "expected_value": 0},
+])
+def test_a_malformed_math_check_does_not_discard_the_task(check):
+    """Live run of B17: one unreadable optional check made six complete lesson plans unusable."""
+    task = {"tier": "support", "task": "Đề bài.", "answer": "Đáp án."}
+    assert TierTask.model_validate({**task, "verification": check}).verification is None
+    good = {"problem_type": "numeric_expression", "expression": "2+3", "expected_value": 5}
+    assert TierTask.model_validate_json(json.dumps({**task, "verification": good}), strict=True).verification is not None
+    assert "numeric_expression" in json.dumps(TierTask.model_json_schema())

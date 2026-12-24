@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from ..llm_client import StructuredLLMClient, get_llm_client
 from ..schemas import RetrievedContext, TextbookChunk
 
-PROMPT_VERSION_TAG = "v3"
+PROMPT_VERSION_TAG = "v9"
 _DATASET_HASH: ContextVar[str | None] = ContextVar("_dataset_hash", default=None)
 _TEACHER_REQUEST: ContextVar[str | None] = ContextVar("_teacher_request", default=None)
 

@@ -119,7 +119,8 @@ def test_groq_waits_for_token_window_when_configured(tmp_path, monkeypatch, capl
     ("server_error", 3, "api_error"),
     ("unauthorized", 1, "api_error"),
     ("quota", 1, "insufficient_quota"),
-    ("long_rate_limit", 1, "api_error"),
+    ("spend_limit", 1, "insufficient_quota"),
+    ("long_rate_limit", 1, "rate_limit_wait_too_long"),
     ("schema", 3, "invalid_response"),
     ("truncated", 3, "invalid_response"),
     ("refusal", 1, "provider_refusal"),
@@ -136,6 +137,7 @@ def test_failures_are_bounded(monkeypatch, failure, expected_attempts, reason):
             "server_error": httpx.Response(503),
             "unauthorized": httpx.Response(401, text="provider-secrets"),
             "quota": httpx.Response(429, json={"error": {"code": "insufficient_quota"}}),
+            "spend_limit": httpx.Response(400, json={"error": {"code": "blocked_api_access"}}),
             "long_rate_limit": httpx.Response(429, headers={"Retry-After": "30"}),
             "schema": reply('{"score":"5"}'),
             "truncated": reply('{"score":5}', finish_reason="length"),
@@ -312,3 +314,141 @@ def test_groq_413_steps_down_completion_cap_and_retries(monkeypatch):
     assert result.score == 10
     assert [b["max_completion_tokens"] for b in sent_bodies] == [4200, 3000]
     assert sleeps == [6.0]
+
+
+def groq_client(send, retries=4):
+    return LLMClient(
+        LLMSettings(
+            model="openai/gpt-oss-120b", api_key="key", base_url="https://api.groq.com/openai/v1",
+            max_retries=retries, max_retry_wait_seconds=65,
+        ),
+        transport=httpx.MockTransport(send),
+    )
+
+
+@pytest.mark.parametrize(("operation", "expected_caps"), [
+    ("lesson_draft", [4200, 3000]),
+    ("lesson_patch", [2200, 1800]),
+    ("lesson_review", [2200, 1800]),
+    ("answer_check", [2400, 1200]),
+])
+def test_groq_413_stops_at_the_smallest_useful_cap(monkeypatch, operation, expected_caps):
+    monkeypatch.setattr(module, "sleep", lambda _: None)
+    caps = []
+
+    def send(request):
+        caps.append(json.loads(request.content)["max_completion_tokens"])
+        return httpx.Response(413)
+
+    with closing(groq_client(send)) as client, pytest.raises(LLMError) as caught:
+        client.complete(system_prompt="s", user_prompt="u", schema=Answer, operation=operation, prompt_version="v")
+
+    assert caught.value.status_code == 413
+    assert caps == expected_caps
+
+
+def test_truncated_answer_is_retried_with_a_request_to_be_shorter(monkeypatch):
+    monkeypatch.setattr(module, "sleep", lambda _: None)
+    bodies = []
+    replies = iter([reply('{"score":', finish_reason="length"), reply('{"score": 7}')])
+
+    def send(request):
+        bodies.append(json.loads(request.content))
+        return next(replies)
+
+    with closing(groq_client(send)) as client:
+        result = client.complete(
+            system_prompt="s", user_prompt="u", schema=Answer, operation="lesson_draft", prompt_version="v",
+        )
+
+    assert result.score == 7
+    assert len(bodies[0]["messages"]) == 2
+    assert "shorter" in bodies[1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # The model lost the backslash of the opening command (seen in a live run).
+        (r'{"t": "Đỉnh $Ileft(-\\frac{b}{2a};c\\right)$"}', r"Đỉnh $I\left(-\frac{b}{2a};c\right)$"),
+        # One backslash is a valid JSON escape, so the text would become "<form feed>rac".
+        (r'{"t": "$\frac{1}{2} \times x \neq 0$"}', r"$\frac{1}{2} \times x \neq 0$"),
+        (r'{"t": "$\left(1;2\right)$"}', r"$\left(1;2\right)$"),
+        # Correct text, real line breaks and ordinary words stay as they are.
+        (r'{"t": "$\\left[0;1\\right]$\nBước 2: left (trái)\tan toàn"}', "$\\left[0;1\\right]$\nBước 2: left (trái)\tan toàn"),
+    ],
+)
+def test_lost_latex_backslashes_are_restored(raw, expected):
+    assert json.loads(module._extract_json_text(raw))["t"] == expected
+
+
+def test_a_refusal_with_a_blank_lesson_id_is_accepted():
+    """Raw reply of a live run: the refusal was right but failed validation, so an unrelated passage was shown."""
+    from backend.schemas import ChatAnswer
+
+    raw = (
+        '{"answer":"Chưa đủ căn cứ từ học liệu để trả lời câu hỏi này.", '
+        '"abstained":true, "citations":[], "scoped_lesson_id":""}'
+    )
+    answer = ChatAnswer.model_validate_json(module._extract_json_text(raw), strict=True)
+    assert answer.abstained and answer.scoped_lesson_id is None
+    assert "scoped_lesson_id" in ChatAnswer.model_json_schema()["properties"]
+
+
+def test_cerebras_gets_the_same_request_limits_as_groq_and_waits_out_429(monkeypatch):
+    waits, bodies = [], []
+    monkeypatch.setattr(module, "sleep", waits.append)
+    replies = iter([httpx.Response(429, json={"message": "Tokens per minute limit exceeded"}), reply('{"score":5}')])
+
+    def send(request):
+        bodies.append(json.loads(request.content))
+        return next(replies)
+
+    with closing(LLMClient(
+        LLMSettings(
+            model="gpt-oss-120b", api_key="key", base_url="https://api.cerebras.ai/v1", max_retry_wait_seconds=65,
+        ),
+        transport=httpx.MockTransport(send),
+    )) as client:
+        client.complete(
+            system_prompt="s", user_prompt="u", schema=Answer, operation="lesson_draft", prompt_version="v",
+        )
+    assert waits == [5]
+    assert bodies[0]["max_completion_tokens"] == module.GROQ_COMPLETION_LIMITS["lesson_draft"]
+    assert bodies[0]["reasoning_effort"] == "low"
+    # Live runs: its forced JSON mode replaced "\\Delta_Q" with control characters.
+    assert "response_format" not in bodies[0]
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (r'{"a":"$\Delta_Q$ và $\overline{A}$, \{1\}"}', r"$\Delta_Q$ và $\overline{A}$, \{1\}"),
+    (r'{"a":"$\underline{x}$ \u00e9 \\sqrt{2} \"q\""}', '$\\underline{x}$ é \\sqrt{2} "q"'),
+    ('Đây là kết quả:\n{"a":"b"}', "b"),
+    ('Kết quả:\n```json\n{"a":"b"}\n```', "b"),
+])
+def test_plain_replies_with_single_latex_backslashes_are_readable(raw, expected):
+    assert json.loads(module._extract_json_text(raw))["a"] == expected
+
+
+def test_valid_json_is_not_changed_by_the_latex_repair():
+    value = {"a": 'Câu 1\nCâu 2: $\\frac{1}{2}$ \\ne \t "x" \\', "b": "é \\u12"}
+    for raw in (json.dumps(value), json.dumps(value, ensure_ascii=False)):
+        assert json.loads(module._extract_json_text(raw)) == value
+
+
+def test_another_provider_block_is_read_by_prefix(tmp_path, monkeypatch):
+    for name in ("BENCHMARK_LLM_API_KEY", "BENCHMARK_LLM_MODEL", "BENCHMARK_LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL",
+                 "LLM_BASE_URL", "LLM_MAX_RETRIES", "LLM_TIMEOUT_SECONDS", "LLM_MAX_RETRY_WAIT_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    env = tmp_path / ".env"
+    app = "LLM_API_KEY=app\nLLM_MODEL=openai/gpt-oss-120b\nLLM_BASE_URL=https://api.groq.com/openai/v1\n"
+    env.write_text(app + "BENCHMARK_LLM_API_KEY=\nBENCHMARK_LLM_MODEL=\nBENCHMARK_LLM_BASE_URL=\n", encoding="utf-8")
+    assert LLMSettings.from_env(env, prefix="BENCHMARK_LLM") is None
+
+    env.write_text(
+        app + "BENCHMARK_LLM_API_KEY=bench\nBENCHMARK_LLM_MODEL=gpt-oss-120b\n"
+        "BENCHMARK_LLM_BASE_URL=https://api.cerebras.ai/v1\n", encoding="utf-8",
+    )
+    bench = LLMSettings.from_env(env, prefix="BENCHMARK_LLM")
+    assert (bench.model, bench.api_key.get_secret_value(), bench.max_retry_wait_seconds) == ("gpt-oss-120b", "bench", 65)
+    assert LLMSettings.from_env(env).api_key.get_secret_value() == "app"

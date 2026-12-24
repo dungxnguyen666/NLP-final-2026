@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from fractions import Fraction
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+    field_validator,
+    model_validator,
+)
 
 from .bloom import normalize_bloom_level
 
@@ -14,6 +26,11 @@ SCHEMA_VERSION = "4.0.0"
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+# Models write "" for an optional ID they have no value for. Rejecting it would throw away a valid answer.
+ModelOptionalIdentifier = Annotated[
+    Identifier | None,
+    BeforeValidator(lambda value: None if isinstance(value, str) and not value.strip() else value),
+]
 NumberLike = int | float | str
 
 BlockType = Literal[
@@ -193,8 +210,27 @@ class CombinatoricsSpec(BaseModel):
         return self
 
 
+# Digits, basic operators and the counting functions C(n,k), A(n,k), P(n). Nothing else can be evaluated.
+NUMERIC_EXPRESSION_PATTERN = (
+    r"^(?:[0-9+\-*/().\s]|[CA]\(\s*[0-9]{1,3}\s*,\s*[0-9]{1,3}\s*\)|P\(\s*[0-9]{1,3}\s*\))+$"
+)
+_LATEX_COUNT_RE = re.compile(r"([CA])\s*(?:_\{?(\d+)\}?\s*\^\{?(\d+)\}?|\^\{?(\d+)\}?\s*_\{?(\d+)\}?)")
+
+
+def _plain_numeric_expression(value: Any) -> Any:
+    """Rewrite textbook notation (LaTeX C_n^k, n!, times signs) into the form the verifier evaluates."""
+    if not isinstance(value, str):
+        return value
+    text = _LATEX_COUNT_RE.sub(
+        lambda m: f"{m.group(1)}({m.group(2) or m.group(5)},{m.group(3) or m.group(4)})", value.replace("$", ""),
+    )
+    text = re.sub(r"P_\{?(\d+)\}?", r"P(\1)", text)
+    text = re.sub(r"(?<![\d.])(\d{1,3})\s*!", r"P(\1)", text)
+    return re.sub(r"\\times|\\cdot|×|·", "*", text)
+
+
 class NumericExpressionSpec(BaseModel):
-    """P0: Restricted arithmetic expression over digits and basic operators (no variables)."""
+    """P0: Restricted arithmetic over numbers, basic operators and C(n,k), A(n,k), P(n) (no variables)."""
 
     problem_type: Literal["numeric_expression"] = "numeric_expression"
     expression: Annotated[
@@ -203,8 +239,9 @@ class NumericExpressionSpec(BaseModel):
             strip_whitespace=True,
             min_length=1,
             max_length=120,
-            pattern=r"^[0-9+\-*/().\s]+$",
+            pattern=NUMERIC_EXPRESSION_PATTERN,
         ),
+        BeforeValidator(_plain_numeric_expression),
     ]
     expected_value: NumberLike
 
@@ -350,8 +387,8 @@ class ClassroomProfile(BaseModel):
     extension_pct: int = Field(ge=0, le=100)
     equipment: str = Field(default="Bảng lớp", max_length=100)
     learning_gap: str = Field(default="", max_length=350)
-    learning_gaps: list[str] = Field(default_factory=list)
-    equipment_items: list[str] = Field(default_factory=list)
+    learning_gaps: list[Annotated[str, StringConstraints(max_length=350)]] = Field(default_factory=list, max_length=12)
+    equipment_items: list[Annotated[str, StringConstraints(max_length=100)]] = Field(default_factory=list, max_length=12)
 
     @model_validator(mode="after")
     def check_percentages(self) -> ClassroomProfile:
@@ -376,6 +413,14 @@ class ClassroomProfile(BaseModel):
         return []
 
 
+def _drop_unreadable_check(value: Any, validate: ValidatorFunctionWrapHandler) -> Any:
+    """Treat a malformed optional math check as missing, so it is reported for review instead of losing the lesson."""
+    try:
+        return validate(value)
+    except ValidationError:
+        return None
+
+
 class TierTask(BaseModel):
     tier: TierName
     bloom_level: BloomLevel | None = None
@@ -384,7 +429,7 @@ class TierTask(BaseModel):
     expected_product: str = ""
     answer: NonEmptyText
     source_chunk_ids: list[Identifier] = Field(default_factory=list)
-    verification: MathVerificationSpec | None = None
+    verification: Annotated[MathVerificationSpec | None, WrapValidator(_drop_unreadable_check)] = None
 
     @field_validator("bloom_level", mode="before")
     @classmethod
@@ -427,8 +472,8 @@ class DiagnosticCalibrationRequest(BaseModel):
     low_count: int = Field(ge=0, le=100)
     mid_count: int = Field(ge=0, le=100)
     high_count: int = Field(ge=0, le=100)
-    missed_misconceptions: list[str] = Field(default_factory=list)
-    missed_question_labels: list[str] = Field(default_factory=list)
+    missed_misconceptions: list[Annotated[str, StringConstraints(max_length=1000)]] = Field(default_factory=list, max_length=12)
+    missed_question_labels: list[Annotated[str, StringConstraints(max_length=1000)]] = Field(default_factory=list, max_length=12)
 
     @model_validator(mode="after")
     def validate_total_count(self) -> DiagnosticCalibrationRequest:
@@ -448,6 +493,16 @@ class DiagnosticCalibrationResult(BaseModel):
     bloom_readiness_summary: str = ""
 
 
+# The curriculum step works with these keys; teachers must see the Vietnamese names of Công văn 5512.
+_PHASE_NAMES = {
+    "warmup": "Khởi động",
+    "theory": "Hình thành kiến thức",
+    "practice": "Luyện tập",
+    "application": "Vận dụng",
+    "review": "Củng cố",
+}
+
+
 class Activity(BaseModel):
     id: Identifier
     phase: NonEmptyText
@@ -461,6 +516,11 @@ class Activity(BaseModel):
     expected_product: str = ""
     shared_core: str | None = None
     tiers: list[TierTask] = Field(default_factory=list)
+
+    @field_validator("phase", mode="after")
+    @classmethod
+    def _vietnamese_phase(cls, value: str) -> str:
+        return _PHASE_NAMES.get(value.strip().casefold().replace("-", "").replace("_", ""), value)
 
     @property
     def activity_id(self) -> str:
@@ -488,7 +548,7 @@ class CurriculumSpec(BaseModel):
 class LessonPlan(BaseModel):
     schema_version: str = SCHEMA_VERSION
     id: Identifier
-    lesson_id: Identifier | None = None
+    lesson_id: ModelOptionalIdentifier = None
     title: NonEmptyText
     source: str
     profile: ClassroomProfile
@@ -522,7 +582,33 @@ class Issue(BaseModel):
     suggestion: NonEmptyText
 
 
+class SolvedQuestion(BaseModel):
+    """One question solved without seeing the plan's answer."""
+
+    id: NonEmptyText
+    result: NonEmptyText
+    choice: str = ""
+
+    @field_validator("choice", mode="before")
+    @classmethod
+    def _blank_choice(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+
+class IndependentSolutions(BaseModel):
+    solutions: list[SolvedQuestion] = Field(default_factory=list)
+
+
+class AnswerVerdict(BaseModel):
+    """Whether one stored answer survived being solved again. A question without a verdict is unchecked."""
+
+    id: NonEmptyText
+    result: str = ""
+    correct: bool
+
+
 class ReviewResult(BaseModel):
+    answer_checks: list[AnswerVerdict] = Field(default_factory=list)
     passed: bool
     blocking_count: int = Field(default=0, ge=0)
     quality_score: float = Field(default=0.0, ge=0.0, le=100.0)
@@ -535,7 +621,7 @@ class ActivityPatch(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    activity_id: Identifier | None = None
+    activity_id: ModelOptionalIdentifier = None
     description: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=900)
     ] | None = None
@@ -570,6 +656,64 @@ class PlanPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     patches: list[ActivityPatch] = Field(default_factory=list)
+    # Complete replacement for the exit-ticket questions with the same IDs; the other questions stay as they are.
+    exit_ticket: list[BloomAssessmentItem] | None = None
+    # The plan-level answer summary, which repeats results and must follow a corrected answer.
+    answer: str | None = None
+    pivot_rules: list[str] | None = None
+    requires_replan: bool = False
+    reason: str = ""
+
+
+class TierPatchReply(BaseModel):
+    """One tier in a model's repair: only the fields it changes, everything else stays as it was."""
+
+    tier: TierName
+    bloom_level: BloomLevel | None = None
+    task: NonEmptyText | None = None
+    hints: list[str] | None = None
+    expected_product: str | None = None
+    answer: NonEmptyText | None = None
+    source_chunk_ids: list[Identifier] | None = None
+    verification: MathVerificationSpec | None = None
+
+    @field_validator("bloom_level", mode="before")
+    @classmethod
+    def _normalize_bloom(cls, value: Any) -> Any:
+        return normalize_bloom_level(value)
+
+
+class ActivityPatchReply(BaseModel):
+    activity_id: ModelOptionalIdentifier = None
+    description: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=900)
+    ] | None = None
+    minutes: int | None = Field(default=None, gt=0)
+    objective_ids: list[Identifier] | None = None
+    source_chunk_ids: list[Identifier] | None = None
+    teacher_action: str | None = None
+    student_action: str | None = None
+    expected_product: str | None = None
+    shared_core: str | None = None
+    tiers: list[TierPatchReply] | None = None
+
+
+class ExitTicketPatchReply(BaseModel):
+    """One exit-ticket question in a model's repair: only the fields it changes."""
+
+    id: NonEmptyText
+    question: NonEmptyText | None = None
+    options: list[NonEmptyText] | None = None
+    answer: NonEmptyText | None = None
+    misconception_target: str | None = None
+
+
+class PlanPatchReply(BaseModel):
+    """What the model returns for a repair. The Designer turns it into a complete, checked ``PlanPatch``."""
+
+    patches: list[ActivityPatchReply] = Field(default_factory=list)
+    exit_ticket: list[ExitTicketPatchReply] | None = None
+    answer: str | None = None
     pivot_rules: list[str] | None = None
     requires_replan: bool = False
     reason: str = ""
@@ -609,7 +753,7 @@ class ChatAnswer(BaseModel):
     answer: NonEmptyText
     abstained: bool = False
     citations: list[ChatCitation] = Field(default_factory=list)
-    scoped_lesson_id: Identifier | None = None
+    scoped_lesson_id: ModelOptionalIdentifier = None
 
 
 class TokenUsage(BaseModel):
