@@ -360,3 +360,40 @@ def test_week3_chat_edit_replan_audit_and_qa_abstention_e2e():
             assert body["citations"] == []
 
 
+def test_week4_packaging_ci_and_security_hygiene_checklist():
+    """Week 4 Section 16 Checklist: Dockerfile, .dockerignore, CI workflow, .env.example & README hygiene."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM node:22-alpine" in dockerfile
+    assert "FROM python:3.12-slim" in dockerfile
+    assert "USER appuser" in dockerfile
+    assert "HEALTHCHECK" in dockerfile
+    assert "uvicorn" in dockerfile and "backend.api:app" in dockerfile
+
+    dockerignore = (repo_root / ".dockerignore").read_text(encoding="utf-8")
+    assert ".env" in dockerignore
+    assert "data/raw_pdfs" in dockerignore
+    assert "outputs" in dockerignore
+
+    ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "pytest" in ci_yml
+    assert "evaluation.run_benchmark" in ci_yml
+    assert "--mode heldout" in ci_yml
+    assert "npm --prefix frontend ci" in ci_yml
+    assert "npm --prefix frontend run build" in ci_yml
+
+    env_example = (repo_root / ".env.example").read_text(encoding="utf-8")
+    for secret_key in ("LLM_API_KEY=", "BENCHMARK_LLM_API_KEY=", "EMBEDDING_API_KEY=", "JUDGE_LLM_API_KEY="):
+        assert secret_key in env_example
+        line = next(ln for ln in env_example.splitlines() if ln.startswith(secret_key))
+        assert line.split("=", 1)[1].strip() == "", f"Secret leaked in .env.example: {secret_key}"
+
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+    for required_section in ("Dockerfile", ".github/workflows/ci.yml", "--mode heldout"):
+        assert required_section in readme
+
+
+
