@@ -14,7 +14,7 @@ from typing import Any
 from backend.schemas import ChatAnswer, TextbookChunk
 
 from .baselines import BaselineRunResult
-from .judge import EXPECTED_CRITERION_IDS, BlindJudgeRecord, QABlindJudgeRecord
+from .judge import EXPECTED_CRITERION_IDS, BlindJudgeRecord, QABlindJudgeRecord, collect_cited_chunk_ids
 from .run_benchmark import DEFAULT_PRICING_SNAPSHOT
 
 # ---------------------------------------------------------------------------
@@ -167,6 +167,12 @@ def compute_agreement_metrics(
 # Metric Computations (10 Groups)
 # ---------------------------------------------------------------------------
 
+# Codes emitted by backend.validators, grouped by the pass rate they affect.
+TIME_CODES = frozenset({"TIME_BUDGET_EXCEEDED", "INSUFFICIENT_BUFFER"})
+TIER_CODES = frozenset({"MISSING_REQUIRED_TIER", "MISSING_DIFFERENTIATED_ACTIVITY", "DUPLICATE_TIER"})
+OBJECTIVE_CODES = frozenset({"MISSING_OBJECTIVES", "UNKNOWN_OBJECTIVE_ID", "UNCOVERED_OBJECTIVE"})
+CITATION_CODES = frozenset({"MISSING_CITATIONS", "CITATION_NOT_FOUND", "CITATION_OUT_OF_SCOPE"})
+
 
 def _safe_rate(num: int, den: int) -> float | None:
     if den <= 0:
@@ -189,11 +195,11 @@ def _normalize_agent_role(agent_name: str) -> str:
 def _estimate_run_cost_usd(
     run: BaselineRunResult,
     pricing_snapshot: Mapping[str, Mapping[str, float]],
-) -> float:
-    prices = pricing_snapshot.get(run.model) or pricing_snapshot.get("mock-model") or {
-        "input_per_1m": 0.0,
-        "output_per_1m": 0.0,
-    }
+) -> float | None:
+    """Return the list-price cost, or None when the model has no known price (never a silent $0)."""
+    prices = pricing_snapshot.get(run.model)
+    if prices is None:
+        return None
     in_cost = (run.token_usage.prompt_tokens / 1_000_000.0) * float(prices.get("input_per_1m", 0.0))
     out_cost = (run.token_usage.completion_tokens / 1_000_000.0) * float(prices.get("output_per_1m", 0.0))
     return round(in_cost + out_cost, 8)
@@ -204,9 +210,8 @@ def _issue_signature_set(issues: Sequence[Any]) -> set[tuple[str, str | None]]:
 
 
 def _blocking_count(snap: Any) -> int:
-    hard_crit = sum(1 for i in snap.hard_issues if i.severity == "critical")
-    critic_crit = sum(1 for i in (snap.review.issues if snap.review else []) if i.severity == "critical")
-    return hard_crit + critic_crit
+    """Count validator/SymPy blockers only: B3 reviews itself, so review findings are not comparable to B5's."""
+    return sum(1 for i in snap.hard_issues if i.severity == "critical")
 
 
 def _compute_group_metrics(
@@ -244,6 +249,7 @@ def _compute_group_metrics(
 
     # 2. Hard constraints
     hard_pass = 0
+    hard_pass_no_citation = 0
     schema_pass = 0
     time_pass = 0
     tier_pass = 0
@@ -304,7 +310,9 @@ def _compute_group_metrics(
         latencies.append(r.total_latency_ms)
         token_totals.append(r.token_usage.total_tokens)
         retries_total += r.total_retries + sum(t.retries for t in r.agent_traces)
-        costs_usd.append(_estimate_run_cost_usd(r, pricing_snapshot))
+        cost = _estimate_run_cost_usd(r, pricing_snapshot)
+        if cost is not None:
+            costs_usd.append(cost)
         for t in r.agent_traces:
             agent_latencies[_normalize_agent_role(t.agent_name)].append(t.latency_ms)
         if r.status == "FAILED" or r.technical_error is not None or r.plan is None:
@@ -319,16 +327,18 @@ def _compute_group_metrics(
             ]
             if not crit_hard:
                 hard_pass += 1
+            if all(i.code in CITATION_CODES for i in crit_hard):
+                hard_pass_no_citation += 1
             schema_pass += 1  # Plan validated by Pydantic schema
-            if "TIME_BUDGET_EXCEEDED" not in codes and "BUFFER_TOO_SMALL" not in codes:
+            if not codes & TIME_CODES:
                 time_pass += 1
-            if "MISSING_REQUIRED_TIER" not in codes:
+            if not codes & TIER_CODES:
                 tier_pass += 1
             if "DUPLICATE_ACTIVITY_ID" not in codes:
                 unique_id_pass += 1
-            if "OBJECTIVE_NOT_FOUND" not in codes and "UNCOVERED_OBJECTIVE" not in codes:
+            if not codes & OBJECTIVE_CODES:
                 obj_id_pass += 1
-            if "CITATION_NOT_FOUND" not in codes and "CITATION_OUT_OF_SCOPE" not in codes:
+            if not codes & CITATION_CODES:
                 cit_id_pass += 1
 
             # Regex scope warning strictly separated
@@ -336,22 +346,16 @@ def _compute_group_metrics(
                 regex_flagged_runs += 1
 
             # Citation existence
-            plan_cids = [
-                *r.plan.source_chunk_ids,
-                *(cid for act in r.plan.activities for cid in act.source_chunk_ids),
-                *(cid for act in r.plan.activities for task in act.tiers for cid in task.source_chunk_ids),
-            ]
-            for cid in plan_cids:
+            for cid in collect_cited_chunk_ids(r.plan):
                 cited_total += 1
                 if cid in chunks_by_id:
                     cited_existing += 1
 
             # Objective link coverage
-            req_objs: set[str] = set()
-            if r.spec is not None and r.spec.confirmed_objectives:
+            # The syllabus list comes first: only B4-B5 carry a spec, and all methods need the same denominator.
+            req_objs = set(expected_objectives_by_lesson.get(r.lesson_id, ()))
+            if not req_objs and r.spec is not None:
                 req_objs = {o.id for o in r.spec.confirmed_objectives}
-            elif r.lesson_id in expected_objectives_by_lesson:
-                req_objs = set(expected_objectives_by_lesson[r.lesson_id])
             if req_objs:
                 linked_objs = {oid for act in r.plan.activities for oid in act.objective_ids}
                 obj_total += len(req_objs)
@@ -380,35 +384,24 @@ def _compute_group_metrics(
                 repair_eligible += 1
                 if vf_blocking == 0:
                     repair_success += 1
-            v0_total_err = len(v0.hard_issues) + (len(v0.review.issues) if v0.review else 0)
-            vf_total_err = len(v_final.hard_issues) + (len(v_final.review.issues) if v_final.review else 0)
-            error_reductions.append(v0_total_err - vf_total_err)
-
-            v0_sigs = _issue_signature_set(v0.hard_issues) | (
-                _issue_signature_set(v0.review.issues) if v0.review else set()
-            )
-            vf_sigs = _issue_signature_set(v_final.hard_issues) | (
-                _issue_signature_set(v_final.review.issues) if v_final.review else set()
-            )
-            if vf_sigs - v0_sigs:
+            error_reductions.append(len(v0.hard_issues) - len(v_final.hard_issues))
+            if _issue_signature_set(v_final.hard_issues) - _issue_signature_set(v0.hard_issues):
                 regressions += 1
 
-            # Out-of-patch change rate across all snapshots' patched_activity_ids
-            patched_ids: set[str] = set()
-            for snap in r.versions[1:]:
-                patched_ids.update(snap.patched_activity_ids)
-            init_map = {a.id: a for a in v0.plan.activities}
-            fin_map = {a.id: a for a in r.plan.activities}
-            non_patched = [aid for aid in init_map if aid not in patched_ids]
-            if non_patched:
-                changed = sum(
-                    1
-                    for aid in non_patched
-                    if aid not in fin_map or init_map[aid].model_dump() != fin_map[aid].model_dump()
-                )
-                oop_change_rates.append(changed / len(non_patched))
-            else:
-                oop_change_rates.append(0.0)
+            # Share of activities that changed although no finding pointed at them. A plan-level finding
+            # (activity_id is None) may justify touching any activity, so such runs are left out.
+            acted_on = [
+                issue
+                for snap in r.versions[: r.versions.index(v_final)]
+                for issue in [*snap.hard_issues, *(snap.review.issues if snap.review else [])]
+            ]
+            if acted_on and all(issue.activity_id for issue in acted_on):
+                flagged = {issue.activity_id for issue in acted_on}
+                fin_map = {a.id: a for a in r.plan.activities}
+                untouched = [a for a in v0.plan.activities if a.id not in flagged]
+                if untouched:
+                    changed = sum(a.id not in fin_map or a != fin_map[a.id] for a in untouched)
+                    oop_change_rates.append(changed / len(untouched))
 
         # Judge metrics
         jrec = judgments_by_run.get(r.run_id)
@@ -449,6 +442,8 @@ def _compute_group_metrics(
         },
         "hard": {
             "constraint_pass_rate": _safe_rate(hard_pass, n_runs),
+            # B1 gets no sources and always fails citation checks, so compare it on this rate.
+            "constraint_pass_rate_excluding_citations": _safe_rate(hard_pass_no_citation, n_runs),
             "schema_pass_rate": _safe_rate(schema_pass, n_runs),
             "time_pass_rate": _safe_rate(time_pass, n_runs),
             "profile_tiers_pass_rate": _safe_rate(tier_pass, n_runs),
@@ -490,6 +485,8 @@ def _compute_group_metrics(
             "differentiation": mean_std(diff_scores),
             "practicality": mean_std(prac_scores),
             "total": mean_std(tot_scores),
+            # Failed runs score 0, so a method cannot gain by crashing on the hard lessons.
+            "total_with_failures_as_zero": mean_std([*tot_scores, *([0] * tech_errors)] if tot_scores else []),
             "per_criterion_pass_rate": {
                 cid: _safe_rate(sum(per_crit_scores[cid]), len(per_crit_scores[cid]))
                 for cid in EXPECTED_CRITERION_IDS
@@ -515,7 +512,7 @@ def _compute_group_metrics(
             "retries_total": retries_total,
             "retry_rate": _safe_rate(retries_total, n_runs),
             "api_cost_usd": mean_std(costs_usd),
-            "api_cost_usd_total": round(sum(costs_usd), 6),
+            "api_cost_usd_total": round(sum(costs_usd), 6) if len(costs_usd) == n_runs else None,
             "technical_error_rate": _safe_rate(tech_errors, n_runs),
         },
     }
@@ -526,10 +523,14 @@ def compute_qa_metrics(
     qa_judgments: Sequence[QABlindJudgeRecord] = (),
 ) -> dict[str, Any]:
     """Compute Group 10 Q&A metrics (correctness, citation support, abstention accuracy/F1)."""
+    # A provider error is not an answer: scoring it as "did not abstain" would distort the abstention metrics.
+    n_errors = sum(1 for row in qa_runs if row.get("error"))
+    qa_runs = [row for row in qa_runs if not row.get("error")]
     n = len(qa_runs)
     if n == 0:
         return {
             "n_qa": 0,
+            "n_errors": n_errors,
             "qa_correctness_rate": None,
             "qa_citation_support_rate": None,
             "qa_abstention_accuracy": None,
@@ -588,6 +589,7 @@ def compute_qa_metrics(
 
     return {
         "n_qa": n,
+        "n_errors": n_errors,
         "qa_correctness_rate": _safe_rate(correct_count, correct_den),
         "qa_citation_support_rate": _safe_rate(cit_sup_count, cit_sup_den),
         "qa_abstention_accuracy": _safe_rate(tp + tn, n),
@@ -716,6 +718,38 @@ def analyze_all(
             limitations.append(f"Các cấu hình bị lược bỏ trong đợt chạy này: {', '.join(omitted)}.")
         if manifest.get("judge_model") and manifest.get("judge_model") == manifest.get("model"):
             limitations.append("LLM Judge đang dùng cùng backbone với model sinh giáo án.")
+    if any(t.retries for r in runs for t in r.agent_traces):
+        limitations.append("Latency tính cả thời gian chờ khi nhà cung cấp giới hạn tốc độ (HTTP 429).")
+    unpriced = sorted({r.model for r in runs if r.model not in pricing_snapshot})
+    if unpriced:
+        limitations.append(f"Chưa có đơn giá cho model {', '.join(unpriced)}; cột chi phí ghi N/A.")
+    failed = sorted({r.baseline for r in runs if r.plan is None})
+    if failed:
+        limitations.append(
+            f"Có lượt chạy lỗi không sinh được giáo án ở {', '.join(failed)}. "
+            "Khi so sánh, dùng cột Rubric (lỗi = 0) thay vì chỉ điểm của các lượt thành công."
+        )
+    unrevised = {
+        b: sum(any(t.error for t in r.agent_traces) for r in runs if r.baseline == b and r.plan is not None)
+        for b in ("B3", "B5")
+    }
+    if any(unrevised.values()):
+        counts = ", ".join(f"{b}: {count} lượt" for b, count in unrevised.items() if count)
+        limitations.append(
+            f"Bước sửa giáo án bị lỗi gọi API nên giữ bản chưa sửa ({counts}). "
+            "Các lượt này chưa thể hiện đúng khả năng tự sửa của phương pháp."
+        )
+    if by_baseline.get("B1"):
+        limitations.append(
+            "B1 không được cấp SGK nên luôn trượt kiểm tra trích dẫn; so B1 với các cấu hình khác "
+            "bằng cột Hard Pass (không tính trích dẫn)."
+        )
+    if qa_summary.get("n_errors"):
+        limitations.append(f"Bỏ {qa_summary['n_errors']} câu Q&A bị lỗi gọi API khỏi các tỷ lệ Q&A.")
+    if len(runs) > 1:
+        limitations.append(
+            "Các chênh lệch giữa baseline là giá trị mô tả, chưa có kiểm định ý nghĩa thống kê."
+        )
     if agreement["paired_n"] == 0:
         limitations.append("Chưa có dữ liệu chấm mù song song từ giáo viên/chuyên môn (Cohen's kappa & Spearman rho = N/A).")
 
@@ -752,8 +786,8 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         "",
         "## 1. Tổng hợp theo Baseline (B1–B5)",
         "",
-        "| Baseline | n | Hard Pass | RAG Leak (Run) | Regex Flag | Confirmed OOS | Math Verified Acc | Unsupported | Rubric Total (0–15) | Repair Success | Out-of-Patch Change | Latency p50/p95 (ms) | Tokens Mean | Cost USD |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Baseline | n | Lỗi chạy | Hard Pass | Hard Pass (không tính trích dẫn) | RAG Leak (Run) | Regex Flag | Confirmed OOS | Math Verified Acc | Unsupported | Rubric Total (0–15) | Rubric (lỗi = 0) | Repair Success | Out-of-Patch Change | Latency p50/p95 (ms) | Tokens Mean | Cost USD |",
+        "|---|" + "---:|" * 16,
     ]
     for b, m in sorted(summary.get("by_baseline", {}).items()):
         ped = m["pedagogical"]["total"]
@@ -761,18 +795,21 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         cl = m["cost_latency"]
         p50_p95 = f"{_fmt(cl['latency_p50_ms'])} / {_fmt(cl['latency_p95_ms'])}"
         lines.append(
-            f"| {b} | {m['n_runs']} | {_fmt(m['hard']['constraint_pass_rate'], pct=True)} | "
+            f"| {b} | {m['n_runs']} | {_fmt(cl['technical_error_rate'], pct=True)} | "
+            f"{_fmt(m['hard']['constraint_pass_rate'], pct=True)} | "
+            f"{_fmt(m['hard']['constraint_pass_rate_excluding_citations'], pct=True)} | "
             f"{_fmt(m['rag']['scope_leakage_run_rate'], pct=True)} | "
             f"{_fmt(m['scope']['regex_scope_flag_rate'], pct=True)} | "
             f"{_fmt(m['scope']['confirmed_out_of_scope_rate'], pct=True)} | "
             f"{_fmt(m['math']['verified_answer_correctness'], pct=True)} | "
             f"{_fmt(m['math']['unsupported_rate'], pct=True)} | "
             f"{_fmt_ms_stats(ped)} | "
+            f"{_fmt_ms_stats(m['pedagogical']['total_with_failures_as_zero'])} | "
             f"{_fmt(rep['repair_success_rate'], pct=True)} | "
             f"{_fmt_ms_stats(rep['out_of_patch_change_rate'])} | "
             f"{p50_p95} | "
             f"{_fmt(cl['tokens']['mean'])} | "
-            f"${cl['api_cost_usd_total']:.4f} |"
+            + (f"${cl['api_cost_usd_total']:.4f} |" if cl["api_cost_usd_total"] is not None else "N/A |")
         )
 
     qa = summary.get("qa", {})
@@ -780,7 +817,7 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         "",
         "## 2. Kết quả Hỏi Đáp SGK (Q&A)",
         "",
-        f"- Số câu Q&A: **{qa.get('n_qa', 0)}**",
+        f"- Số câu Q&A được tính: **{qa.get('n_qa', 0)}** (lỗi gọi API, đã loại: {qa.get('n_errors', 0)})",
         f"- Q&A Correctness: **{_fmt(qa.get('qa_correctness_rate'), pct=True)}**",
         f"- Citation Support: **{_fmt(qa.get('qa_citation_support_rate'), pct=True)}**",
         f"- Abstention Accuracy / F1: **{_fmt(qa.get('qa_abstention_accuracy'), pct=True)}** / **{_fmt(qa.get('qa_abstention_f1'))}**",
@@ -870,17 +907,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.qa_judgments and Path(args.qa_judgments).is_file()
         else []
     )
-    chunks: list[TextbookChunk] = []
+    from .run_benchmark import _select_active_objectives, load_corpus_and_syllabus
+
+    default_chunks, syllabus, _ = load_corpus_and_syllabus(allow_mock_fallback=True)
+    chunks: list[TextbookChunk] = default_chunks
     if args.chunks and Path(args.chunks).is_file() and Path(args.chunks).stat().st_size > 0:
         chunks = [
             TextbookChunk.model_validate_json(line)
             for line in Path(args.chunks).read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-    else:
-        from .run_benchmark import load_corpus_and_syllabus
-
-        chunks, _, _ = load_corpus_and_syllabus(allow_mock_fallback=True)
 
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8")) if args.manifest and Path(args.manifest).is_file() else None
     pricing = (manifest or {}).get("pricing_snapshot", DEFAULT_PRICING_SNAPSHOT)
@@ -902,6 +938,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         qa_runs=qa_runs,
         qa_judgments=qa_judgments,
         chunks=chunks,
+        expected_objectives_by_lesson={
+            lesson_id: [objective.id for objective in _select_active_objectives(entry)]
+            for lesson_id, entry in syllabus.items()
+        },
         pricing_snapshot=pricing,
         human_annotations_a=human_a,
         human_annotations_b=human_b,
