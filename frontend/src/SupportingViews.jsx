@@ -10,7 +10,7 @@ const defaultQuestions = [
 ];
 
 const statusLabels = {
-  VERIFIED: "Đã kiểm chứng",
+  VERIFIED: "Qua kiểm định tự động",
   DRAFT: "Bản nháp",
   NEEDS_REVIEW: "Cần rà soát",
 };
@@ -29,6 +29,16 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
   }, [visible, messages]);
 
   const validHistoryCount = messages.filter((msg) => !msg.isError && (msg.text || msg.answer)).length;
+  const activeScopeId = scopeLessonId || defaultLessonId || "";
+  const activeLesson = syllabus.find((item) => item.lesson_id === activeScopeId) || null;
+  const promptChips = activeLesson
+    ? [
+        [`Tóm tắt trọng tâm (${activeLesson.lesson_id})`, `Tóm tắt ngắn gọn định nghĩa và công thức trọng tâm của bài ${activeLesson.title}.`],
+        [`Lỗi sai thường gặp`, `Học sinh thường mắc những lỗi sai nào khi học bài ${activeLesson.title}?`],
+        [`Ví dụ mức Vận dụng (Bloom)`, `Cho 1 ví dụ ngắn mức Vận dụng (Thang đo Bloom) bám sát bài ${activeLesson.title}.`],
+        [`Ngoài phạm vi`, "Công thức tính đạo hàm của sin(x) là gì?"],
+      ]
+    : defaultQuestions;
 
   function resetConversation() {
     if (asking) return;
@@ -61,7 +71,9 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
       setMessages((current) => [...current, { ...answer, role: "answer-message" }]);
     } catch (error) {
       setMessages((current) => [
-        ...current,
+        ...current.slice(0, -1),
+        // Keep a rejected question out of the history, or the server would reject every later question too.
+        { ...current.at(-1), isError: true },
         { text: error.message, role: "answer-message", abstained: true, isError: true },
       ]);
     } finally {
@@ -110,7 +122,7 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
         </div>
 
         <div className="suggestions" aria-label="Câu hỏi gợi ý">
-          {defaultQuestions.map(([label, text]) => (
+          {promptChips.map(([label, text]) => (
             <button key={label} type="button" disabled={asking} onClick={() => ask(text)}>{label}</button>
           ))}
         </div>
@@ -118,7 +130,9 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
         <div className="messages" ref={messagesRef} role="log" aria-label="Tin nhắn">
           {messages.map((msg, index) => (
             <div key={index} className={`message ${msg.role}${msg.abstained ? " abstained" : ""}`}>
-              {msg.abstained && <span className="abstain-tag">Chưa đủ căn cứ trong phạm vi SGK</span>}
+              {msg.abstained && (
+                <span className="abstain-tag">{msg.isError ? "Chưa gửi được" : "Chưa đủ căn cứ trong phạm vi SGK"}</span>
+              )}
               <div className="message-text"><MathText text={msg.text || msg.answer} /></div>
               {msg.citations?.length > 0 ? (
                 <div className="citation-list">

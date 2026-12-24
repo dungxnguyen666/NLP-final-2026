@@ -3,16 +3,19 @@ import json
 import pytest
 
 from backend import graph, ingest, retrieval, validators
+from backend.agents._shared import PROMPT_VERSION_TAG
 from backend.agents.curriculum import build_curriculum_spec
 from backend.llm_client import LLMError
 from backend.schemas import (
     Activity,
     ActivityPatch,
+    BloomAssessmentItem,
     CombinatoricsSpec,
     GraphState,
     Issue,
     LessonPlan,
     LessonSyllabus,
+    MathVerificationResult,
     PlanPatch,
     QuadraticVertexSpec,
     RetrievedContext,
@@ -22,7 +25,7 @@ from backend.schemas import (
     TierTask,
     VersionSnapshot,
 )
-from tests.fixtures.mock_llm_client import FIXTURES_DIR, MockLLMClient
+from tests.fixtures.mock_llm_client import FIXTURES_DIR, MockLLMClient, confirmed_answers, matching_solutions
 
 
 @pytest.fixture
@@ -46,8 +49,12 @@ def workflow_inputs(monkeypatch):
     return state, spec, plan
 
 
+FIXTURE_PLAN = LessonPlan.model_validate_json((FIXTURES_DIR / "mock_lesson_plan.json").read_text(encoding="utf-8"))
+
+
 def audited(score=90):
     return ReviewResult(
+        answer_checks=confirmed_answers(FIXTURE_PLAN),
         passed=True, quality_score=score,
         perspective_notes=dict.fromkeys(("support", "standard", "extension", "teacher"), "Đã kiểm tra."),
     )
@@ -61,11 +68,17 @@ def time_issue(*, local=True):
     )
 
 
-def install_mocks(monkeypatch, responses, validate):
+# VERIFIED needs at least one task that SymPy really recomputed.
+MATH_PASS = MathVerificationResult(status="PASS", problem_type="quadratic_vertex", reason="Khớp SymPy.")
+
+
+def install_mocks(monkeypatch, responses, validate, math_results=(MATH_PASS,)):
     llm = MockLLMClient(responses)
     monkeypatch.setattr(graph, "get_llm_client", lambda: llm)
     if validate is not None:
-        monkeypatch.setattr(validators, "run_validators_with_math", lambda *args: (validate(*args), []))
+        monkeypatch.setattr(
+            validators, "run_validators_with_math", lambda *args: (validate(*args), list(math_results))
+        )
     return llm
 
 
@@ -85,7 +98,8 @@ def test_reviews_v2_and_stops_at_first_unblocked_plan(monkeypatch, workflow_inpu
 
     assert validated == [0, 1, 2]
     assert [call.schema_name for call in llm.calls] == [
-        "CurriculumSpec", "LessonPlan", "ReviewResult", "PlanPatch", "ReviewResult", "PlanPatch", "ReviewResult",
+        "CurriculumSpec", "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult",
+        "PlanPatchReply", "IndependentSolutions", "AnswerComparison", "ReviewResult", "PlanPatchReply", "IndependentSolutions", "AnswerComparison", "ReviewResult",
     ]
     assert result.status == result.plan.review_status == "VERIFIED"
     assert result.attempt == result.plan.version == 2
@@ -105,7 +119,30 @@ def test_clean_draft_exits_without_repair(monkeypatch, workflow_inputs):
     result = graph.run_graph(state)
     assert result.status == "VERIFIED"
     assert result.attempt == 0
-    assert [call.schema_name for call in llm.calls] == ["CurriculumSpec", "LessonPlan", "ReviewResult"]
+    assert [call.schema_name for call in llm.calls] == ["CurriculumSpec", "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult"]
+
+
+def test_wrong_exit_ticket_answer_is_repaired_in_place(monkeypatch, workflow_inputs):
+    state, spec, plan = workflow_inputs
+    question = BloomAssessmentItem(
+        id="ET1", question="Hệ số của $x^2$ trong $(x+3)^5$ là?", options=["A. 90", "B. 270"], answer="A. 90",
+    )
+    plan = plan.model_copy(update={"exit_ticket": [question]})
+    fixed = plan.model_copy(update={"exit_ticket": [question.model_copy(update={"answer": "B. 270"})]})
+    solved = matching_solutions(fixed)
+    agreeing = audited().model_copy(update={"answer_checks": confirmed_answers(plan)})
+    llm = install_mocks(monkeypatch, [
+        spec, plan, solved, agreeing, {"exit_ticket": [{"id": "ET1", "answer": "B. 270"}]}, solved, agreeing,
+    ], lambda *_: [])
+
+    result = graph.run_graph(state)
+
+    assert result.status == "VERIFIED", result.plan.warnings
+    assert [call.schema_name for call in llm.calls].count("LessonPlan") == 1
+    assert [issue.code for issue in result.history[0].review.issues] == ["ANSWER_INCORRECT"]
+    assert result.plan.exit_ticket[0].answer == "B. 270"
+    assert result.plan.activities == plan.activities
+    assert result.history[1].diff_summary == ["Giáo án: cập nhật exit_ticket"]
 
 
 @pytest.mark.parametrize("status", ["reviewed", "draft"])
@@ -157,7 +194,9 @@ def test_real_math_results_are_saved_and_trigger_patch(monkeypatch, workflow_inp
     result = graph.run_graph(state)
 
     assert result.status == "VERIFIED", result.hard_issues
-    assert [call.schema_name for call in llm.calls] == ["LessonPlan", "ReviewResult", "PlanPatch", "ReviewResult"]
+    assert [call.schema_name for call in llm.calls] == [
+        "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult", "PlanPatchReply", "IndependentSolutions", "AnswerComparison", "ReviewResult",
+    ]
     first, final = result.history
     assert first.math_results[0].status == "FAIL"
     assert any(issue.code == "MATH_VERIFICATION_FAILED" for issue in first.hard_issues)
@@ -210,7 +249,7 @@ def test_real_retrieval_validator_and_sympy_across_both_volumes(
 
     result = graph.run_graph(state)
 
-    assert result.status == "VERIFIED", result.hard_issues
+    assert result.status == ("VERIFIED" if expected_status == "PASS" else "NEEDS_REVIEW"), result.hard_issues
     assert result.plan.lesson_id == lesson_id
     assert source in result.retrieved_context_ids
     assert [item.status for item in result.math_results] == [expected_status] * 3
@@ -263,7 +302,7 @@ def test_global_blocker_redrafts_and_reviews_with_same_scope(monkeypatch, workfl
     assert result.attempt == result.plan.version == 1
     assert result.plan.worksheet == rewritten.worksheet
     assert result.plan.parent_id == result.history[0].plan.id
-    assert json.loads(llm.calls[3].user_prompt)["repair_issues"][0]["code"] == "TIME"
+    assert json.loads(llm.calls[5].user_prompt)["repair_issues"][0]["code"] == "TIME"
 
 
 def test_exhausted_repairs_select_best_reviewed_version(monkeypatch, workflow_inputs):
@@ -325,10 +364,10 @@ def test_run_graph_propagates_dataset_hash_and_prompt_version_v3(monkeypatch, wo
     result = graph.run_graph(state)
 
     assert result.metadata is not None
-    assert result.metadata.prompt_version == "v3"
+    assert result.metadata.prompt_version == PROMPT_VERSION_TAG
     assert result.metadata.dataset_hash
     assert all(call.dataset_hash == result.metadata.dataset_hash for call in llm.calls)
-    assert all(call.prompt_version.endswith("-v3") for call in llm.calls)
+    assert all(call.prompt_version.endswith(f"-{PROMPT_VERSION_TAG}") for call in llm.calls)
 
 
 def test_run_graph_90min_lesson_and_coupled_math_repair(monkeypatch, workflow_inputs):
@@ -399,3 +438,70 @@ def test_run_graph_forwards_teacher_natural_request_to_curriculum_and_designer(m
     designer_payload = json.loads(llm.calls[1].user_prompt)
     assert curriculum_payload["teacher_request"] == "Ưu tiên ví dụ thực tế về parabol"
     assert designer_payload["teacher_request"] == "Ưu tiên ví dụ thực tế về parabol"
+
+
+def cite_missing_chunk(plan, chunk_id="T2_B16_DEF99"):
+    practice = plan.activities[2]
+    bad = practice.model_copy(update={"source_chunk_ids": [*practice.source_chunk_ids, chunk_id]})
+    return plan.model_copy(update={"activities": [*plan.activities[:2], bad, *plan.activities[3:]]})
+
+
+def test_fabricated_citation_is_removed_without_llm_patch(monkeypatch, workflow_inputs):
+    state, spec, plan = workflow_inputs
+    llm = install_mocks(monkeypatch, [spec, cite_missing_chunk(plan), audited(), audited()], None)
+
+    result = graph.run_graph(state)
+
+    assert [call.schema_name for call in llm.calls] == [
+        "CurriculumSpec", "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult", "IndependentSolutions", "AnswerComparison", "ReviewResult",
+    ]
+    assert any(issue.code == "CITATION_NOT_FOUND" for issue in result.history[0].hard_issues)
+    assert result.plan.activities[2].source_chunk_ids == plan.activities[2].source_chunk_ids
+    assert result.plan.parent_id == result.history[0].plan.id and result.plan.version == 1
+    assert any("T2_B16_DEF99" in warning for warning in result.plan.warnings)
+    assert result.status == "VERIFIED", result.hard_issues
+
+
+def test_citation_cleanup_survives_a_failed_llm_patch(monkeypatch, workflow_inputs):
+    state, spec, plan = workflow_inputs
+    bad = cite_missing_chunk(plan).model_copy(update={"buffer_min": 5})
+    too_long = bad.activities[2].model_copy(update={"minutes": 60})
+    bad = bad.model_copy(update={"activities": [*bad.activities[:2], too_long, *bad.activities[3:]]})
+    responses = [spec, bad, audited(), LLMError("api_error", status_code=429), audited(), LLMError("api_error"), audited()]
+    install_mocks(monkeypatch, responses, None)
+
+    result = graph.run_graph(state)
+
+    assert result.status == "NEEDS_REVIEW"
+    assert "T2_B16_DEF99" not in result.plan.activities[2].source_chunk_ids
+    assert any("TIME_BUDGET_EXCEEDED" in warning for warning in result.plan.warnings)
+
+
+def test_minor_findings_stay_visible_on_a_verified_plan(monkeypatch, workflow_inputs):
+    state, spec, plan = workflow_inputs
+    minor = Issue(severity="minor", code="MATH_VERIFICATION_UNSUPPORTED", evidence="Câu mở.", suggestion="Soát lại.")
+    install_mocks(monkeypatch, [spec, plan, audited()], lambda *_: [minor])
+
+    result = graph.run_graph(state)
+
+    assert result.status == "VERIFIED"
+    assert any("MATH_VERIFICATION_UNSUPPORTED" in warning for warning in result.plan.warnings)
+
+
+@pytest.mark.parametrize("math_results", [
+    (), (MathVerificationResult(status="UNSUPPORTED", problem_type="unsupported"),),
+])
+def test_plan_without_any_sympy_pass_is_not_verified(monkeypatch, workflow_inputs, math_results):
+    state, spec, plan = workflow_inputs
+    install_mocks(monkeypatch, [spec, plan, audited()], lambda *_: [], math_results)
+    assert graph.run_graph(state).status == "NEEDS_REVIEW"
+
+
+def test_demo_plan_fits_its_own_time_budget():
+    for minutes in (30, 45, 90, 120):
+        profile = graph.ClassroomProfile(
+            duration_min=minutes, class_size=40, support_pct=30, standard_pct=50, extension_pct=20,
+        )
+        plan = graph.build_demo_plan(profile)
+        assert sum(activity.minutes for activity in plan.activities) + plan.buffer_min == minutes
+        assert not [issue for issue in validators.run_validators(plan) if issue.code.startswith(("TIME", "INSUFF"))]

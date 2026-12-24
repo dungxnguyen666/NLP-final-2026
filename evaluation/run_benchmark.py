@@ -14,10 +14,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from dotenv import dotenv_values
 from pydantic import BaseModel
 
 from backend import qa as backend_qa
-from backend.llm_client import StructuredLLMClient
+from backend.ingest import create_default_embedder
+from backend.llm_client import LLMClient, LLMError, LLMSettings, StructuredLLMClient
 from backend.schemas import (
     SCHEMA_VERSION,
     Activity,
@@ -42,16 +44,17 @@ from .baselines import (
     BaselineDependencies,
     BaselineId,
     BaselineRunResult,
+    hybrid_flat_retrieve,
     resolve_allowed_lessons_fallback,
     run_baseline,
     scoped_rag_retrieve,
 )
 from .judge import (
     EXPECTED_CRITERION_IDS,
+    AnswerCheck,
     BlindJudgeRecord,
     CitationSupportVerdict,
     CriterionVerdict,
-    EnvStructuredLLMClient,
     LLMJudgeOutput,
     ObjectiveCoverageVerdict,
     QABlindJudgeRecord,
@@ -60,6 +63,7 @@ from .judge import (
     export_human_blind_packet,
     judge_qa_answer,
     judge_runs_blind,
+    patient_limits,
 )
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
@@ -69,21 +73,24 @@ DEFAULT_TEST_CASES_PATH = REPO_ROOT / "data" / "test_cases.jsonl"
 DEFAULT_CHUNKS_PATH = REPO_ROOT / "data" / "chunks.jsonl"
 DEFAULT_SYLLABUS_PATH = REPO_ROOT / "data" / "syllabus_index.json"
 
-BenchmarkMode = Literal["smoke", "pilot", "main", "fallback", "full", "qa", "judge"]
+BenchmarkMode = Literal["smoke", "pilot", "main", "heldout", "fallback", "full", "qa", "judge"]
 
 MODE_DEFAULT_BASELINES: dict[str, list[BaselineId]] = {
     "smoke": ["B5"],
-    "pilot": ["B1", "B2", "B4", "B5"],
+    "pilot": ["B1", "B2", "B3", "B4", "B5"],
     "main": ["B1", "B2", "B3", "B4", "B5"],
-    "fallback": ["B1", "B2", "B4", "B5"],
+    "heldout": ["B1", "B2", "B3", "B4", "B5"],
+    "fallback": ["B1", "B2", "B3", "B4", "B5"],
     "full": ["B1", "B2", "B3", "B4", "B5"],
 }
 
-# Static reference pricing snapshot (USD per 1M tokens) stored in manifest for cost auditability
+# List prices in USD per 1M tokens, read on 2026-12-24 from console.groq.com/docs/models and OpenAI's pricing page
+# (gpt-4.1, gpt-4o and gpt-4o-mini were not rechecked; gpt-oss-120b on Cerebras comes from a third-party list). Free-tier calls cost nothing, but list prices keep the methods
+# comparable. A model missing here is reported as N/A, so add its price before a paid run.
 DEFAULT_PRICING_SNAPSHOT: dict[str, dict[str, float]] = {
-    "openai/gpt-oss-120b": {"input_per_1m": 0.0, "output_per_1m": 0.0},
-    "openai/gpt-oss-20b": {"input_per_1m": 0.0, "output_per_1m": 0.0},
-    "gemini-2.5-flash": {"input_per_1m": 0.15, "output_per_1m": 0.60},
+    "openai/gpt-oss-120b": {"input_per_1m": 0.33, "output_per_1m": 0.71},
+    "gpt-oss-120b": {"input_per_1m": 0.35, "output_per_1m": 0.75},
+    "openai/gpt-oss-20b": {"input_per_1m": 0.17, "output_per_1m": 0.36},
     "gpt-4.1-mini": {"input_per_1m": 0.40, "output_per_1m": 1.60},
     "gpt-4.1": {"input_per_1m": 2.00, "output_per_1m": 8.00},
     "gpt-4o-mini": {"input_per_1m": 0.15, "output_per_1m": 0.60},
@@ -104,7 +111,8 @@ def compute_dataset_hash(*paths: Path | str) -> str:
         path = Path(p)
         h.update(path.name.encode("utf-8"))
         if path.is_file():
-            h.update(path.read_bytes())
+            # Git may store the same file with other line endings on another computer.
+            h.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return h.hexdigest()[:16]
 
 
@@ -272,7 +280,15 @@ class BenchmarkMockLLMClient(MockLLMClient):
                 )
                 for cid in EXPECTED_CRITERION_IDS
             ]
+            questions = json.loads(self.calls[-1].user_prompt.split("\n", 1)[0])["questions_to_check"]
             out = LLMJudgeOutput(
+                answer_checks=[
+                    AnswerCheck(
+                        question_id=item["question_id"], question=item["question"],
+                        own_solution="Mock.", plan_answer_correct=True,
+                    )
+                    for item in questions
+                ],
                 criteria=verdicts,
                 citation_judgments=[],
                 objective_judgments=[],
@@ -521,6 +537,9 @@ def select_lesson_cases_for_mode(
         return [x for x in lessons if x.get("split") == "pilot"], ["A", "B"]
     if mode == "main":
         return [x for x in lessons if x.get("split") == "main"], ["A", "B", "C"]
+    if mode == "heldout":
+        # The prompts and repair steps were improved on the "main" lessons, so final scores come from the others.
+        return [x for x in lessons if x.get("split") in ("pilot", "full_only")], ["A", "B", "C"]
     if mode == "fallback":
         return [x for x in lessons if x.get("in_fallback") is True], ["A", "B", "C"]
     if mode == "full":
@@ -528,6 +547,21 @@ def select_lesson_cases_for_mode(
     if mode == "smoke":
         return [x for x in lessons if x.get("in_smoke") is True], ["B"]
     raise ValueError(f"Mode '{mode}' does not select lesson-plan cases.")
+
+
+def _backup_before_overwrite(path: Path, reason: str) -> None:
+    """Results cost API money: keep a dated copy whenever a run is about to drop some of them."""
+    backup = path.with_name(f"{path.stem}.{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}{path.suffix}")
+    backup.write_bytes(path.read_bytes())
+    print(f"{reason}; previous results kept in {backup.name}.", file=sys.stderr)
+
+
+def _answer_case(qa_case: dict[str, Any], lesson_id: str | None) -> ChatAnswer:
+    """Ask the production Q&A pipeline, including earlier turns for follow-up questions."""
+    history = qa_case.get("conversation_history") or []
+    if history:
+        return backend_qa.answer_qa_with_history(qa_case["question"], history=history, lesson_id=lesson_id)
+    return backend_qa.answer_qa(qa_case["question"], lesson_id=lesson_id, context=None)
 
 
 def _run_single_qa_case(
@@ -573,7 +607,7 @@ def _run_single_qa_case(
         if callable(override_cm):
             try:
                 with override_cm(MockLLMClient(queued_responses=[mock_ans])):
-                    ans = backend_qa.answer_qa(question, lesson_id=lid, context=None)
+                    ans = _answer_case(qa_case, lid)
                 return {
                     "case_id": qa_case["case_id"],
                     "qa_type": qa_case["qa_type"],
@@ -599,9 +633,9 @@ def _run_single_qa_case(
     try:
         if callable(override_cm):
             with override_cm(llm):
-                ans = backend_qa.answer_qa(question, lesson_id=lid, context=None)
+                ans = _answer_case(qa_case, lid)
         else:
-            ans = backend_qa.answer_qa(question, lesson_id=lid, context=None)
+            ans = _answer_case(qa_case, lid)
         return {
             "case_id": qa_case["case_id"],
             "qa_type": qa_case["qa_type"],
@@ -660,40 +694,67 @@ def _run_single_qa_case(
 # ---------------------------------------------------------------------------
 
 
+class QuotaExhausted(RuntimeError):
+    """The provider stopped serving requests; the finished runs are saved and --resume continues from them."""
+
+
+class _QuotaWatch:
+    """Notice an exhausted quota even when a baseline recovers from the failed call.
+
+    B3 and B5 keep their last draft after a failed revision, so without this a run cut short by the daily limit
+    would be stored as finished and lower the score of exactly these two methods.
+    """
+
+    def __init__(self, client: StructuredLLMClient) -> None:
+        self._client = client
+        self.exhausted = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    def complete(self, **kwargs: Any) -> Any:
+        try:
+            return self._client.complete(**kwargs)
+        except LLMError as exc:
+            # The client already waited out per-minute limits, so a final 429 means the daily quota is gone.
+            self.exhausted = self.exhausted or exc.status_code in (402, 429) or exc.reason == "insufficient_quota"
+            raise
+
+    def stop_if_exhausted(self, position: str) -> None:
+        if self.exhausted:
+            raise QuotaExhausted(
+                f"Dừng ở {position}: nhà cung cấp LLM báo hết hạn mức. Lượt này không được lưu, các lượt trước đã lưu. "
+                "Khi hạn mức hồi lại, chạy đúng lệnh cũ và thêm --resume."
+            )
+
+
+def _embedding_model_in_use() -> str:
+    """Name the embedding model, because it decides which textbook excerpts the methods receive."""
+    name = create_default_embedder().model_name
+    if name.startswith("deterministic"):
+        print(
+            f"CẢNH BÁO: đang dùng embedding offline ({name}) vì thiếu EMBEDDING_API_KEY. "
+            "Kết quả không so sánh được với các lần đo dùng text-embedding-3-large.",
+            file=sys.stderr, flush=True,
+        )
+    return name
+
+
 def _build_live_gen_client_from_env() -> tuple[StructuredLLMClient, str]:
-    """Prefer TV2's production LLMClient (Groq/OpenAI completion limits + Retry-After), fallback to EnvStructuredLLMClient."""
-    try:
-        from backend.llm_client import LLMClient, LLMError, get_llm_client
-
-        client = get_llm_client(REPO_ROOT / ".env")
-        if isinstance(client, LLMClient):
-            return client, client.settings.model
-    except Exception:
-        pass
-
-    from dotenv import dotenv_values
-
+    """Use the app's own LLM client, with retry limits suited to an unattended batch."""
     env_file = REPO_ROOT / ".env"
-    file_values = dotenv_values(env_file, interpolate=False) if env_file.is_file() else {}
-
-    def _get(name: str, default: str = "") -> str:
-        return str(os.environ.get(name, file_values.get(name)) or default).strip()
-
-    api_key = _get("LLM_API_KEY")
-    model = _get("LLM_MODEL")
-    if not api_key or not model:
+    # A separate key lets the benchmark run without using up the quota of the app that is shown to people.
+    settings = LLMSettings.from_env(env_file, prefix="BENCHMARK_LLM") or LLMSettings.from_env(env_file)
+    if settings is None:
         raise RuntimeError(
             "LLM_API_KEY and LLM_MODEL must be set in environment or .env when running without --mock."
         )
-    client = EnvStructuredLLMClient(
-        model=model,
-        api_key=api_key,
-        base_url=_get("LLM_BASE_URL", "https://api.openai.com/v1"),
-        timeout_seconds=float(_get("LLM_TIMEOUT_SECONDS", "30")),
-        max_retries=int(_get("LLM_MAX_RETRIES", "2")),
-        max_retry_wait_seconds=float(_get("LLM_MAX_RETRY_WAIT_SECONDS", "65")),
-    )
-    return client, model
+    file_values = dotenv_values(env_file, interpolate=False) if env_file.is_file() else {}
+
+    def get(name: str, default: str) -> str:
+        return str(os.environ.get(name, file_values.get(name)) or default).strip()
+
+    return LLMClient(settings.model_copy(update=patient_limits(get))), settings.model
 
 
 def run_benchmark_suite(
@@ -702,6 +763,8 @@ def run_benchmark_suite(
     output_dir: Path | str,
     mock: bool = True,
     baselines: Sequence[BaselineId] | None = None,
+    profiles: Sequence[str] | None = None,
+    lessons: Sequence[str] | None = None,
     seeds: Sequence[int] = (42,),
     max_cases: int | None = None,
     with_judge: bool = False,
@@ -759,9 +822,12 @@ def run_benchmark_suite(
             retrieve_context_fn=_mock_scoped_retrieve,
         )
     else:
-        deps = BaselineDependencies(corpus_chunks=chunks, syllabus=syllabus)
+        deps = BaselineDependencies(
+            corpus_chunks=chunks, syllabus=syllabus, flat_retrieve_fn=hybrid_flat_retrieve
+        )
 
     gen_llm: StructuredLLMClient
+    quota: _QuotaWatch | None = None
     gen_model_name: str
     if mock:
         gen_llm = BenchmarkMockLLMClient(
@@ -771,7 +837,17 @@ def run_benchmark_suite(
         )
         gen_model_name = "mock-model"
     else:
-        gen_llm, gen_model_name = _build_live_gen_client_from_env()
+        live_client, gen_model_name = _build_live_gen_client_from_env()
+        gen_llm = quota = _QuotaWatch(live_client)
+
+    if mode == "judge":
+        # Judging may happen on another computer; keep what the generating run recorded.
+        previous = out_dir / "manifest.json"
+        embedding_model = (
+            json.loads(previous.read_text(encoding="utf-8")).get("embedding_model") if previous.is_file() else None
+        )
+    else:
+        embedding_model = None if mock else _embedding_model_in_use()
 
     judge_llm: StructuredLLMClient | None = None
     judge_model_name = ""
@@ -799,14 +875,31 @@ def run_benchmark_suite(
     if mode == "qa":
         qa_cases = cases["qa"][:max_cases] if max_cases else cases["qa"]
         qa_path = out_dir / "qa_runs.jsonl"
+        # Answers from another model, prompt or dataset must not be mixed into this run.
+        qa_config = {
+            "model": gen_model_name, "prompt_version": backend_qa.QA_PROMPT_VERSION, "dataset_hash": dataset_hash,
+        }
         cached_qa: dict[str, dict[str, Any]] = {}
-        if resume and qa_path.is_file():
+        wanted_ids = {qc["case_id"] for qc in qa_cases}
+        unused = 0
+        if qa_path.is_file():
             for line in qa_path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
                 prev_q = json.loads(line)
-                if not prev_q.get("error"):
+                if prev_q.get("error"):
+                    continue
+                if resume and prev_q["case_id"] in wanted_ids and prev_q.get("config") == qa_config:
                     cached_qa[prev_q["case_id"]] = prev_q
+                else:
+                    unused += 1
+        if unused:
+            _backup_before_overwrite(qa_path, f"{unused} old answers are not reused by this run")
+
+        def save_qa() -> None:
+            done = {r["case_id"] for r in qa_runs}
+            rows = [*qa_runs, *(row for cid, row in cached_qa.items() if cid not in done)]
+            qa_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
 
         total_qa = len(qa_cases)
         for idx_q, qc in enumerate(qa_cases, start=1):
@@ -825,30 +918,31 @@ def run_benchmark_suite(
                     "expected_abstain": bool(qc.get("expected_abstain", False)),
                     "expected_source_lesson_ids": qc.get("expected_source_lesson_ids", []),
                     "answer": ChatAnswer(
-                        answer="",
+                        answer="(Không có câu trả lời vì lỗi gọi API)",
                         abstained=False,
                         citations=[],
                         scoped_lesson_id=qc.get("scoped_lesson_id") or qc.get("lesson_id"),
                     ).model_dump(),
                     "error": str(exc),
                 }
+            if quota is not None:
+                quota.stop_if_exhausted(f"câu hỏi {idx_q}/{total_qa} ({cid})")
+            qr["config"] = qa_config
             qa_runs.append(qr)
-            qa_path.write_text(
-                "\n".join(json.dumps(r, ensure_ascii=False) for r in qa_runs) + "\n",
-                encoding="utf-8",
-            )
+            save_qa()
             if not mock:
                 status_lbl = f"ERR={qr['error']}" if qr.get("error") else f"abstained={qr['answer'].get('abstained')}"
                 print(f"[QA {idx_q}/{total_qa}] {cid} -> {status_lbl}", file=sys.stderr, flush=True)
 
-        if not qa_runs:
-            qa_path.write_text("", encoding="utf-8")
+        save_qa()
         artifacts["qa_runs"] = str(qa_path)
 
         if with_judge and judge_llm is not None:
             qa_by_id = {qc["case_id"]: qc for qc in qa_cases}
             qa_judgments: list[QABlindJudgeRecord] = []
             for idx, qr in enumerate(qa_runs, start=1):
+                if qr.get("error"):
+                    continue
                 ans = ChatAnswer.model_validate(qr["answer"])
                 qa_judgments.append(
                     judge_qa_answer(
@@ -881,6 +975,15 @@ def run_benchmark_suite(
         omitted_baselines = [b for b in all_baselines if b not in selected_baselines]
 
         lesson_rows, profile_ids = select_lesson_cases_for_mode(cases, mode)
+        if profiles is not None:
+            profile_ids = [pid for pid in profile_ids if pid in profiles]
+            if not profile_ids:
+                raise ValueError(f"Mode '{mode}' has no profile in {list(profiles)}.")
+        if lessons is not None:
+            unknown = sorted(set(lessons) - {lrow["lesson_id"] for lrow in lesson_rows})
+            if unknown:
+                raise ValueError(f"Mode '{mode}' does not include lessons {unknown}.")
+            lesson_rows = [lrow for lrow in lesson_rows if lrow["lesson_id"] in lessons]
         scheduled: list[tuple[dict[str, Any], str, BaselineId, int]] = []
         for seed in seeds:
             for lrow in lesson_rows:
@@ -898,13 +1001,32 @@ def run_benchmark_suite(
 
         runs_path = out_dir / "runs.jsonl"
         cached_ok: dict[tuple[str, str, str, int], BaselineRunResult] = {}
-        if resume and runs_path.is_file():
+        wanted_keys = {(b, lrow["lesson_id"], pid, seed) for lrow, pid, b, seed in scheduled}
+        unused = 0
+        if runs_path.is_file():
             for line in runs_path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
                 prev = BaselineRunResult.model_validate_json(line)
-                if prev.status != "FAILED":
-                    cached_ok[(prev.baseline, prev.lesson_id, prev.profile_id, prev.seed)] = prev
+                if prev.status == "FAILED":
+                    continue
+                key = (prev.baseline, prev.lesson_id, prev.profile_id, prev.seed)
+                # Runs from another model, prompt or dataset must not be mixed into this one.
+                same_setup = (prev.model, prev.prompt_version, prev.dataset_hash) == (
+                    gen_model_name, DEFAULT_PROMPT_VERSION, dataset_hash,
+                )
+                if resume and same_setup and key in wanted_keys:
+                    cached_ok[key] = prev
+                else:
+                    unused += 1
+        if unused:
+            _backup_before_overwrite(runs_path, f"{unused} old runs are not reused by this run")
+
+        def save_runs() -> None:
+            # Include cached runs the loop has not reached yet, or an interrupted resume would lose them.
+            done = {(r.baseline, r.lesson_id, r.profile_id, r.seed) for r in runs}
+            rows = [*runs, *(run for key, run in cached_ok.items() if key not in done)]
+            runs_path.write_text("".join(r.model_dump_json() + "\n" for r in rows), encoding="utf-8")
 
         total_cases = len(scheduled)
         for idx_case, (lrow, pid, b, seed) in enumerate(scheduled, start=1):
@@ -940,12 +1062,11 @@ def run_benchmark_suite(
                 dataset_hash=dataset_hash,
                 model_name=gen_model_name,
             )
+            if quota is not None:
+                quota.stop_if_exhausted(f"lượt {idx_case}/{total_cases} ({b} {lid} {pid})")
             runs.append(res)
             # Incremental checkpoint flush so completed API calls are never lost on interruption
-            runs_path.write_text(
-                "\n".join(r.model_dump_json() for r in runs) + "\n",
-                encoding="utf-8",
-            )
+            save_runs()
             if not mock:
                 err_suffix = f" err={res.technical_error}" if res.technical_error else ""
                 print(
@@ -955,8 +1076,7 @@ def run_benchmark_suite(
                     flush=True,
                 )
 
-        if not runs:
-            runs_path.write_text("", encoding="utf-8")
+        save_runs()
         artifacts["runs"] = str(runs_path)
 
     if (with_judge or mode == "judge") and runs and judge_llm is not None:
@@ -1000,6 +1120,7 @@ def run_benchmark_suite(
         "seeds": list(seeds),
         "model": gen_model_name,
         "judge_model": judge_model_name,
+        "embedding_model": embedding_model,
         "prompt_version": DEFAULT_PROMPT_VERSION,
         "dataset_hash": dataset_hash,
         "run_count": len(runs),
@@ -1055,7 +1176,8 @@ def run_benchmark_suite(
                 for line in (out_dir / "qa_judgments.jsonl").read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-            if (out_dir / "qa_judgments.jsonl").is_file()
+            # Judgments on disk belong to earlier answers unless this Q&A run was judged too.
+            if (out_dir / "qa_judgments.jsonl").is_file() and (mode != "qa" or with_judge)
             else []
         )
         expected_obj_ids = {
@@ -1093,13 +1215,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run V4.0 Multi-Agent Math 10 Benchmark.")
     parser.add_argument(
         "--mode",
-        choices=["smoke", "pilot", "main", "fallback", "full", "qa", "judge"],
+        choices=["smoke", "pilot", "main", "heldout", "fallback", "full", "qa", "judge"],
         default="pilot",
         help="Benchmark execution mode.",
     )
     parser.add_argument("--output-dir", default="outputs/benchmark", help="Directory for output artifacts.")
     parser.add_argument("--mock", action="store_true", help="Run offline using BenchmarkMockLLMClient.")
     parser.add_argument("--baselines", nargs="+", choices=["B1", "B2", "B3", "B4", "B5"], default=None)
+    parser.add_argument(
+        "--profiles", nargs="+", choices=["A", "B", "C"], default=None,
+        help="Only these class profiles, e.g. A first and later A B with --resume when the quota is small.",
+    )
+    parser.add_argument(
+        "--lessons", nargs="+", default=None, metavar="ID",
+        help="Only these lessons of the mode, to split one measurement between people. Merge the parts by joining "
+        "their runs.jsonl files and running the full command once with --resume.",
+    )
     parser.add_argument("--seeds", nargs="+", type=int, default=[42])
     parser.add_argument("--max-cases", type=int, default=None, help="Cap number of scheduled cases.")
     parser.add_argument("--with-judge", action="store_true", help="Run independent blind LLM judge.")
@@ -1112,18 +1243,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    result = run_benchmark_suite(
-        mode=args.mode,
-        output_dir=args.output_dir,
-        mock=args.mock,
-        baselines=args.baselines,
-        seeds=args.seeds,
-        max_cases=args.max_cases,
-        with_judge=args.with_judge,
-        export_human_packet_flag=args.export_human_packet,
-        auto_analyze=args.auto_analyze,
-        resume=args.resume,
-    )
+    try:
+        result = run_benchmark_suite(
+            mode=args.mode,
+            output_dir=args.output_dir,
+            mock=args.mock,
+            baselines=args.baselines,
+            profiles=args.profiles,
+            lessons=args.lessons,
+            seeds=args.seeds,
+            max_cases=args.max_cases,
+            with_judge=args.with_judge,
+            export_human_packet_flag=args.export_human_packet,
+            auto_analyze=args.auto_analyze,
+            resume=args.resume,
+        )
+    except QuotaExhausted as exc:
+        print(exc, file=sys.stderr)
+        return 3
     print(json.dumps(result["manifest"], ensure_ascii=False, indent=2))
     return 0
 

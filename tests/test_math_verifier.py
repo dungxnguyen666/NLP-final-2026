@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from backend import math_verifier
 from backend.math_verifier import (
@@ -687,3 +688,71 @@ def test_kntt_unbraced_tfrac_and_vietnamese_decimal_commas_regression():
     )
     assert verify_math(clean_vi_prob.verification).status == "PASS"
     assert check_tier_spec_consistency(clean_vi_prob) == []
+
+
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("C(9,4) - C(5,4)", 121),
+    (r"$C_{9}^{4} - C^4_5$", 121),
+    ("A(5, 2) + 3!", 26),
+    (r"6 \times 5 + 2 \cdot 3", 36),
+    ("P_5 / 2", 60),
+])
+def test_numeric_expression_accepts_school_counting_notation(expression, expected):
+    assert verify_math(NumericExpressionSpec(expression=expression, expected_value=expected)).status == "PASS"
+    assert verify_math(NumericExpressionSpec(expression=expression, expected_value=expected + 1)).status == "FAIL"
+
+
+@pytest.mark.parametrize("expression", ["C(3,5)", "C(200,3)", "P(101)", "5(3)", "P(100)*P(100)*P(100)*P(100)*P(100)"])
+def test_numeric_expression_counting_stays_within_bounds(expression):
+    assert verify_math(NumericExpressionSpec(expression=expression, expected_value=1)).status in {"ERROR", "FAIL"}
+
+
+@pytest.mark.parametrize("expression", ["D(5,2)", "C(5)", "P(5,2)", "C(a,2)", "C(C(5,2),1)", "abs(3)", "C.__class__"])
+def test_numeric_expression_rejects_any_other_name_or_call(expression):
+    with pytest.raises(ValidationError):
+        NumericExpressionSpec(expression=expression, expected_value=1)
+    unsafe = NumericExpressionSpec.model_construct(
+        problem_type="numeric_expression", expression=expression, expected_value=1,
+    )
+    assert verify_math(unsafe).status == "ERROR"
+
+
+@pytest.mark.parametrize(("set_a", "set_b", "expected"), [
+    (["(-2,3]"], ["[1,5)"], ["(-2,5)"]),
+    (["(-2;3]"], ["[1;5)"], []),
+    (["-2 < x <= 3"], ["1 <= x < 5"], ["1 < x <= 3"]),
+    (["(1;3)"], ["(2;5)"], ["(1;5)"]),
+    ([r"(-\\infty;2)"], [1, 2], [1]),
+])
+def test_interval_written_as_a_set_element_is_left_to_the_teacher(set_a, set_b, expected):
+    """Live runs of B02: correct unions of intervals were reported as wrong answers."""
+    spec = FiniteSetSpec(operation="union", set_a=set_a, set_b=set_b, expected_set=expected)
+    result = verify_math(spec)
+    assert result.status == "UNSUPPORTED"
+    assert "khoảng" in result.reason
+
+
+def test_points_and_names_are_still_ordinary_set_elements():
+    points = FiniteSetSpec(operation="intersection", set_a=["(1;3)", "(2;4)"], set_b=["(2;4)"], expected_set=["(2;4)"])
+    names = FiniteSetSpec(operation="difference", set_a=["An", "Bình"], set_b=["An"], expected_set=["Bình"])
+    assert verify_math(points).status == verify_math(names).status == "PASS"
+    assert verify_math(names.model_copy(update={"expected_set": ["An"]})).status == "FAIL"
+
+
+@pytest.mark.parametrize(("expression", "declared", "status"), [
+    ("3.155-1.5*0.765", 2.007, "PASS"),  # live run of B14: 2.0075 written with three digits
+    ("1/3", 0.33, "PASS"),
+    ("1/3", "0.34", "FAIL"),
+    ("7/2", 3.4, "FAIL"),
+    ("7/2", 4, "FAIL"),
+    ("1/3", "33/100", "FAIL"),
+])
+def test_only_a_correctly_rounded_decimal_counts_as_equal(expression, declared, status):
+    assert verify_math(NumericExpressionSpec(expression=expression, expected_value=declared)).status == status
+
+
+def test_rounded_mean_and_probability_are_accepted():
+    mean = SampleStatsSpec(metric="mean", values=[1, 2, 2], expected_value=1.67)
+    probability = ClassicalProbabilitySpec(favorable=1, total=6, expected_probability=0.17)
+    assert verify_math(mean).status == verify_math(probability).status == "PASS"
+    assert verify_math(mean.model_copy(update={"expected_value": 1.66})).status == "FAIL"

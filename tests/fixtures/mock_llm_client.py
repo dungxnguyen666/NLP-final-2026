@@ -10,14 +10,19 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
+from backend.answer_check import plan_questions, stated_choice
 from backend.schemas import (
     ActivityPatch,
+    AnswerComparison,
+    AnswerVerdict,
     ChatAnswer,
     ChatCitation,
     CurriculumSpec,
+    IndependentSolutions,
     LessonPlan,
     LessonSyllabus,
     PlanPatch,
+    PlanPatchReply,
     ReviewResult,
     RouteDecision,
     TextbookChunk,
@@ -26,6 +31,19 @@ from backend.schemas import (
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 FIXTURES_DIR = Path(__file__).resolve().parent
+
+
+def confirmed_answers(plan: LessonPlan) -> list[AnswerVerdict]:
+    """What a reviewer returns when every answer of the plan is right."""
+    return [AnswerVerdict(id=question.id, result="Khớp đáp án.", correct=True) for question in plan_questions(plan)]
+
+
+def matching_solutions(plan: LessonPlan) -> IndependentSolutions:
+    """What the independent solver returns when it picks the options stated in the plan."""
+    return IndependentSolutions.model_validate({"solutions": [
+        {"id": question.id, "result": "Lời giải mẫu.", "choice": stated_choice(question.answer) or ""}
+        for question in plan_questions(plan)
+    ]})
 
 
 @dataclass
@@ -84,6 +102,19 @@ class MockLLMClient:
             total_tokens=self.token_usage.total_tokens + prompt_tokens + completion_tokens,
         )
 
+        # Answered on the side, so a test queues it only when the solutions matter to that test.
+        if schema is IndependentSolutions and not (self._queue and isinstance(self._queue[0], IndependentSolutions)):
+            questions = json.loads(user_prompt)["questions"]
+            return schema.model_validate({
+                "solutions": [{"id": question["id"], "result": "Lời giải mẫu."} for question in questions],
+            })
+
+        if schema is AnswerComparison and not (self._queue and isinstance(self._queue[0], AnswerComparison)):
+            questions = json.loads(user_prompt)["questions"]
+            return schema.model_validate({
+                "answer_checks": [{"id": question["id"], "result": "Khớp.", "correct": True} for question in questions],
+            })
+
         if self._queue:
             item = self._queue.popleft()
             if isinstance(item, Exception):
@@ -132,7 +163,7 @@ class MockLLMClient:
             )
             return schema.model_validate(spec.model_dump())
 
-        if schema is PlanPatch:
+        if schema in (PlanPatch, PlanPatchReply):
             plan = LessonPlan.model_validate_json(
                 (self._fixtures_dir / "mock_lesson_plan.json").read_text(encoding="utf-8")
             )

@@ -209,6 +209,14 @@ def _excerpt(text: str, max_len: int = 160) -> str:
     return compact[: max_len - 1].rstrip() + "…"
 
 
+def _verbatim_quote(quote: str, chunk: TextbookChunk) -> str:
+    """Keep the model's quote only when the textbook really contains it; otherwise show the chunk itself."""
+    cleaned = " ".join(quote.split()).strip("\"“”… ")
+    if cleaned and cleaned.casefold() in " ".join(chunk.content_md.split()).casefold():
+        return cleaned
+    return _excerpt(chunk.content_md)
+
+
 def _verify_and_sanitize_answer(
     raw: ChatAnswer,
     supplied_chunks: Sequence[TextbookChunk],
@@ -238,7 +246,7 @@ def _verify_and_sanitize_answer(
                 chunk_id=source_chunk.chunk_id,
                 lesson_id=source_chunk.lesson_id,
                 printed_page=source_chunk.printed_page,
-                quote=cit.quote.strip() or _excerpt(source_chunk.content_md),
+                quote=_verbatim_quote(cit.quote, source_chunk),
             )
         )
 

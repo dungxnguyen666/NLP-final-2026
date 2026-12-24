@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
@@ -24,14 +25,26 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 MAX_BACKOFF_SECONDS = 8
-GROQ_GPT_OSS_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
+# Groq and Cerebras serve the same gpt-oss weights under different IDs and both meter tokens per minute, so they get
+# the same completion caps, reasoning effort and waits. That keeps results from the two hosts comparable.
+METERED_HOSTS = {"api.groq.com", "api.cerebras.ai"}
+GPT_OSS_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b", "gpt-oss-20b", "gpt-oss-120b"}
 GROQ_COMPLETION_LIMITS = {
     "curriculum_spec": 1400,
     "lesson_draft": 4200,
-    "lesson_review": 1800,
+    "lesson_review": 2200,
+    "answer_check": 2400,
+    "answer_compare": 2400,
     "lesson_patch": 2200,
+    "diagnostic_quiz": 1800,
     "request_routing": 500,
 }
+# Smallest completion cap worth retrying after HTTP 413. A full lesson does not fit below 3000 tokens, so going
+# lower only burns quota on truncated JSON; the caller shortens its prompt instead.
+GROQ_COMPLETION_FLOORS = {"lesson_draft": 3000, "lesson_patch": 1800, "lesson_review": 1800}
+DEFAULT_COMPLETION_FLOOR = 1200
+# Solving and comparing are the steps that catch wrong answers, so they may think longer than the others.
+GPT_OSS_REASONING_EFFORT = {"answer_check": "medium", "answer_compare": "medium"}
 Schema = TypeVar("Schema", bound=BaseModel)
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
@@ -72,30 +85,38 @@ class LLMSettings(BaseModel):
     max_retry_wait_seconds: float = Field(default=MAX_BACKOFF_SECONDS, ge=0, le=120)
 
     @classmethod
-    def from_env(cls, env_file: Path = ENV_FILE) -> "LLMSettings | None":
-        """Read process settings first and fall back to the repo's local .env."""
+    def from_env(cls, env_file: Path = ENV_FILE, *, prefix: str = "LLM") -> "LLMSettings | None":
+        """Read process settings first and fall back to the repo's local .env.
+
+        ``prefix`` selects another provider block, e.g. ``BENCHMARK_LLM`` for ``BENCHMARK_LLM_API_KEY``.
+        """
         file_values = dotenv_values(env_file, interpolate=False)
 
         def value(name: str, default: str = "") -> str:
             return (os.environ.get(name, file_values.get(name)) or default).strip()
 
-        key, model = value("LLM_API_KEY"), value("LLM_MODEL")
+        key, model = value(f"{prefix}_API_KEY"), value(f"{prefix}_MODEL")
         if not key and not model:
             return None
         if not key or not model:
             raise LLMError("incomplete_configuration")
         try:
+            base_url = value(f"{prefix}_BASE_URL", DEFAULT_BASE_URL)
+            url = httpx.URL(base_url)
+            if url.scheme not in ("https", "http") or not url.host or url.userinfo or url.query or url.fragment:
+                raise LLMError("invalid_base_url")
+            is_metered = url.host in METERED_HOSTS
+            default_timeout = "45" if is_metered else "20"
+            default_retries = "4" if is_metered else "2"
+            default_retry_wait = "65" if is_metered else str(MAX_BACKOFF_SECONDS)
             settings = cls(
                 model=model,
                 api_key=key,
-                base_url=value("LLM_BASE_URL", DEFAULT_BASE_URL),
-                timeout_seconds=value("LLM_TIMEOUT_SECONDS", "20"),
-                max_retries=value("LLM_MAX_RETRIES", "2"),
-                max_retry_wait_seconds=value("LLM_MAX_RETRY_WAIT_SECONDS", str(MAX_BACKOFF_SECONDS)),
+                base_url=base_url,
+                timeout_seconds=value("LLM_TIMEOUT_SECONDS", default_timeout),
+                max_retries=value("LLM_MAX_RETRIES", default_retries),
+                max_retry_wait_seconds=value("LLM_MAX_RETRY_WAIT_SECONDS", default_retry_wait),
             )
-            url = httpx.URL(settings.base_url)
-            if url.scheme not in ("https", "http") or not url.host or url.userinfo or url.query or url.fragment:
-                raise LLMError("invalid_base_url")
         except (ValidationError, httpx.InvalidURL):
             raise LLMError("invalid_configuration") from None
         return settings
@@ -121,13 +142,38 @@ class _ProviderResponse(BaseModel):
     choices: list[_Choice] = Field(min_length=1)
 
 
+_STRIPPED_SCHEMA_KEYS = frozenset({
+    "title",
+    "description",
+    "default",
+    "additionalProperties",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minItems",
+    "pattern",
+    "format",
+    "discriminator",
+})
+
+
 def _strip_schema_metadata(node: object) -> object:
     if isinstance(node, dict):
+        any_of = node.get("anyOf")
+        if isinstance(any_of, list):
+            if len(any_of) == 2 and {"type": "null"} in any_of:
+                other = next(item for item in any_of if item != {"type": "null"})
+                return _strip_schema_metadata(other)
+            if all(isinstance(item, dict) and set(item.keys()) == {"type"} for item in any_of):
+                return {"type": [item["type"] for item in any_of]}
         cleaned: dict[str, object] = {}
         for key, val in node.items():
             if key == "properties" and isinstance(val, dict):
                 cleaned[key] = {prop: _strip_schema_metadata(sub) for prop, sub in val.items()}
-            elif key in ("title", "description") and isinstance(val, str):
+            elif key in _STRIPPED_SCHEMA_KEYS:
                 continue
             else:
                 cleaned[key] = _strip_schema_metadata(val)
@@ -146,12 +192,37 @@ def _compact_json_schema(schema: type[BaseModel]) -> str:
     )
 
 
+# "\frac", "\times", "\right"... written with one backslash are valid JSON escapes (form feed, tab,
+# carriage return), so the command would silently lose its first letter instead of failing.
+_SWALLOWED_COMMAND_RE = re.compile(
+    r"(?<!\\)((?:\\\\)*)\\(?=(?:frac|forall|beta|bar|begin|big|bigcap|bigcup|binom|times|text|tfrac|theta|triangle"
+    r"|to|right|rightarrow|rho|neq|neg|notin|nmid)(?![A-Za-z]))"
+)
+# "\Delta", "\overline", "\{"... with one backslash are not JSON escapes at all, so the whole reply would be unreadable.
+_INVALID_ESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\(?![\"\\/bfnrt]|u[0-9a-fA-F]{4})")
+# Models sometimes write "$Ileft(...\right)$": the opening command has lost its backslash.
+_MATH_SPAN_RE = re.compile(r"\$[^$\n]{1,400}\$")
+_BARE_DELIMITER_RE = re.compile(r"(?<!\\)(?:left(?=\s*(?:[(\[|]|\\\\\{))|right(?=\s*(?:[)\]|]|\\\\\})))")
+
+
+def _repair_latex_commands(raw_json: str) -> str:
+    """Restore LaTeX backslashes the model dropped or under-escaped inside raw JSON text."""
+    text = _SWALLOWED_COMMAND_RE.sub(lambda m: m.group(1) + "\\\\", raw_json)
+    text = _INVALID_ESCAPE_RE.sub(lambda m: m.group(1) + "\\\\", text)
+    return _MATH_SPAN_RE.sub(
+        lambda span: _BARE_DELIMITER_RE.sub(lambda m: "\\\\" + m.group(0), span.group(0)), text
+    )
+
+
 def _extract_json_text(content: str | None) -> str:
-    text = (content or "").strip()
+    text = _repair_latex_commands((content or "").strip())
     if text.startswith("```"):
         lines = text.splitlines()
         if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
             return "\n".join(lines[1:-1]).strip()
+    if not text.startswith("{") and "{" in text and text.endswith(("}", "```")):
+        # Without a forced JSON mode the model may add a sentence before the object.
+        return text[text.index("{"):text.rindex("}") + 1]
     return text
 
 
@@ -167,6 +238,10 @@ def _format_validation_hint(exc: ValidationError) -> str:
     if has_json_invalid:
         parts.append(r"escape all LaTeX backslashes as \\")
     return "; ".join(parts)
+
+
+def _schema_retry_note(hint: str) -> str:
+    return f"Previous JSON failed schema validation ({hint}). Return one valid JSON object matching the schema."
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -238,16 +313,23 @@ class LLMClient:
             "messages": list(base_messages),
             "response_format": {"type": "json_object"},
         }
-        if self._http.base_url.host == "api.groq.com" and self.settings.model in GROQ_GPT_OSS_MODELS:
+        if self._http.base_url.host == "api.cerebras.ai":
+            # Its forced JSON mode cannot write "\Delta" or "\overline" and emits control characters instead.
+            del request["response_format"]
+        is_groq_host = self._http.base_url.host == "api.groq.com"
+        is_metered_host = self._http.base_url.host in METERED_HOSTS
+        if is_metered_host and self.settings.model in GPT_OSS_MODELS:
             request["max_completion_tokens"] = GROQ_COMPLETION_LIMITS.get(operation, 1600)
-            request["reasoning_effort"] = "low"
+            request["reasoning_effort"] = GPT_OSS_REASONING_EFFORT.get(operation, "low")
+        groq_completion_cap = request.get("max_completion_tokens")
+        completion_floor = GROQ_COMPLETION_FLOORS.get(operation, DEFAULT_COMPLETION_FLOOR)
         started = perf_counter()
         usage: dict[str, int | None] = dict.fromkeys(_Usage.model_fields)
         retries = 0
         error = None
         last_rate_limit_wait = None
         max_retry_wait = self.settings.max_retry_wait_seconds
-        schema_hint: str | None = None
+        retry_note: str | None = None
         try:
             for attempt in range(self.settings.max_retries + 1):
                 retries = attempt
@@ -258,19 +340,13 @@ class LLMClient:
                         **request,
                         "messages": [
                             *base_messages,
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"Previous JSON failed schema validation ({schema_hint}). "
-                                    "Return one valid JSON object matching the schema."
-                                ),
-                            },
+                            {"role": "user", "content": retry_note},
                         ],
                     }
-                    if schema_hint
+                    if retry_note
                     else request
                 )
-                schema_hint = None
+                retry_note = None
                 try:
                     response = self._http.post("chat/completions", json=attempt_request)
                     if response.is_success:
@@ -288,6 +364,12 @@ class LLMClient:
                         choice = _ProviderResponse.model_validate(payload).choices[0]
                         if choice.message.refusal or choice.finish_reason == "content_filter":
                             raise LLMError("provider_refusal")
+                        if choice.finish_reason == "length":
+                            # Repeating the same request would be cut off at the same place.
+                            retry_note = (
+                                "The previous JSON was cut off at the output token limit. Return the complete JSON "
+                                "object again but shorter: keep every required field, use concise sentences."
+                            )
                         if choice.finish_reason not in ("stop", None):
                             raise ValueError("Incomplete structured output")
                         result = schema.model_validate_json(_extract_json_text(choice.message.content), strict=True)
@@ -296,14 +378,29 @@ class LLMClient:
 
                     status = response.status_code
                     provider_code = _provider_code(response) if status in (400, 429) else None
-                    exhausted_quota = status == 429 and provider_code == "insufficient_quota"
+                    # Groq answers 400 "blocked_api_access" once the monthly spend limit is reached.
+                    exhausted_quota = (status, provider_code) in (
+                        (429, "insufficient_quota"), (400, "blocked_api_access"),
+                    )
                     json_validate_failed = status == 400 and provider_code == "json_validate_failed"
+                    groq_413_stepdown = (
+                        is_groq_host
+                        and status == 413
+                        and isinstance(groq_completion_cap, int)
+                        and groq_completion_cap > completion_floor
+                    )
                     can_retry = not exhausted_quota and (
-                        json_validate_failed or status in (408, 429) or 500 <= status <= 599
+                        json_validate_failed
+                        or groq_413_stepdown
+                        or status in (408, 429)
+                        or 500 <= status <= 599
                     )
                     retry_after = _retry_after(response) if can_retry else None
+                    if groq_413_stepdown:
+                        groq_completion_cap = max(completion_floor, groq_completion_cap - 1200)
+                        request["max_completion_tokens"] = groq_completion_cap
                     if json_validate_failed:
-                        schema_hint = r"json_validate_failed; escape all LaTeX backslashes as \\"
+                        retry_note = _schema_retry_note(r"json_validate_failed; escape all LaTeX backslashes as \\")
                     if status == 429:
                         last_rate_limit_wait = retry_after
                     error = LLMError("insufficient_quota" if exhausted_quota else "api_error", status_code=status)
@@ -313,7 +410,7 @@ class LLMClient:
                     error = LLMError("network_error")
                 except ValidationError as exc:
                     error = LLMError("invalid_response")
-                    schema_hint = _format_validation_hint(exc)
+                    retry_note = _schema_retry_note(_format_validation_hint(exc))
                 except ValueError:
                     error = LLMError("invalid_response")
                 except LLMError as refusal:
@@ -323,9 +420,16 @@ class LLMClient:
                 if not can_retry or attempt == self.settings.max_retries:
                     raise error
                 if retry_after is not None and retry_after > max_retry_wait:
+                    if error.status_code == 429:
+                        error = LLMError("rate_limit_wait_too_long", status_code=429)
                     raise error
-                delay = min(MAX_BACKOFF_SECONDS, max_retry_wait, 0.5 * (2 ** attempt))
-                sleep(max(delay, retry_after or 0))
+                if is_groq_host and error.status_code == 413:
+                    base_delay = min(max_retry_wait, 6.0 * (attempt + 1))
+                elif is_metered_host and error.status_code == 429 and retry_after is None:
+                    base_delay = min(max_retry_wait, 5.0 * (attempt + 1))
+                else:
+                    base_delay = min(MAX_BACKOFF_SECONDS, max_retry_wait, 0.5 * (2 ** attempt))
+                sleep(max(base_delay, retry_after or 0))
         finally:
             prompt_tokens = usage["prompt_tokens"] or 0
             completion_tokens = usage["completion_tokens"] or 0
