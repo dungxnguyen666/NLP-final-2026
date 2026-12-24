@@ -15,6 +15,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
+from time import sleep
 from typing import Any, Sequence
 from uuid import uuid4
 
@@ -31,6 +32,7 @@ from .schemas import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB_PATH = REPO_ROOT / "outputs" / "storage.sqlite3"
+WAL_SWITCH_ATTEMPTS = 100
 SESSION_ID_REGEX = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 _ISSUES_ADAPTER = TypeAdapter(list[Issue])
@@ -146,8 +148,23 @@ class SQLitePlanStore:
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON")
             if not self._is_memory:
-                self._conn.execute("PRAGMA journal_mode = WAL")
+                self._enable_wal()
             self._init_schema()
+
+    def _enable_wal(self) -> None:
+        """Switch to WAL, waiting briefly when another process is opening or closing the same file.
+
+        When several connections switch together, SQLite reports "database is locked" at once instead of using
+        the busy timeout.
+        """
+        for attempt in range(WAL_SWITCH_ATTEMPTS):
+            try:
+                self._conn.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == WAL_SWITCH_ATTEMPTS - 1:
+                    raise
+                sleep(0.05)
 
     def _init_schema(self) -> None:
         self._conn.executescript(

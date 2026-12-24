@@ -285,3 +285,21 @@ def test_module_level_save_version_bridge_and_plan_history_compatibility(tmp_pat
         assert [p.version for p in history.list("browser_1")] == [3, 2, 1]
     finally:
         history.close()
+
+
+def test_sqlite_can_be_opened_by_several_connections_at_the_same_moment(tmp_path: Path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    workers = 8
+    for round_no in range(6):
+        db_path = tmp_path / f"new_{round_no}.sqlite3"
+        start = Barrier(workers)
+
+        def open_store(_index: int) -> str:
+            start.wait()
+            with storage.SQLitePlanStore(db_path) as store:
+                return store._conn.execute("PRAGMA journal_mode").fetchone()[0]
+
+        with ThreadPoolExecutor(workers) as pool:
+            assert set(pool.map(open_store, range(workers))) == {"wal"}

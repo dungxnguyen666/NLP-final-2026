@@ -694,6 +694,34 @@ def retrieve_context(
     return get_default_retriever().retrieve(lesson_id, profile, token_budget=token_budget)
 
 
+def full_scope_context(
+    lesson_id: str,
+    profile: ClassroomProfile | None = None,
+    *,
+    syllabus: Mapping[str, LessonSyllabus],
+    chunks: Sequence[TextbookChunk],
+    teaching_order: Sequence[str] | None = None,
+) -> RetrievedContext:
+    """Return every chunk a lesson may cite, without searching or calling an embedding model.
+
+    Validators use this when the question is "is this citation legitimate?" rather than "was this chunk
+    retrieved?": after a manual edit, and to judge all benchmark baselines against the same sources.
+    """
+    allowed = set(resolve_allowed_lessons(syllabus, lesson_id, teaching_order))
+    ordered = _ordered_syllabus_ids(syllabus, teaching_order)
+    taught_so_far = ordered[: ordered.index(lesson_id) + 1]
+    allowed |= _extract_teacher_declared_prior_lessons(profile, syllabus, taught_so_far)
+    return RetrievedContext(
+        lesson_id=lesson_id,
+        current_lesson_chunks=[chunk for chunk in chunks if chunk.lesson_id == lesson_id],
+        background_chunks=[
+            chunk for chunk in chunks if chunk.lesson_id in allowed and chunk.lesson_id != lesson_id
+        ],
+        allowed_lesson_ids=[lid for lid in taught_so_far if lid in allowed],
+        scope_note="Toàn bộ nguồn SGK được phép trích cho bài học.",
+    )
+
+
 # ---------------------------------------------------------------------------
 # 4. Quantitative RAG Evaluation, Smoke Audit, Pilot Ablation & Decision Gate
 # ---------------------------------------------------------------------------

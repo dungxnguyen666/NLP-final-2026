@@ -26,6 +26,7 @@ from backend.schemas import (  # noqa: E402
     SampleStatsSpec,
     TierTask,
 )
+from tests.fixtures.export_text import is_hidden, shown  # noqa: E402
 from tests.fixtures.mock_llm_client import FIXTURES_DIR  # noqa: E402
 
 
@@ -70,17 +71,17 @@ def test_teacher_docx_contains_full_structure_page_breaks_answers_and_citations(
     assert "KẾ HOẠCH BÀI DẠY: HÀM SỐ BẬC HAI" in text
     assert "40 học sinh" in text
     assert "Hỗ trợ: 30%" in text
-    assert plan.objectives[0] in text
-    assert plan.shared_core_task in text
+    assert shown(plan.objectives[0]) in text
+    assert shown(plan.shared_core_task) in text
 
     # Progress table (4 columns) + teacher/student/product content
     assert any(len(table.columns) == 4 for table in doc.tables)
-    assert plan.activities[0].teacher_action in text
-    assert plan.activities[2].student_action in text
-    assert plan.activities[3].expected_product in text
+    assert shown(plan.activities[0].teacher_action) in text
+    assert shown(plan.activities[2].student_action) in text
+    assert shown(plan.activities[3].expected_product) in text
 
     # Live Pivot rules
-    assert plan.pivot_rules[0] in text
+    assert shown(plan.pivot_rules[0]) in text
 
     # 3 differentiated worksheet pages separated by page breaks
     assert "PHIẾU HỌC TẬP — MỨC A (HỖ TRỢ)" in text
@@ -91,10 +92,10 @@ def test_teacher_docx_contains_full_structure_page_breaks_answers_and_citations(
 
     # Separate Teacher Answer Key includes plan.answer AND every tier.answer
     assert "ĐÁP ÁN DÀNH CHO GIÁO VIÊN" in text
-    assert plan.answer in text
+    assert shown(plan.answer) in text
     practice = next(act for act in plan.activities if act.id == "practice")
     for tier_task in practice.tiers:
-        assert tier_task.answer in text
+        assert shown(tier_task.answer) in text
 
     # Citations table resolves printed pages from corpus metadata
     assert "Danh mục nguồn trích dẫn SGK" in text
@@ -119,16 +120,16 @@ def test_student_docx_strictly_prevents_any_answer_or_teacher_note_leakage():
 
     practice = next(act for act in plan.activities if act.id == "practice")
     for tier_task in practice.tiers:
-        assert tier_task.task in text
+        assert shown(tier_task.task) in text
         for hint in tier_task.hints:
-            assert hint in text
+            assert shown(hint) in text
         # STRICT: NO tier answer anywhere in visible text or raw XML
-        assert tier_task.answer not in text
-        assert tier_task.answer not in raw_xml
+        assert is_hidden(tier_task.answer, text)
+        assert is_hidden(tier_task.answer, raw_xml)
 
     # STRICT: NO overall answer, NO answer headings, NO verification payloads, NO teacher-only sections
-    assert plan.answer not in text
-    assert plan.answer not in raw_xml
+    assert is_hidden(plan.answer, text)
+    assert is_hidden(plan.answer, raw_xml)
     assert "đáp án" not in lower_text
     assert "đáp án" not in lower_xml
     assert "expected_roots" not in lower_xml
@@ -172,12 +173,12 @@ def test_markdown_preserves_latex_and_hides_all_tier_answers_in_student_mode():
     assert latex_formula in student_md
     assert "Đáp án dành cho giáo viên" in teacher_md
     assert "Đáp án dành cho giáo viên" not in student_md
-    assert plan.answer not in student_md
+    assert is_hidden(plan.answer, student_md)
 
     practice = next(act for act in plan.activities if act.id == "practice")
     for tier_task in practice.tiers:
         assert tier_task.answer in teacher_md
-        assert tier_task.answer not in student_md
+        assert is_hidden(tier_task.answer, student_md)
         assert tier_task.task in student_md
 
 
@@ -200,8 +201,8 @@ def test_demo_plan_without_structured_tiers_exports_cleanly_in_both_modes():
     _, student_text, student_xml = _extract_docx_all_text(student_raw)
 
     assert demo.answer in teacher_text
-    assert demo.answer not in student_text
-    assert demo.answer not in student_xml
+    assert is_hidden(demo.answer, student_text)
+    assert is_hidden(demo.answer, student_xml)
     assert "đáp án" not in student_text.lower()
     assert demo.worksheet[0] in student_text
 
@@ -217,7 +218,7 @@ def test_export_docx_embeds_plot_images_hook():
     )
     doc, text, _ = _extract_docx_all_text(teacher_raw)
     assert len(doc.inline_shapes) == 1
-    assert "Đồ thị parabol y = x^2 - 4x + 3" in text
+    assert shown("Đồ thị parabol y = x^2 - 4x + 3") in text
 
 
 def test_build_export_filename_and_format_error_handling():
@@ -252,12 +253,12 @@ def test_teacher_pdf_renders_vietnamese_structure_plots_and_answers():
     norm_text = " ".join(text.split())
     assert "KẾ HOẠCH BÀI DẠY: HÀM SỐ BẬC HAI" in norm_text
     assert "ĐÁP ÁN DÀNH CHO GIÁO VIÊN" in norm_text
-    assert " ".join(plan.objectives[0].split()) in norm_text
-    assert " ".join(plan.answer.split()) in norm_text
+    assert shown(" ".join(plan.objectives[0].split())) in norm_text
+    assert shown(" ".join(plan.answer.split())) in norm_text
     assert "T2_B16_THM01" in norm_text
     practice = next(act for act in plan.activities if act.id == "practice")
     for tier_task in practice.tiers:
-        assert " ".join(tier_task.answer.split()) in norm_text
+        assert shown(" ".join(tier_task.answer.split())) in norm_text
 
 
 def test_student_pdf_strictly_prevents_answer_and_plot_leakage():
@@ -279,13 +280,13 @@ def test_student_pdf_strictly_prevents_answer_and_plot_leakage():
     assert "PHIẾU HỌC TẬP — MỨC A (HỖ TRỢ)" in norm_text
     assert "PHIẾU HỌC TẬP — MỨC B (TIÊU CHUẨN)" in norm_text
     assert "PHIẾU HỌC TẬP — MỨC C (MỞ RỘNG)" in norm_text
-    assert " ".join(plan.answer.split()) not in norm_text
+    assert is_hidden(" ".join(plan.answer.split()), norm_text)
     assert "đáp án" not in lower_text
     assert "live pivot" not in lower_text
     practice = next(act for act in plan.activities if act.id == "practice")
     for tier_task in practice.tiers:
-        assert " ".join(tier_task.task.split()) in norm_text
-        assert " ".join(tier_task.answer.split()) not in norm_text
+        assert shown(" ".join(tier_task.task.split())) in norm_text
+        assert is_hidden(" ".join(tier_task.answer.split()), norm_text)
 
 
 def test_pdf_export_handles_math_angle_brackets_safely():
@@ -303,7 +304,7 @@ def test_pdf_export_handles_math_angle_brackets_safely():
 
     assert "a < 0" in text
     assert "x > 2" in text
-    assert "x^2 - 4x + 3 <= 0" in text
+    assert shown("x^2 - 4x + 3 <= 0") in text
 
 
 def test_teacher_docx_auto_renders_and_deduplicates_plotter_images_while_student_has_zero():
@@ -323,7 +324,7 @@ def test_teacher_docx_auto_renders_and_deduplicates_plotter_images_while_student
     student_doc, student_text, student_xml = _extract_docx_all_text(student_raw)
     assert len(student_doc.inline_shapes) == 0
     assert "Hình vẽ / Đồ thị minh họa" not in student_text
-    assert plan.answer not in student_xml
+    assert is_hidden(plan.answer, student_xml)
 
 
 def test_render_plan_plot_images_covers_all_4_families_and_skips_non_plottable():
@@ -600,7 +601,7 @@ def test_week4_smoke_all_22_lessons_export_md_docx_pdf_teacher_and_student():
                         else " ".join("".join(v for _, v in exporter._tokenize_rich_math(norm_answer)).split())
                     )
                     assert expected_ans in t_norm, f"Missing answer in teacher {fmt} for {lesson_id}"
-                    assert norm_answer not in s_norm, f"Answer leaked in student {fmt} for {lesson_id}"
+                    assert is_hidden(norm_answer, s_norm), f"Answer leaked in student {fmt} for {lesson_id}"
                     assert expected_ans not in s_norm, f"Formatted answer leaked in student {fmt} for {lesson_id}"
                 for cid, page in expected_pages.items():
                     assert cid in t_norm and f"Trang {page}" in t_norm, (
@@ -720,7 +721,7 @@ def test_docx_and_pdf_format_latex_math_cleanly_while_markdown_preserves_raw_lat
         assert bad not in docx_text
     for sym in ("≥", "Δ", "∀", "∈", "ℝ"):
         assert sym in docx_text
-    assert "x^2 - 4x + 3 <= 0" in docx_text
+    assert shown("x^2 - 4x + 3 <= 0") in docx_text
 
     # 3. PDF renders clean Unicode math symbols & preserves plain ASCII inequalities
     pdf_bytes = exporter.export_plan(math_plan, fmt="pdf", include_answers=True)
@@ -734,7 +735,7 @@ def test_docx_and_pdf_format_latex_math_cleanly_while_markdown_preserves_raw_lat
         assert bad not in pdf_text
     for sym in ("≥", "Δ", "∀", "∈", "ℝ"):
         assert sym in pdf_text
-    assert "x^2 - 4x + 3 <= 0" in pdf_text
+    assert shown("x^2 - 4x + 3 <= 0") in pdf_text
 
 
 def test_exporter_moet_5512_layout_summarizes_warnings_and_cleans_meta_answer():
@@ -773,7 +774,7 @@ def test_exporter_moet_5512_layout_summarizes_warnings_and_cleans_meta_answer():
         assert "III. TIẾN TRÌNH DẠY HỌC" in txt
         assert "Kết nối tri thức" in txt
         assert "Có 6 nhiệm vụ mở/thực tế chưa thuộc dạng kiểm chứng tự động SymPy" in txt
-        assert "Phát hiện phép tính sai lệch so với SymPy: Đỉnh của y = -3x^2 + 12x - 5 là (2; 7); đáp án khai báo (2; -1)." in txt
+        assert shown("Phát hiện phép tính sai lệch so với SymPy: Đỉnh của y = -3x^2 + 12x - 5 là (2; 7); đáp án khai báo (2; -1).") in txt
         assert "MathVerificationSpec" not in txt
         assert "WORKFLOW_PATCH" not in txt
         assert "trường answer" not in txt
@@ -791,3 +792,10 @@ def test_exporter_moet_5512_layout_summarizes_warnings_and_cleans_meta_answer():
         assert "I. MỤC TIÊU" not in stxt
         assert "TIẾN TRÌNH DẠY HỌC" not in stxt
         assert "đáp án" not in stxt.lower()
+
+
+def test_unwrapped_math_is_typeset_instead_of_showing_latex_code():
+    segments = exporter._tokenize_rich_math(r"Phủ định: \exists x \in \mathbb{Z}, \neg(x^2 > 0), (x-2)^{10}, 2^n")
+    text = "".join(content for _, content in segments)
+    assert "∃ x ∈ ℤ, ¬(x" in text and "\\" not in text and "^" not in text
+    assert [content for kind, content in segments if kind == "sup"] == ["2", "10", "n"]

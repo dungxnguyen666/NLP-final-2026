@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 BLOOM_LEVEL_ORDER: tuple[str, ...] = (
@@ -62,6 +63,39 @@ DEFAULT_TIER_BLOOM: dict[str, str] = {
     "support": "understand",
     "standard": "apply",
     "extension": "analyze",
+}
+
+BLOOM_MOET_NOTE = (
+    "Công văn 7991/BGDĐT-GDTrH dùng 3 mức Biết, Hiểu, Vận dụng. "
+    "\"Vận dụng cao\" là mức mở rộng của nhóm cho Bloom 4–6, không phải mức chính thức."
+)
+
+# Bloom level of every syllabus objective, assigned by hand from the most demanding verb in its text.
+# Proposed by the project team; a Math teacher should confirm it. Kept out of syllabus_index.json because that
+# file is part of the dataset hash, and changing it would invalidate the FAISS index.
+OBJECTIVE_BLOOM: dict[str, str] = {
+    "B01_O1": "understand", "B01_O2": "apply", "B01_O3": "understand",
+    "B02_O1": "understand", "B02_O2": "apply", "B02_O3": "apply",
+    "C01_O1": "apply", "C01_O2": "apply",
+    "B03_O1": "understand", "B03_O2": "apply", "B03_O3": "apply",
+    "B04_O1": "apply", "B04_O2": "apply",
+    "C02_O1": "apply",
+    "B12_O1": "understand", "B12_O2": "apply",
+    "B13_O1": "apply", "B13_O2": "analyze",
+    "B14_O1": "apply", "B14_O2": "apply",
+    "C05_O1": "analyze",
+    "B15_O1": "remember", "B15_O2": "understand", "B15_O3": "apply",
+    "B16_O1": "understand", "B16_O2": "apply", "B16_O3": "understand", "B16_O4": "apply",
+    "B17_O1": "understand", "B17_O2": "apply",
+    "B18_O1": "apply", "B18_O2": "apply",
+    "C06_O1": "apply",
+    "B23_O1": "apply",
+    "B24_O1": "apply", "B24_O2": "analyze",
+    "B25_O1": "apply", "B25_O2": "apply",
+    "C08_O1": "apply",
+    "B26_O1": "understand", "B26_O2": "apply",
+    "B27_O1": "apply", "B27_O2": "apply",
+    "C09_O1": "apply",
 }
 
 _TIER_DISPLAY_NAMES: dict[str, str] = {
@@ -130,9 +164,10 @@ def normalize_bloom_level(value: Any) -> str | None:
         return None
     if cleaned in _BLOOM_ALIASES:
         return _BLOOM_ALIASES[cleaned]
-    for prefix, canonical in _BLOOM_ALIASES.items():
+    # Longest first, so "vận dụng cao (Bloom 4)" is not read as plain "vận dụng".
+    for prefix in sorted(_BLOOM_ALIASES, key=len, reverse=True):
         if len(prefix) > 2 and cleaned.startswith(prefix):
-            return canonical
+            return _BLOOM_ALIASES[prefix]
     # Return raw cleaned string so Pydantic validation reports an explicit invalid value
     return cleaned
 
@@ -153,12 +188,29 @@ def format_bloom_badge(level: str | None) -> str:
 
 
 def format_moet_level(level: str | None) -> str:
-    """Return the official 4-level MOET label ('Nhận biết' / 'Thông hiểu' / 'Vận dụng' / 'Vận dụng cao')."""
+    """Return the Vietnamese level: the 3 official ones, or 'Vận dụng cao' for Bloom 4–6 (see BLOOM_MOET_NOTE)."""
     canonical = level if (isinstance(level, str) and level in BLOOM_METADATA) else "understand"
     return BLOOM_METADATA[canonical]["moet"]
 
 
+@lru_cache(maxsize=1)
+def _syllabus_objective_ids() -> dict[tuple[str, str], str]:
+    # Imported here because schemas.py imports this module.
+    from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
+
+    try:
+        syllabus = load_syllabus(DEFAULT_SYLLABUS_PATH)
+    except (OSError, ValueError):
+        return {}
+    return {
+        (lesson_id, " ".join(objective.text.split())): objective.id
+        for lesson_id, entry in syllabus.items()
+        for objective in entry.objectives
+    }
+
+
 def _infer_objective_bloom(objective_text: str) -> str:
+    """Guess from keywords; only for objectives a teacher typed, which OBJECTIVE_BLOOM cannot cover."""
     text = objective_text.casefold()
     if any(kw in text for kw in ("sáng tạo", "thiết kế", "đề xuất bài toán", "mô hình mới")):
         return "create"
@@ -180,48 +232,31 @@ def build_bloom_matrix(plan: Any) -> list[dict[str, str]]:
     activities = list(getattr(plan, "activities", []) or [])
     exit_ticket = list(getattr(plan, "exit_ticket", []) or [])
 
-    tier_entries: list[tuple[str, str]] = []
-    for act in activities:
-        for task in getattr(act, "tiers", []) or []:
-            tier_name = getattr(task, "tier", "")
-            level = resolve_tier_bloom(task)
-            label = f"{_TIER_DISPLAY_NAMES.get(tier_name, tier_name)} ({act.phase})"
-            tier_entries.append((level, label))
-
-    tier_by_moet: dict[str, list[str]] = {}
-    for level, label in tier_entries:
-        moet = format_moet_level(level)
-        tier_by_moet.setdefault(moet, []).append(label)
-
-    exit_by_moet: dict[str, list[str]] = {}
-    for item in exit_ticket:
-        level = getattr(item, "bloom_level", "understand")
-        moet = format_moet_level(level)
-        exit_by_moet.setdefault(moet, []).append(f"Exit Ticket {getattr(item, 'id', '')}".strip())
+    lesson_id = getattr(plan, "lesson_id", None) or ""
 
     for idx, obj in enumerate(objectives, start=1):
-        inferred_level = _infer_objective_bloom(obj)
-        moet = format_moet_level(inferred_level)
-        linked_parts = [
-            *tier_by_moet.get(moet, []),
-            *exit_by_moet.get(moet, []),
-        ]
-        if not linked_parts:
-            matched_acts = [
-                f"HĐ {a_idx}: {act.phase}"
-                for a_idx, act in enumerate(activities, start=1)
-                if getattr(act, "objective_ids", None)
-                and any(oid.endswith(f"O{idx}") or oid.endswith(f"OBJ_{idx}") for oid in act.objective_ids)
+        objective_id = _syllabus_objective_ids().get((lesson_id, " ".join(obj.split())))
+        level = OBJECTIVE_BLOOM.get(objective_id or "") or _infer_objective_bloom(obj)
+        # Teacher-written objectives get generated IDs that end with their position in the list.
+        accepted_ids = {objective_id} if objective_id else {f"{lesson_id}_CUSTOM_{idx}", f"{lesson_id}_OBJ_{idx}"}
+        linked = []
+        for a_idx, act in enumerate(activities, start=1):
+            if not accepted_ids.intersection(getattr(act, "objective_ids", None) or []):
+                continue
+            tiers = [
+                _TIER_DISPLAY_NAMES.get(task.tier, task.tier).split(" — ")[0]
+                for task in getattr(act, "tiers", []) or []
             ]
-            linked_parts = matched_acts or [f"HĐ toàn tiết ({len(activities)} hoạt động)"]
+            linked.append(f"HĐ {a_idx}: {act.phase}" + (f" ({', '.join(tiers)})" if tiers else ""))
 
         rows.append(
             {
                 "objective": f"MT{idx}: {obj}",
-                "moet_level": moet,
-                "bloom_label": format_bloom_badge(inferred_level),
-                "activities_or_tiers": "; ".join(dict.fromkeys(linked_parts)),
-                "assessment_criteria": BLOOM_METADATA[inferred_level]["tier_hint"],
+                "moet_level": format_moet_level(level),
+                "bloom_level": level,
+                "bloom_label": format_bloom_badge(level),
+                "activities_or_tiers": "; ".join(linked) or "Chưa có hoạt động nào gắn mục tiêu này",
+                "assessment_criteria": BLOOM_METADATA[level]["tier_hint"],
             }
         )
 
@@ -232,6 +267,7 @@ def build_bloom_matrix(plan: Any) -> list[dict[str, str]]:
             {
                 "objective": f"Kiểm tra nhanh cuối giờ ({len(exit_ticket)} câu Exit Ticket)",
                 "moet_level": " / ".join(dict.fromkeys(format_moet_level(getattr(it, "bloom_level", "understand")) for it in exit_ticket)),
+                "bloom_level": "",
                 "bloom_label": "; ".join(dict.fromkeys(et_levels)),
                 "activities_or_tiers": et_ids,
                 "assessment_criteria": "Đo nhanh mức đạt chuẩn sau tiết dạy để điều chỉnh ôn tập buổi sau.",

@@ -1,10 +1,11 @@
-"""Diagnostic pre-check generator and zero-PII classroom competency calibrator."""
+"""Diagnostic pre-check generator and class-level competency calibrator (no student records)."""
 
 from __future__ import annotations
 
 import json
 import logging
 import math
+import re
 from typing import Sequence
 
 from pydantic import BaseModel, Field
@@ -32,7 +33,8 @@ Yêu cầu:
   * D1: "remember" (Nhận biết) — kiểm tra kiến thức tiên quyết / công thức nền.
   * D2: "understand" (Thông hiểu) — kiểm tra sai lầm phổ biến thứ 1 trong common_misconceptions.
   * D3: "understand" (Thông hiểu) — kiểm tra khái niệm/phép tính cơ bản của bài hoặc sai lầm thứ 2.
-  * D4: "apply" (Vận dụng) — bài toán ngắn 1–2 bước để phân nhóm Học sinh (Hỗ trợ / Tiêu chuẩn / Mở rộng).
+  * D4: "apply" (Vận dụng) — bài toán ngắn 1–2 bước, có kết quả cụ thể để học sinh tính.
+- Mọi câu hỏi viết cho HỌC SINH làm: không nhắc tới việc phân nhóm, xếp lớp hay các mức Hỗ trợ / Tiêu chuẩn / Mở rộng, và không để lộ đáp án trong câu hỏi.
 - Mỗi câu có đúng 4 phương án ngắn gọn trong options (bắt đầu bằng "A. ", "B. ", "C. ", "D. ").
 - answer ghi rõ đáp án đúng kèm giải thích 1 câu ngắn gọn (ví dụ: "B. Vì ...").
 - misconception_target ghi ngắn gọn lỗi sai hoặc kiến thức nền mà câu đó kiểm tra.
@@ -43,6 +45,27 @@ Yêu cầu:
 
 class _DiagnosticDraft(BaseModel):
     questions: list[BloomAssessmentItem] = Field(default_factory=list)
+
+
+_OPTION_RE = re.compile(r"\s*([A-D])\s*[.):]\s*(\S.*)", re.DOTALL)
+_ANSWER_LETTER_RE = re.compile(r"\s*(?:đáp án(?: đúng)?(?: là)?\s*:?\s*)?([A-D])(?![A-Za-zÀ-ỹ])", re.IGNORECASE)
+_TIER_NAMES = {"hỗ trợ", "tiêu chuẩn", "mở rộng"}
+_GROUPING_RE = re.compile(r"(?:phân|xếp|chia)\s+(?:nhóm|lớp|loại)\s+(?:cho\s+)?học sinh", re.IGNORECASE)
+
+
+def _question_problem(item: BloomAssessmentItem) -> str | None:
+    """Return why a generated question cannot be given to students, or None."""
+    options = [_OPTION_RE.fullmatch(option) for option in item.options]
+    if [match.group(1) if match else None for match in options] != ["A", "B", "C", "D"]:
+        return 'cần đúng 4 phương án bắt đầu bằng "A. ", "B. ", "C. ", "D. "'
+    texts = [" ".join(match.group(2).split()).casefold().rstrip(".") for match in options]
+    if len(set(texts)) != 4:
+        return "có phương án trùng nhau"
+    if _ANSWER_LETTER_RE.match(item.answer) is None:
+        return "answer phải bắt đầu bằng chữ cái của phương án đúng"
+    if _GROUPING_RE.search(item.question) or sum(text in _TIER_NAMES for text in texts) >= 2:
+        return "câu hỏi phải là bài Toán cho học sinh, không phải việc phân nhóm học sinh"
+    return None
 
 
 def _largest_remainder_percentages(counts: Sequence[int]) -> list[int]:
@@ -208,19 +231,38 @@ def generate_diagnostic_quiz(
                 for c in [*context.background_chunks[:2], *context.current_lesson_chunks[:4]]
             ],
         }
-        try:
-            draft = llm.complete(
+        def ask() -> tuple[_DiagnosticDraft, dict[int, str]]:
+            result = llm.complete(
                 system_prompt=DIAGNOSTIC_PROMPT,
                 user_prompt=json.dumps(payload, ensure_ascii=False),
                 schema=_DiagnosticDraft,
                 operation="diagnostic_quiz",
                 prompt_version=PROMPT_VERSION_TAG,
             )
+            found = {idx: _question_problem(item) for idx, item in enumerate(result.questions[:4])}
+            return result, {idx: problem for idx, problem in found.items() if problem}
+
+        try:
+            draft, problems = ask()
+            if problems:
+                payload["fix_previous_errors"] = [f"D{idx + 1}: {problem}" for idx, problem in problems.items()]
+                try:
+                    draft, problems = ask()
+                except LLMError:
+                    logger.warning("Diagnostic retry failed for %s; keeping the valid questions.", target_id)
+            if problems:
+                logger.warning("Replaced invalid diagnostic questions for %s: %s", target_id, problems)
+                prepared = _build_deterministic_diagnostic(entry, context).questions
+                draft = _DiagnosticDraft(
+                    questions=[
+                        prepared[idx] if idx in problems else item for idx, item in enumerate(draft.questions[:4])
+                    ]
+                )
             cleaned: list[BloomAssessmentItem] = []
-            for idx, item in enumerate(draft.questions[:5], start=1):
+            for idx, item in enumerate(draft.questions[:4], start=1):
                 safe_cids = [cid for cid in item.source_chunk_ids if cid in allowed_ids]
-                if not safe_cids and allowed_ids:
-                    safe_cids = [sorted(allowed_ids)[0]]
+                if len(safe_cids) != len(item.source_chunk_ids):
+                    logger.warning("Dropped invalid citations in diagnostic question %s for %s", item.id, target_id)
                 cleaned.append(
                     item.model_copy(
                         update={
@@ -229,7 +271,8 @@ def generate_diagnostic_quiz(
                         }
                     )
                 )
-            if len(cleaned) >= 3:
+            # The class-count thresholds (0-1 / 2-3 / 4 correct) only make sense for exactly 4 questions.
+            if len(cleaned) == 4:
                 return DiagnosticQuiz(
                     lesson_id=entry.lesson_id,
                     lesson_title=entry.title,
@@ -293,16 +336,18 @@ def calibrate_classroom_profile(
     learning_gap_text = "; ".join(joined_parts)
 
     if support_pct >= 40:
-        focus_note = "Cần tăng cường gợi ý trực quan và ôn kỹ kiến thức nền (Bloom 1–2) ở đầu tiết."
+        focus_note = "Cần tăng cường gợi ý trực quan và ôn kỹ kiến thức nền ở đầu tiết."
     elif extension_pct >= 30:
-        focus_note = "Lớp sẵn sàng tốt — có thể đẩy nhanh bước đầu và dành thêm thời gian cho bài Phân tích/Vận dụng cao (Bloom 4–6)."
+        focus_note = "Lớp sẵn sàng tốt — có thể đẩy nhanh bước đầu và dành thêm thời gian cho bài mở rộng."
     else:
         focus_note = "Phân bố cân đối — giữ nhịp chuẩn Shared Core và theo dõi sát các lỗi sai phổ biến."
 
     summary = (
-        f"Sĩ số {class_size} HS (0 PII): Hỗ trợ {support_pct}% ({req.low_count} HS, Bloom 1–2) · "
-        f"Tiêu chuẩn {standard_pct}% ({req.mid_count} HS, Bloom 2–3) · "
-        f"Mở rộng {extension_pct}% ({req.high_count} HS, Bloom 4–6). {focus_note}"
+        f"Sĩ số {class_size} HS: Hỗ trợ {support_pct}% ({req.low_count} HS) · "
+        f"Tiêu chuẩn {standard_pct}% ({req.mid_count} HS) · "
+        f"Mở rộng {extension_pct}% ({req.high_count} HS). "
+        # The quiz stops at Bloom 3, so it can only suggest who is ready for harder tasks.
+        f"Bài 4 câu chỉ đo tới mức Vận dụng (Bloom 1–3), dùng để chia nhóm ban đầu. {focus_note}"
     )
 
     return DiagnosticCalibrationResult(
