@@ -508,6 +508,8 @@ def _verify_linear_inequality_point(spec: LinearInequalityPointSpec) -> MathVeri
     a = _to_rational(spec.a)
     b = _to_rational(spec.b)
     c = _to_rational(spec.c)
+    if a == 0 and b == 0:
+        raise ValueError("Coefficients 'a' and 'b' cannot both be zero for linear_inequality_point.")
     x = _to_rational(spec.x)
     y = _to_rational(spec.y)
 

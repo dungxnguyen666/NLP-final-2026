@@ -12,7 +12,7 @@ from .math_verifier import check_tier_spec_consistency, verify_plan_math
 from .schemas import CurriculumSpec, Issue, LessonPlan, MathVerificationResult, RetrievedContext
 
 _CHUNK_LESSON_RE = re.compile(
-    r"^T[12]_(?:(B\d{2})_[A-Z0-9_]+|(C\d{2})_(?:REV|EXR?)(?:_[A-Z0-9_]+|\d+[A-Z0-9_]*))$"
+    r"^T[12]_(?:(B\d{2})_[A-Z0-9_]+|(C\d{2})_(?:REV|EXR?|ACT)(?:_[A-Z0-9_]+|\d+[A-Z0-9_]*))$"
 )
 
 _STIGMATIZING_PHRASES = (

@@ -309,6 +309,14 @@ def test_linear_inequality_point_boundary_and_relations():
     assert res_fail.status == "FAIL"
     assert res_fail.computed_answer is False
 
+    # Degenerate a=0, b=0 is not a valid 2-variable linear inequality -> ERROR
+    res_degenerate = verify_math(
+        LinearInequalityPointSpec(
+            a=0, b=0, c=3, relation="<=", x=1, y=1, expected_in_region=True
+        )
+    )
+    assert res_degenerate.status == "ERROR"
+
 
 # ---------------------------------------------------------------------------
 # 3. Rendering, Consistency, Plan Verification, Timeout & Safety

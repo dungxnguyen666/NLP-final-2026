@@ -547,6 +547,7 @@ REAL_CHAPTER_REVIEW_CHUNKS = [
     ("T2_C06_EXR01", 2, "C06", "C06_REV"),
     ("T2_C08_EXR01", 2, "C08", "C08_REV"),
     ("T2_C09_EXR01", 2, "C09", "C09_REV"),
+    ("T2_C09_ACT01", 2, "C09", "C09_REV"),
     ("T2_C06_REV01", 2, "C06", "C06_REV"),
     ("T2_C06_REV_01", 2, "C06", "C06_REV"),
 ]
