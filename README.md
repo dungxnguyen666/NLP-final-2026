@@ -182,3 +182,20 @@ Khi đọc kết quả:
 - Để chạy nhiều giáo án mà không trả phí: [Cerebras](https://inference-docs.cerebras.ai/support/rate-limits) phục vụ cùng `gpt-oss-120b`, bản dùng thử cho 1 triệu token mỗi ngày và 5 yêu cầu mỗi phút, chạy `main` mất khoảng 2 ngày và đủ chỗ cho bước viết lại của B3. Phần đo cuối dùng `--mode heldout --profiles A --resume`; chỉ thêm hồ sơ `B`, `C` khi còn hạn mức để dừng lúc nào kết quả cũng cân đối. LLM client không bật chế độ JSON ép buộc của Cerebras vì chế độ đó làm hỏng lệnh LaTeX như `\Delta`. Điền `BENCHMARK_LLM_*` trong `.env`; app vẫn dùng `LLM_*`. Không trộn lượt chạy của hai nhà cung cấp trong một báo cáo; `--resume` tự loại lượt có tên model khác. Không ghép nhiều tài khoản Groq để vượt hạn mức vì [chính sách sử dụng](https://console.groq.com/docs/legal/ai-policy) cấm. Nếu trả phí được thì nâng lên gói Developer: giữ nguyên model và cấu hình, [250.000 token mỗi phút](https://console.groq.com/docs/models), và đặt trần chi tiêu ở mục Spend Limits. Theo giá 12/2026, `main` tốn khoảng 1,2 USD tiền sinh giáo án và 1,1 USD tiền giám khảo `gpt-4.1-mini`.
 - Khi nhà cung cấp báo hết hạn mức, benchmark dừng với mã thoát 3 và không lưu lượt dở dang. Chạy lại đúng lệnh cũ và thêm `--resume`.
 - `--resume` chỉ dùng lại lượt chạy cùng model, cùng phiên bản prompt và cùng dữ liệu. Kết quả cũ không dùng lại được sao lưu thành `runs.<thời gian>.jsonl` hoặc `qa_runs.<thời gian>.jsonl`.
+
+## Đóng gói Docker & CI tự động (P1 — TV5)
+
+Build và chạy toàn bộ ứng dụng (React + KaTeX SPA + FastAPI) trong một container 2 tầng (`node:22-alpine` → `python:3.12-slim`, chạy dưới quyền non-root `appuser`, tự kiểm tra sức khỏe qua `/api/syllabus`, loại trừ `.env`, `data/raw_pdfs/`, `outputs/` qua `.dockerignore`):
+
+```powershell
+docker build -t toan10-multi-agent:v4 .
+docker run --rm -p 8000:8000 --env-file .env toan10-multi-agent:v4
+```
+
+Pipeline GitHub Actions tại [`.github/workflows/ci.yml`](.github/workflows/ci.yml) tự chạy trên mỗi push/PR:
+- Toàn bộ bộ kiểm thử ngoại tuyến `pytest -q` (không cần API key).
+- Chuỗi CLI kiểm chứng ngoại tuyến `v10` (`--mode smoke --mock`, `--mode heldout --profiles A --mock --with-judge --export-human-packet --auto-analyze`, `--mode qa --mock --with-judge --auto-analyze`).
+- Kiểm tra build giao diện React + KaTeX (`npm --prefix frontend ci && npm --prefix frontend run build`).
+
+Báo cáo kiểm định TV5 & tổng hợp số liệu thực nghiệm xem tại [`docs/tv5-week4-eval-ci-report.md`](docs/tv5-week4-eval-ci-report.md).
+

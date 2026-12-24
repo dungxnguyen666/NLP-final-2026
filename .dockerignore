@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.env
+.env.*
+!.env.example
+data/raw_pdfs
+outputs
+frontend/node_modules
+frontend/dist
+*.sqlite3
+*.db
+*.docx
+*.pdf
