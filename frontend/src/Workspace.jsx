@@ -15,6 +15,22 @@ const previewTabs = {
   sources: "Nguồn SGK",
   audit: "Kiểm định",
 };
+const LEARNING_GAP_LIMIT = 350;
+
+// Keep what the teacher typed. Text this panel filled in earlier is replaced; ticked gaps are added.
+function mergeLearningGap(current, suggested, ticked, lastApplied) {
+  const own = (current || "").trim();
+  if (!own || own === lastApplied) return suggested || own;
+  if (ticked.length === 0) return own;
+  let merged = own;
+  for (const gap of ticked) {
+    if (merged.toLowerCase().includes(gap.toLowerCase())) continue;
+    if (merged.length + gap.length + 2 > LEARNING_GAP_LIMIT) break;
+    merged = `${merged}; ${gap}`;
+  }
+  return merged;
+}
+
 const equipmentOptions = ["Bảng và máy chiếu", "Bảng lớp", "Phiếu học tập in sẵn"];
 const tierMeta = {
   support: ["A", "Hỗ trợ"],
@@ -38,17 +54,8 @@ function resolveTaskBloom(task) {
   if (task?.bloom_level && bloomMeta[task.bloom_level]) return task.bloom_level;
   return defaultTierBloom[task?.tier] || "understand";
 }
-function inferObjectiveBloom(text) {
-  const lower = String(text || "").toLowerCase();
-  if (/sáng tạo|thiết kế|đề xuất bài toán|mô hình mới/.test(lower)) return "create";
-  if (/đánh giá|biện luận|phản biện|kiểm chứng/.test(lower)) return "evaluate";
-  if (/phân tích|so sánh|tổng hợp|tối ưu|mở rộng/.test(lower)) return "analyze";
-  if (/vận dụng|giải quyết|mô hình hóa|thực tiễn|thực tế/.test(lower)) return "apply";
-  if (/nhận biết|nêu|phát biểu|kể tên/.test(lower)) return "remember";
-  return "understand";
-}
 const statusLabels = {
-  VERIFIED: "Đã kiểm chứng",
+  VERIFIED: "Qua kiểm định tự động",
   DRAFT: "Bản nháp",
   NEEDS_REVIEW: "Cần rà soát",
 };
@@ -91,6 +98,12 @@ const WARNING_CODE_MESSAGES = {
     "Một số bài tập mở/thực tế chưa thuộc dạng kiểm chứng tự động — giáo viên vui lòng soát nhanh đáp án.",
   MATH_VERIFICATION_FAILED:
     "Phát hiện một số phép tính có thể sai đáp số — hãy kiểm tra lại trong tab Kiểm định trước khi dạy.",
+  ANSWER_INCORRECT:
+    "Hệ thống giải lại và thấy có đáp án chưa đúng — hãy xem tab Kiểm định và sửa trước khi dạy.",
+  ARITHMETIC_ERROR:
+    "Có phép tính trong đáp án cho kết quả sai — hãy xem tab Kiểm định và tính lại.",
+  ANSWER_NOT_CHECKED:
+    "Một số đáp án chưa được giải kiểm lại — giáo viên vui lòng tự giải các câu này.",
   MATH_VERIFICATION_ERROR:
     "Không kiểm chứng tự động được một biểu thức toán — giáo viên nên kiểm tra thủ công câu đó.",
   MATH_TASK_SPEC_MISMATCH:
@@ -107,6 +120,8 @@ const WARNING_CODE_MESSAGES = {
     "Liên kết mã mục tiêu bài học có chỗ chưa đồng bộ — vui lòng xem nhanh mục Mục tiêu & Điều phối.",
   INVALID_CITATION:
     "Một vài trích dẫn nguồn SGK chưa hợp lệ — hãy kiểm tra lại trong tab Nguồn SGK.",
+  ANSWER_LEAK_IN_STUDENT_TEXT:
+    "Có gợi ý hoặc đề bài ghi sẵn đáp án — hệ thống sẽ ẩn câu đó trong phiếu học sinh, bạn nên viết lại.",
 };
 
 function summarizeTeacherWarnings(warnings, reviewStatus) {
@@ -178,6 +193,7 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
   const [selectedGaps, setSelectedGaps] = useState([]);
   const [calibrating, setCalibrating] = useState(false);
   const [resultNote, setResultNote] = useState(null);
+  const appliedGapRef = useRef("");
 
   useEffect(() => {
     setQuiz(null);
@@ -244,8 +260,9 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
         support_pct: cal.support_pct,
         standard_pct: cal.standard_pct,
         extension_pct: cal.extension_pct,
-        learning_gap: cal.learning_gap_text || prev.learning_gap,
+        learning_gap: mergeLearningGap(prev.learning_gap, cal.learning_gap_text, selectedGaps, appliedGapRef.current),
       }));
+      appliedGapRef.current = cal.learning_gap_text;
       clearMessage();
       setResultNote({ text: cal.bloom_readiness_summary });
     } catch (error) {
@@ -258,12 +275,12 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
   return (
     <details className="diagnostic-box">
       <summary>
-        <span>Chẩn đoán năng lực đầu giờ (Bloom · 0 PII)</span>
+        <span>Chẩn đoán năng lực đầu giờ (Bloom)</span>
         <small>Tùy chọn</small>
       </summary>
       <div className="diagnostic-body">
         <p className="muted-note">
-          Sinh 4–5 câu khảo sát 5 phút đầu giờ rồi nhập <strong>số lượng học sinh</strong> (không lưu tên/mã HS) để tự tính tỷ lệ 3 nhóm và lỗ hổng kiến thức.
+          Sinh 4 câu khảo sát 5 phút đầu giờ rồi nhập <strong>số lượng học sinh</strong> (không nhập tên, mã hay số điện thoại) để tự tính tỷ lệ 3 nhóm và lỗ hổng kiến thức.
         </p>
         <button type="button" className="secondary-button" disabled={loadingQuiz} onClick={generateQuiz}>
           {loadingQuiz ? "Đang sinh câu chẩn đoán…" : "Sinh bộ câu hỏi chẩn đoán 5 phút"}
@@ -298,12 +315,12 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
         )}
 
         <div className="diag-calibrate">
-          <span className="picker-label">Nhập thống kê lớp (0 PII) → Tự tính % A / B / C</span>
+          <span className="picker-label">Nhập số học sinh theo số câu đúng → Tự tính % A / B / C</span>
           <div className="three-fields">
             <NumberField
               id="diag-low"
               name="diag_low"
-              label="Mức A (0–2)"
+              label="Mức A (đúng 0–1)"
               unit="HS"
               min={0}
               max={100}
@@ -313,7 +330,7 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
             <NumberField
               id="diag-mid"
               name="diag_mid"
-              label="Mức B (3–4)"
+              label="Mức B (đúng 2–3)"
               unit="HS"
               min={0}
               max={100}
@@ -323,7 +340,7 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
             <NumberField
               id="diag-high"
               name="diag_high"
-              label="Mức C (5–6)"
+              label="Mức C (đúng cả 4)"
               unit="HS"
               min={0}
               max={100}
@@ -645,6 +662,8 @@ function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen
                 setMessage(null);
                 setDescription(activity.description || "");
                 setMinutes(activity.minutes);
+                setTeacherAction(activity.teacher_action || "");
+                setStudentAction(activity.student_action || "");
                 requestAnimationFrame(() => editRef.current?.focus());
               }}>Hủy</button>
             </div>
@@ -772,8 +791,23 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
       add(act.source_chunk_ids);
       for (const t of act.tiers || []) add(t.source_chunk_ids);
     }
+    for (const item of plan.exit_ticket || []) add(item.source_chunk_ids);
     return out;
   }, [plan]);
+
+  const [bloomInfo, setBloomInfo] = useState(null);
+  const planId = plan?.id;
+  useEffect(() => {
+    setBloomInfo(null);
+    if (!planId || tab !== "objectives") return undefined;
+    let active = true;
+    api(`/api/plans/${encodeURIComponent(planId)}/bloom`)
+      .then((data) => active && setBloomInfo(data))
+      .catch((error) => active && setBloomInfo({ note: error.message }));
+    return () => {
+      active = false;
+    };
+  }, [planId, tab]);
 
   const mathSummary = useMemo(() => {
     const items = snapshot?.math_results || [];
@@ -837,7 +871,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
         <p>{plan?.source || loadError || "Đang tải giáo án mẫu…"}</p>
         {plan && (
           <div className="preview-meta" id="preview-meta">
-            <span><span aria-hidden="true">◷</span>{plan.profile.duration_min} phút{plan.buffer_min ? ` (+${plan.buffer_min}p đệm)` : ""}</span>
+            <span><span aria-hidden="true">◷</span>{plan.profile.duration_min} phút{plan.buffer_min ? ` (gồm ${plan.buffer_min}p đệm)` : ""}</span>
             <span><span aria-hidden="true">♙</span>{plan.profile.class_size} học sinh</span>
             <span><span aria-hidden="true">▤</span>{plan.activities.length} hoạt động</span>
             <span><span aria-hidden="true">◎</span>{allSources.length} nguồn SGK</span>
@@ -871,7 +905,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
             </div>
             <ul>
               {teacherWarnings.map((w, idx) => (
-                <li key={idx}>{w}</li>
+                <li key={idx}><MathText text={w} /></li>
               ))}
             </ul>
           </div>
@@ -921,42 +955,25 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                 <thead>
                   <tr>
                     <th>Mục tiêu</th>
-                    <th>Mức Bộ GD&amp;ĐT</th>
+                    <th>Mức nhận thức</th>
                     <th>Bậc Bloom</th>
                     <th>Hoạt động / Tầng</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {plan.objectives.map((item, idx) => {
-                    const level = inferObjectiveBloom(item);
-                    const meta = bloomMeta[level] || bloomMeta.understand;
-                    const linkedTiers = structuredTiers
-                      .filter(({ task }) => (bloomMeta[resolveTaskBloom(task)]?.moet || "") === meta.moet)
-                      .map(({ task }) => `Mức ${tierMeta[task.tier]?.[0] || task.tier}`);
-                    const linkedExit = (plan.exit_ticket || [])
-                      .filter((et) => (bloomMeta[et.bloom_level]?.moet || "") === meta.moet)
-                      .map((et) => et.id);
-                    const linkedText = [...new Set([...linkedTiers, ...linkedExit])].join(", ") || `${plan.activities.length} HĐ trên lớp`;
-                    return (
-                      <tr key={idx}>
-                        <td><strong>MT{idx + 1}:</strong> <MathText text={item} /></td>
-                        <td>{meta.moet}</td>
-                        <td><span className={`bloom-badge bloom-${level}`}>{meta.badge}</span></td>
-                        <td>{linkedText}</td>
-                      </tr>
-                    );
-                  })}
-                  {plan.exit_ticket?.length > 0 && (
-                    <tr>
-                      <td><strong>Exit Ticket ({plan.exit_ticket.length} câu cuối giờ)</strong></td>
-                      <td>Nhận biết / Thông hiểu / Vận dụng</td>
-                      <td><span className="bloom-badge bloom-apply">Bloom 1–3</span></td>
-                      <td>{plan.exit_ticket.map((et) => et.id).join(", ")}</td>
+                  {(bloomInfo?.matrix || []).map((row) => (
+                    <tr key={row.objective}>
+                      <td><MathText text={row.objective} /></td>
+                      <td>{row.moet_level}</td>
+                      <td><span className={`bloom-badge bloom-${row.bloom_level || "apply"}`}>{row.bloom_label}</span></td>
+                      <td>{row.activities_or_tiers}</td>
                     </tr>
-                  )}
+                  ))}
                 </tbody>
               </table>
             </div>
+
+            {bloomInfo?.note && <p className="muted-note">{bloomInfo.note}</p>}
 
             <h3>Rubric đánh giá nhanh theo 3 mức</h3>
             <div className="table-scroll">
@@ -969,21 +986,13 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                   </tr>
                 </thead>
                 <tbody>
-                  <tr>
-                    <td><strong>Cần hỗ trợ thêm (Mức A)</strong></td>
-                    <td>Nhận biết → Thông hiểu cơ bản (Bloom 1–2)</td>
-                    <td>Nhận diện đúng công thức/dữ kiện khi có gợi ý từng bước (~{plan.profile.support_pct}% HS).</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Đạt chuẩn (Mức B)</strong></td>
-                    <td>Thông hiểu → Vận dụng (Bloom 2–3)</td>
-                    <td>Tự giải đúng các bước chuẩn SGK, trình bày rõ ký hiệu toán (~{plan.profile.standard_pct}% HS).</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Đạt tốt / Vượt chuẩn (Mức C)</strong></td>
-                    <td>Phân tích → Đánh giá / Sáng tạo (Bloom 4–6)</td>
-                    <td>Phân tích điều kiện, kiểm chứng tính hợp lý hoặc mở rộng trong phạm vi bài (~{plan.profile.extension_pct}% HS).</td>
-                  </tr>
+                  {(bloomInfo?.rubric || []).map((row) => (
+                    <tr key={row.level}>
+                      <td><strong>{row.level}</strong></td>
+                      <td>{row.bloom_range}</td>
+                      <td>{row.criteria}</td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -1243,8 +1252,9 @@ export default function Workspace({
       setActiveSnapshot(null);
       setActiveRunLog(null);
       setLineageCount(0);
-      return;
+      return null;
     }
+    let snapshot = null;
     const [versionsRes, logsRes] = await Promise.allSettled([
       api(`/api/plans/${encodeURIComponent(targetPlanId)}/versions`),
       api(`/api/sessions/run-logs?plan_id=${encodeURIComponent(targetPlanId)}`),
@@ -1253,10 +1263,12 @@ export default function Workspace({
       const matched = versionsRes.value.find((snap) => snap?.plan?.id === targetPlanId) || versionsRes.value[0] || null;
       setActiveSnapshot(matched);
       setLineageCount(versionsRes.value.length);
+      snapshot = matched;
     }
     if (logsRes.status === "fulfilled" && Array.isArray(logsRes.value)) {
       setActiveRunLog(logsRes.value[0] || null);
     }
+    return snapshot;
   }
 
   useEffect(() => {
@@ -1273,10 +1285,8 @@ export default function Workspace({
     }
     const stages = ["Scoped RAG", "Curriculum", "Designer", "Validators & SymPy", "Critic & Patch"];
     const makeSteps = (activeIdx) =>
-      stages.map((label, idx) => ({
-        label: idx < activeIdx ? `${label} ✓` : label,
-        state: idx < activeIdx ? "done" : idx === activeIdx ? "active" : "pending",
-      }));
+      // The server reports no progress, so highlight the expected step without ticking anything off.
+      stages.map((label, idx) => ({ label, state: idx === activeIdx ? "active" : "pending" }));
 
     setGenerating(true);
     setMessage(null);
@@ -1295,16 +1305,20 @@ export default function Workspace({
         natural_request: naturalRequest.trim() || undefined,
       };
       const saved = await api("/api/plans", "POST", payload);
+      setTab("activities");
+      setPlan(saved);
+      const snapshot = await refreshTelemetry(saved.id);
+      window.clearInterval(timer);
       setTraceSteps([
-        ...stages.map((label) => ({ label: `${label} ✓`, state: "done" })),
+        // A Critic review only exists when the whole pipeline ran.
+        ...(snapshot?.review
+          ? stages.map((label) => ({ label: `${label} ✓`, state: "done" }))
+          : [{ label: "Chưa qua đủ các bước AI", state: "active" }]),
         {
           label: `v${saved.version} · ${statusLabels[saved.review_status] || saved.review_status}`,
           state: saved.review_status === "NEEDS_REVIEW" ? "active" : "done",
         },
       ]);
-      setTab("activities");
-      setPlan(saved);
-      await refreshTelemetry(saved.id);
       setMessage({ text: `Đã tạo giáo án ${saved.lesson_id || ""} — phiên bản v${saved.version}.` });
       onConnected();
       if (window.matchMedia("(max-width: 700px)").matches) {

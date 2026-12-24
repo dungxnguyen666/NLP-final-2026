@@ -10,7 +10,7 @@ const defaultQuestions = [
 ];
 
 const statusLabels = {
-  VERIFIED: "Đã kiểm chứng",
+  VERIFIED: "Qua kiểm định tự động",
   DRAFT: "Bản nháp",
   NEEDS_REVIEW: "Cần rà soát",
 };
@@ -71,7 +71,9 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
       setMessages((current) => [...current, { ...answer, role: "answer-message" }]);
     } catch (error) {
       setMessages((current) => [
-        ...current,
+        ...current.slice(0, -1),
+        // Keep a rejected question out of the history, or the server would reject every later question too.
+        { ...current.at(-1), isError: true },
         { text: error.message, role: "answer-message", abstained: true, isError: true },
       ]);
     } finally {
@@ -128,7 +130,9 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
         <div className="messages" ref={messagesRef} role="log" aria-label="Tin nhắn">
           {messages.map((msg, index) => (
             <div key={index} className={`message ${msg.role}${msg.abstained ? " abstained" : ""}`}>
-              {msg.abstained && <span className="abstain-tag">Chưa đủ căn cứ trong phạm vi SGK</span>}
+              {msg.abstained && (
+                <span className="abstain-tag">{msg.isError ? "Chưa gửi được" : "Chưa đủ căn cứ trong phạm vi SGK"}</span>
+              )}
               <div className="message-text"><MathText text={msg.text || msg.answer} /></div>
               {msg.citations?.length > 0 ? (
                 <div className="citation-list">
