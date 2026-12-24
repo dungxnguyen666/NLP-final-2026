@@ -14,7 +14,7 @@ const MATH_DELIM_RE =
 const INLINE_RICH_RE = new RegExp(
   [
     String.raw`(?<bold>\*\*([^*\n]+?)\*\*)`,
-    String.raw`(?<bare_latex>\\(?:d|t)?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\\mathbb\{[RNZQ]\}|\\(?:Delta|Omega|forall|exists|infty|pm|neq|leq|geq|le|ge|in|notin|cup|cap|subset|subseteq)(?![A-Za-z]))`,
+    String.raw`(?<bare_latex>\\(?:d|t)?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\\mathbb\{[RNZQ]\}|\\(?:overline|bar|text|mathrm)\{(?:[^{}]|\{[^{}]*\})+\}|\\(?:Delta|Omega|forall|exists|infty|pm|neq|leq|geq|le|ge|in|notin|cup|cap|subset|subseteq|supset|setminus|Rightarrow|Leftrightarrow|Leftarrow|rightarrow|iff|implies|neg|lnot|land|lor|cdot|times|div|mid|nmid|approx|equiv|varnothing|emptyset|ldots|dots|to)(?![A-Za-z]))`,
     String.raw`(?<comb>(?<![A-Za-z0-9_])(?:[CAP]_(?:\{[^{}]+\}|[A-Za-z0-9]+)\^(?:\{[^{}]+\}|[A-Za-z0-9]+)|P_(?:\{[^{}]+\}|[0-9]+|n))(?![A-Za-z0-9_]))`,
     String.raw`(?<bar>(?<![A-Za-z0-9_])([A-Za-z])_bar(?![A-Za-z0-9_]))`,
     String.raw`(?<pow>([A-Za-z0-9)])\^(\{[^{}]+\}|[+-]?[0-9]+|[nk])(?![A-Za-z0-9_]))`,
