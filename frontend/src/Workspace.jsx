@@ -762,7 +762,131 @@ function ChatEditBar({ plan, onPlanUpdated }) {
   );
 }
 
+function ExportPreviewModal({ plan, initialEdition = "teacher", onClose }) {
+  const [edition, setEdition] = useState(initialEdition);
+  const [loading, setLoading] = useState(true);
+  const isTeacher = edition === "teacher";
+  const previewSrc = exportUrl(plan.id, "pdf", isTeacher, true);
+
+  useEffect(() => {
+    setEdition(initialEdition);
+  }, [initialEdition, plan.id]);
+
+  useEffect(() => {
+    setLoading(true);
+  }, [plan.id, edition]);
+
+  useEffect(() => {
+    function onKey(event) {
+      if (event.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const titleText = plan?.title ? String(plan.title).normalize("NFC") : "Giáo án";
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Xem trước bản in ${titleText}`}
+      onClick={onClose}
+    >
+      <div className="modal-card export-preview-modal" onClick={(e) => e.stopPropagation()}>
+        <header className="modal-header export-preview-header">
+          <div>
+            <div className="badge-row">
+              <span className="version">
+                {plan?.version ? `Phiên bản v${plan.version}` : "Giáo án mẫu"}
+              </span>
+              {plan?.review_status && (
+                <span className={`status-badge status-${plan.review_status.toLowerCase()}`}>
+                  {statusLabels[plan.review_status] || plan.review_status}
+                </span>
+              )}
+            </div>
+            <h3>
+              Xem trước bản in &amp; Tải về — <MathText text={titleText} />
+            </h3>
+          </div>
+          <button type="button" className="secondary-button" onClick={onClose}>
+            Đóng ✕
+          </button>
+        </header>
+
+        <div className="export-preview-toolbar">
+          <div className="edition-switch" role="tablist" aria-label="Chọn phiên bản xem trước">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isTeacher}
+              className={`edition-tab${isTeacher ? " active" : ""}`}
+              onClick={() => setEdition("teacher")}
+            >
+              <strong>Bản Giáo viên</strong>
+              <small>có đáp án &amp; đồ thị</small>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!isTeacher}
+              className={`edition-tab${!isTeacher ? " active" : ""}`}
+              onClick={() => setEdition("student")}
+            >
+              <strong>Phiếu Học sinh</strong>
+              <small>không đáp án</small>
+            </button>
+          </div>
+
+          <div className="export-preview-actions">
+            <a className="download primary-download" href={exportUrl(plan.id, "docx", isTeacher)}>
+              <span aria-hidden="true">↓</span> {isTeacher ? "Tải DOCX Giáo viên" : "Tải DOCX Phiếu HS"}
+            </a>
+            <a className="download" href={exportUrl(plan.id, "pdf", isTeacher)}>
+              <span aria-hidden="true">↓</span> {isTeacher ? "Tải PDF GV" : "Tải PDF HS"}
+            </a>
+            <a className="download" href={exportUrl(plan.id, "md", isTeacher)}>
+              <span aria-hidden="true">↓</span> {isTeacher ? "Markdown" : "Markdown HS"}
+            </a>
+            <a className="download" href={previewSrc} target="_blank" rel="noreferrer">
+              Mở tab mới <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+        </div>
+
+        {!isTeacher ? (
+          <p className="export-preview-note safe">
+            Đang xem đúng Phiếu Học sinh — toàn bộ đáp án và đồ thị lời giải đã được ẩn tự động.
+          </p>
+        ) : plan?.review_status === "NEEDS_REVIEW" ? (
+          <p className="export-preview-note warn">
+            Giáo án còn mục cần rà soát — hãy kiểm tra kỹ trong bản xem trước trước khi tải về.
+          </p>
+        ) : null}
+
+        <div className="export-preview-body">
+          {loading && (
+            <div className="export-preview-loading" role="status" aria-live="polite">
+              Đang dựng bản xem trước PDF…
+            </div>
+          )}
+          <iframe
+            key={`${plan.id}-${edition}`}
+            className="export-preview-frame"
+            title={isTeacher ? `Xem trước PDF Bản Giáo viên — ${titleText}` : `Xem trước PDF Phiếu Học sinh — ${titleText}`}
+            src={previewSrc}
+            onLoad={() => setLoading(false)}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, onChatUpdated, openActivity, loadError, previewRef, onOpenSource }) {
+  const [exportPreviewEdition, setExportPreviewEdition] = useState(null);
   const structuredTiers = useMemo(() => {
     if (!plan) return [];
     const list = [];
@@ -849,21 +973,20 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
           </div>
           {plan && (
             <div className="export-group">
-              <a className="download primary-download" href={exportUrl(plan.id, "docx", true)}>
-                <span aria-hidden="true">↓</span> DOCX Giáo viên
-              </a>
-              <a className="download" href={exportUrl(plan.id, "docx", false)}>
-                <span aria-hidden="true">↓</span> Phiếu HS
-              </a>
-              <a className="download" href={exportUrl(plan.id, "pdf", true)}>
-                <span aria-hidden="true">↓</span> PDF GV
-              </a>
-              <a className="download" href={exportUrl(plan.id, "pdf", false)}>
-                <span aria-hidden="true">↓</span> PDF HS
-              </a>
-              <a className="download" href={exportUrl(plan.id, "md", true)}>
-                <span aria-hidden="true">↓</span> MD
-              </a>
+              <button
+                type="button"
+                className="download primary-download"
+                onClick={() => setExportPreviewEdition("teacher")}
+              >
+                <span aria-hidden="true">◫</span> Xem trước &amp; Tải
+              </button>
+              <button
+                type="button"
+                className="download"
+                onClick={() => setExportPreviewEdition("student")}
+              >
+                <span aria-hidden="true">▤</span> Xem Phiếu HS
+              </button>
             </div>
           )}
         </div>
@@ -1209,6 +1332,13 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
           </div>
         )}
       </div>
+      {plan && exportPreviewEdition && (
+        <ExportPreviewModal
+          plan={plan}
+          initialEdition={exportPreviewEdition}
+          onClose={() => setExportPreviewEdition(null)}
+        />
+      )}
     </section>
   );
 }
