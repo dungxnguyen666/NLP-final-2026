@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pymupdf
 from docx import Document
+import pytest
 from fastapi.testclient import TestClient
 
 import backend.api as api_mod
@@ -20,6 +21,7 @@ from backend.schemas import (
     ClassroomProfile,
     GraphState,
     Issue,
+    MathVerificationResult,
     PlanPatch,
     ReviewResult,
     RoutingRequest,
@@ -27,7 +29,8 @@ from backend.schemas import (
     TokenUsage,
     VersionSnapshot,
 )
-from tests.fixtures.mock_llm_client import MockLLMClient
+from tests.fixtures.export_text import is_hidden
+from tests.fixtures.mock_llm_client import MockLLMClient, confirmed_answers, matching_solutions
 
 PROFILE_B = {
     "duration_min": 45,
@@ -74,7 +77,8 @@ def test_multi_lesson_plan_creation_and_docx_export_zero_answer_leakage():
         plan = created.json()
         assert plan["lesson_id"] == "B23"
         assert plan["title"] == "Quy tắc đếm"
-        assert sum(act["minutes"] for act in plan["activities"]) == 45
+        assert sum(act["minutes"] for act in plan["activities"]) + plan["buffer_min"] == 45
+        assert any("Bản khung offline" in warning for warning in plan["warnings"])
         # Zero future leakage: no B24/B25/B26 chunks inside B23 plan
         assert all("_B24_" not in cid and "_B25_" not in cid for cid in plan["source_chunk_ids"])
         practice = next(act for act in plan["activities"] if act["id"] == "practice")
@@ -96,9 +100,9 @@ def test_multi_lesson_plan_creation_and_docx_export_zero_answer_leakage():
         assert "Toan10_T2_B23_Phieu_hoc_tap_v1.docx" in student_res.headers["content-disposition"]
         with zipfile.ZipFile(io.BytesIO(student_res.content), "r") as zf:
             raw_xml = zf.read("word/document.xml").decode("utf-8")
-        assert plan["answer"] not in raw_xml
+        assert is_hidden(plan["answer"], raw_xml)
         for tier_task in practice["tiers"]:
-            assert tier_task["answer"] not in raw_xml
+            assert is_hidden(tier_task["answer"], raw_xml)
         assert "đáp án" not in raw_xml.lower()
 
         # PDF Teacher & Student export (P1)
@@ -118,7 +122,7 @@ def test_multi_lesson_plan_creation_and_docx_export_zero_answer_leakage():
             student_pdf_text = "\n".join(page.get_text() for page in pdf_doc)
         finally:
             pdf_doc.close()
-        assert plan["answer"] not in student_pdf_text
+        assert is_hidden(plan["answer"], student_pdf_text)
         assert "đáp án" not in student_pdf_text.lower()
 
 
@@ -400,10 +404,13 @@ def test_chat_edit_ai_local_patch_revalidates_and_replan_calls_run_graph(monkeyp
     patch_resp = PlanPatch(
         patches=[ActivityPatch(activity_id="practice", description=updated_desc)],
     )
-    critic_resp = _make_sample_review(passed=True, blocking=0, score=91.0)
-    mock_llm = MockLLMClient(queued_responses=[patch_resp, critic_resp])
+    critic_resp = _make_sample_review(passed=True, blocking=0, score=91.0).model_copy(
+        update={"answer_checks": confirmed_answers(base_v0)}
+    )
+    math_pass = MathVerificationResult(status="PASS", problem_type="combinatorics")
+    mock_llm = MockLLMClient(queued_responses=[patch_resp, matching_solutions(base_v0), critic_resp])
 
-    monkeypatch.setattr(api_mod.validators, "run_validators_with_math", lambda plan, spec, ctx: ([], []))
+    monkeypatch.setattr(api_mod.validators, "run_validators_with_math", lambda plan, spec, ctx: ([], [math_pass]))
 
     replanned_b25 = api_mod._build_grounded_plan(profile, lesson_id="B25").model_copy(
         update={"id": "b25_replanned", "version": 0, "review_status": "VERIFIED"}
@@ -621,3 +628,29 @@ def test_week4_export_endpoints_cover_all_6_chapters_and_90min_profiles():
                             assert sum(len(page.get_images()) for page in pdf_doc) == 0
                         finally:
                             pdf_doc.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "minutes_may_change"),
+    [
+        ("Thêm một gợi ý ngắn cho nhóm Hỗ trợ ở hoạt động luyện tập", False),
+        ("Kéo dài hoạt động luyện tập thêm 2 phút và thêm gợi ý", True),
+    ],
+)
+def test_ai_edit_changes_minutes_only_when_the_teacher_asks(monkeypatch, text, minutes_may_change):
+    # Seen in a live run: "add a short hint" also added 2 minutes, so the lesson no longer fitted 45 minutes.
+    monkeypatch.setattr(api_mod.validators, "run_validators_with_math", lambda *_args: ([], []))
+    with TestClient(app) as client:
+        v1 = client.post("/api/plans", json={**PROFILE_B, "lesson_id": "B24"}).json()
+        before = next(a for a in v1["activities"] if a["id"] == "practice")
+        patch = PlanPatch(patches=[
+            ActivityPatch(
+                activity_id="practice", description="Mô tả mới có gợi ý.", minutes=before["minutes"] + 2,
+            )
+        ])
+        app.state.llm_client = MockLLMClient(queued_responses=[patch, _make_sample_review()])
+        res = client.post(f"/api/plans/{v1['id']}/chat-edit", json={"text": text, "activity_id": "practice"})
+        assert res.status_code == 200
+        after = next(a for a in res.json()["plan"]["activities"] if a["id"] == "practice")
+        assert after["description"] == "Mô tả mới có gợi ý."
+        assert after["minutes"] == before["minutes"] + (2 if minutes_may_change else 0)
