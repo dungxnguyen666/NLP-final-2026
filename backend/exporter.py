@@ -11,6 +11,7 @@ Design rules:
 
 from __future__ import annotations
 
+import base64
 import html
 import io
 import logging
@@ -19,7 +20,7 @@ import re
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import matplotlib
 import pymupdf
@@ -39,6 +40,16 @@ from .bloom import (
 )
 from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
 from .math_verifier import verify_plan_math
+from .omml import (
+    latex_to_omml_element,
+    prepare_latex_for_typeset,
+    replace_paren_sqrt_to_latex,
+)
+from .pdf_renderer import (
+    find_katex_dist_dir,
+    is_chromium_katex_available,
+    render_html_to_pdf_chromium,
+)
 from .plotter import render_plot
 from .quality_gate import math_coverage_note
 from .schemas import (
@@ -758,11 +769,20 @@ def _replace_frac_and_sqrt(expr: str) -> str:
             j = i + len(r"\sqrt")
             while j < n and expr[j].isspace():
                 j += 1
+            root_deg = ""
+            if j < n and expr[j] == "[":
+                end_b = expr.find("]", j + 1)
+                if end_b != -1:
+                    root_deg = expr[j + 1 : end_b].strip()
+                    j = end_b + 1
+                    while j < n and expr[j].isspace():
+                        j += 1
             grp = _read_braced_group(expr, j)
             if grp is not None:
                 inner, j2 = grp
                 inner_s = _replace_frac_and_sqrt(inner).strip()
-                out.append(f"√{inner_s}" if len(inner_s) == 1 else f"√({inner_s})")
+                prefix = "∛" if root_deg == "3" else (f"({root_deg})√" if root_deg else "√")
+                out.append(f"{prefix}{inner_s}" if len(inner_s) == 1 else f"{prefix}({inner_s})")
                 i = j2
                 continue
         out.append(expr[i])
@@ -772,6 +792,13 @@ def _replace_frac_and_sqrt(expr: str) -> str:
 
 def _normalize_latex_expr(expr: str) -> str:
     cleaned = expr.strip()
+    cleaned = replace_paren_sqrt_to_latex(cleaned)
+    # Restore LaTeX commands whose leading backslash was dropped by an LLM (e.g. "$sqrt{x}$", "$frac{1}{2}$").
+    cleaned = re.sub(
+        r"(?<!\\)\b(sqrt(?=\s*[\[{])|(?:d|t)?frac(?=\s*\{)|(?:overline|bar|mathbb|binom)(?=\s*\{))",
+        r"\\\1",
+        cleaned,
+    )
     cleaned = re.sub(r"(?<!\\)\bDelta\b", "Δ", cleaned)
     cleaned = re.sub(r"(?<!\\)\bOmega\b", "Ω", cleaned)
     cleaned = cleaned.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
@@ -850,6 +877,13 @@ def _tokenize_rich_math(text: str | None) -> list[tuple[str, str]]:
         push("text", chunk[p:])
 
     def emit_plain(chunk: str) -> None:
+        if "sqrt" in chunk or "frac" in chunk:
+            chunk = replace_paren_sqrt_to_latex(chunk)
+            chunk = re.sub(
+                r"(?<!\\)\b(sqrt(?=\s*[\[{])|(?:d|t)?frac(?=\s*\{))",
+                r"\\\1",
+                chunk,
+            )
         if _BARE_COMMAND_RE.search(chunk):
             stripped = chunk.strip()
             start = chunk.index(stripped)
@@ -881,24 +915,164 @@ def _tokenize_rich_math(text: str | None) -> list[tuple[str, str]]:
     return segs
 
 
+_BARE_COMPOUND_START_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<cmd>\\?sqrt(?:\s*\[[^\[\]]+\])?|\\?(?:d|t)?frac)\s*(?P<opener>[\(\{])"
+)
+
+
+def _read_paren_group(src: str, pos: int) -> tuple[str, int] | None:
+    if pos >= len(src) or src[pos] != "(":
+        return None
+    depth = 0
+    start = pos + 1
+    for i in range(pos, len(src)):
+        if src[i] == "(":
+            depth += 1
+        elif src[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return src[start:i], i + 1
+    return None
+
+
+def _split_plain_with_bare_compound_math(chunk: str) -> list[tuple[str, str]]:
+    """Promote bare sqrt(...), sqrt{...}, and frac{...}{...} outside $...$ into inline_math."""
+    if not chunk or ("sqrt" not in chunk and "frac" not in chunk):
+        return [("text", chunk)] if chunk else []
+    parts: list[tuple[str, str]] = []
+    pos = 0
+    n = len(chunk)
+    while pos < n:
+        match = _BARE_COMPOUND_START_RE.search(chunk, pos)
+        if not match:
+            parts.append(("text", chunk[pos:]))
+            break
+        raw_cmd = match.group("cmd")
+        opener = match.group("opener")
+        opener_idx = match.end() - 1
+        norm_cmd = raw_cmd if raw_cmd.startswith("\\") else f"\\{raw_cmd}"
+
+        if "sqrt" in norm_cmd:
+            grp = (
+                _read_paren_group(chunk, opener_idx)
+                if opener == "("
+                else _read_braced_group(chunk, opener_idx)
+            )
+            if grp is None:
+                parts.append(("text", chunk[pos : match.end()]))
+                pos = match.end()
+                continue
+            inner, end_idx = grp
+            if match.start() > pos:
+                parts.append(("text", chunk[pos : match.start()]))
+            parts.append(("inline_math", f"{norm_cmd}{{{replace_paren_sqrt_to_latex(inner)}}}"))
+            pos = end_idx
+            continue
+
+        # frac / dfrac / tfrac requires two braced groups
+        if opener != "{":
+            parts.append(("text", chunk[pos : match.end()]))
+            pos = match.end()
+            continue
+        num_g = _read_braced_group(chunk, opener_idx)
+        if num_g is None:
+            parts.append(("text", chunk[pos : match.end()]))
+            pos = match.end()
+            continue
+        num, j2 = num_g
+        while j2 < n and chunk[j2].isspace():
+            j2 += 1
+        den_g = _read_braced_group(chunk, j2)
+        if den_g is None:
+            parts.append(("text", chunk[pos : match.end()]))
+            pos = match.end()
+            continue
+        den, end_idx = den_g
+        if match.start() > pos:
+            parts.append(("text", chunk[pos : match.start()]))
+        parts.append(
+            (
+                "inline_math",
+                f"{norm_cmd}{{{replace_paren_sqrt_to_latex(num)}}}{{{replace_paren_sqrt_to_latex(den)}}}",
+            )
+        )
+        pos = end_idx
+    return parts
+
+
+def _split_text_and_math(line: str) -> list[tuple[str, str]]:
+    """Split a single line into ('text', chunk), ('inline_math', tex), ('display_math', tex)."""
+    if not line:
+        return []
+    parts: list[tuple[str, str]] = []
+    last = 0
+    for m in _RICH_MATH_DELIM_RE.finditer(line):
+        if m.start() > last:
+            parts.extend(_split_plain_with_bare_compound_math(line[last : m.start()]))
+        token = m.group(0)
+        if (token.startswith("$$") and token.endswith("$$")) or (
+            token.startswith(r"\[") and token.endswith(r"\]")
+        ):
+            parts.append(("display_math", token[2:-2]))
+        elif token.startswith(r"\(") and token.endswith(r"\)"):
+            parts.append(("inline_math", token[2:-2]))
+        else:
+            parts.append(("inline_math", token[1:-1]))
+        last = m.end()
+    if last < len(line):
+        parts.extend(_split_plain_with_bare_compound_math(line[last:]))
+    return parts
+
+
+def _add_rich_text_fallback_runs(
+    paragraph,
+    text: str | None,
+    *,
+    bold: bool = False,
+    italic: bool = False,
+) -> None:
+    """Append python-docx runs with Unicode math symbols and superscript/subscript."""
+    if not text:
+        return
+    for kind, content in _tokenize_rich_math(text):
+        run = paragraph.add_run(content)
+        if bold:
+            run.bold = True
+        if italic:
+            run.italic = True
+        if kind == "sup":
+            run.font.superscript = True
+        elif kind == "sub":
+            run.font.subscript = True
+
+
 def _add_rich_runs(paragraph, text: str | None, *, bold: bool = False, italic: bool = False) -> None:
-    """Append python-docx runs with superscript/subscript, Unicode math symbols, and line breaks."""
+    """Append python-docx runs, compiling delimited LaTeX to native Word OMML (<m:oMath>)."""
     if not text:
         return
     raw_lines = str(text).split("\n")
     for line_idx, raw_line in enumerate(raw_lines):
         if line_idx > 0:
             paragraph.add_run().add_break()
-        for kind, content in _tokenize_rich_math(raw_line):
-            run = paragraph.add_run(content)
-            if bold:
-                run.bold = True
-            if italic:
-                run.italic = True
-            if kind == "sup":
-                run.font.superscript = True
-            elif kind == "sub":
-                run.font.subscript = True
+        parts = _split_text_and_math(raw_line)
+        non_empty_parts = [(k, v) for k, v in parts if v.strip()]
+        is_standalone_display = (
+            len(non_empty_parts) == 1 and non_empty_parts[0][0] == "display_math"
+        )
+        for kind, content in parts:
+            if kind == "text":
+                _add_rich_text_fallback_runs(paragraph, content, bold=bold, italic=italic)
+                continue
+            omml_el = latex_to_omml_element(
+                content,
+                display=is_standalone_display,
+                bold=bold,
+                italic=italic,
+            )
+            if omml_el is not None:
+                paragraph._p.append(omml_el)
+            else:
+                _add_rich_text_fallback_runs(paragraph, f"${content}$", bold=bold, italic=italic)
 
 
 # ---------------------------------------------------------------------------
@@ -1525,6 +1699,29 @@ def _html_rich(text: str | None) -> str:
     return "".join(parts)
 
 
+def _html_katex_rich(text: str | None) -> str:
+    """Render delimited LaTeX as KaTeX spans with pre-rendered Unicode/sup/sub fallback."""
+    if not text:
+        return ""
+    line_outputs: list[str] = []
+    for raw_line in str(text).split("\n"):
+        pieces: list[str] = []
+        for kind, content in _split_text_and_math(raw_line):
+            if kind == "text":
+                pieces.append(_html_rich(content))
+                continue
+            tex = prepare_latex_for_typeset(content)
+            fallback = _html_rich(f"${content}$")
+            display_flag = "1" if kind == "display_math" else "0"
+            cls = "katex-math katex-display-math" if kind == "display_math" else "katex-math"
+            pieces.append(
+                f'<span class="{cls}" data-tex="{html.escape(tex, quote=True)}" '
+                f'data-display="{display_flag}">{fallback}</span>'
+            )
+        line_outputs.append("".join(pieces))
+    return "<br/>".join(line_outputs)
+
+
 def _resolve_plot_entries(
     plan: LessonPlan,
     *,
@@ -1557,6 +1754,7 @@ def _build_pdf_tier_section(
     page_break: bool,
     for_student: bool,
     source_display: str | None = None,
+    rich_fn: Callable[[str | None], str] = _html_rich,
 ) -> str:
     code, label = TIER_LABELS[tier]
     cls = ' class="pb"' if page_break else ""
@@ -1571,19 +1769,19 @@ def _build_pdf_tier_section(
             '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
         )
     if plan.shared_core_task:
-        parts.append(f'<p><b>Nhiệm vụ trọng tâm chung:</b> {_html_rich(plan.shared_core_task)}</p>')
+        parts.append(f'<p><b>Nhiệm vụ trọng tâm chung:</b> {rich_fn(plan.shared_core_task)}</p>')
 
     for idx, (activity, task) in enumerate(items, start=1):
-        parts.append(f"<h3>Nhiệm vụ {idx}: {_html_rich(activity.title)}</h3>")
+        parts.append(f"<h3>Nhiệm vụ {idx}: {rich_fn(activity.title)}</h3>")
         parts.append(
             f'<p><b>Mức độ nhận thức (Thang đo Bloom):</b> <i>{_html_esc(format_bloom_badge(resolve_tier_bloom(task)))}</i></p>'
         )
         if activity.shared_core and activity.shared_core != plan.shared_core_task:
-            parts.append(f'<p><b>Yêu cầu chung của lớp:</b> {_html_rich(activity.shared_core)}</p>')
-        parts.append(f'<p><b>Đề bài:</b> {_html_rich(task.task)}</p>')
+            parts.append(f'<p><b>Yêu cầu chung của lớp:</b> {rich_fn(activity.shared_core)}</p>')
+        parts.append(f'<p><b>Đề bài:</b> {rich_fn(task.task)}</p>')
         if task.hints:
             parts.append("<p><b>Gợi ý thực hiện:</b></p><ul>")
-            parts.extend(f"<li>{_html_rich(hint)}</li>" for hint in task.hints)
+            parts.extend(f"<li>{rich_fn(hint)}</li>" for hint in task.hints)
             parts.append("</ul>")
         if for_student:
             parts.append("<p><b>Phần trình bày bài làm của học sinh:</b></p>")
@@ -1592,7 +1790,7 @@ def _build_pdf_tier_section(
                 for _ in range(4)
             )
         elif task.expected_product:
-            parts.append(f'<p><b>Sản phẩm dự kiến:</b> {_html_rich(task.expected_product)}</p>')
+            parts.append(f'<p><b>Sản phẩm dự kiến:</b> {rich_fn(task.expected_product)}</p>')
 
     parts.append("</div>")
     return "\n".join(parts)
@@ -1603,6 +1801,7 @@ def _build_pdf_exit_ticket_section(
     *,
     for_student: bool,
     source_display: str | None = None,
+    rich_fn: Callable[[str | None], str] = _html_rich,
 ) -> str:
     if not plan.exit_ticket:
         return ""
@@ -1618,11 +1817,11 @@ def _build_pdf_exit_ticket_section(
         )
     for idx, item in enumerate(plan.exit_ticket, start=1):
         parts.append(
-            f'<p><b>{_html_esc(item.id or f"ET{idx}")} [{_html_esc(format_bloom_badge(item.bloom_level))}]:</b> {_html_rich(item.question)}</p>'
+            f'<p><b>{_html_esc(item.id or f"ET{idx}")} [{_html_esc(format_bloom_badge(item.bloom_level))}]:</b> {rich_fn(item.question)}</p>'
         )
         if item.options:
             parts.append("<ul>")
-            parts.extend(f"<li>{_html_rich(opt)}</li>" for opt in item.options)
+            parts.extend(f"<li>{rich_fn(opt)}</li>" for opt in item.options)
             parts.append("</ul>")
         if for_student:
             parts.append(
@@ -1638,7 +1837,12 @@ def _build_pdf_html(
     include_answers: bool,
     lookup: Mapping[str, TextbookChunk],
     plot_entries: Sequence[tuple[str, bytes]],
+    use_katex: bool = False,
+    katex_dist_dir: Path | None = None,
 ) -> str:
+    katex_mode = bool(use_katex and katex_dist_dir is not None)
+    rich_fn: Callable[[str | None], str] = _html_katex_rich if katex_mode else _html_rich
+
     grouped_tiers = _collect_tiered_tasks(plan)
     has_tiers = _has_structured_tiers(grouped_tiers)
 
@@ -1662,6 +1866,7 @@ def _build_pdf_html(
                         page_break=not first,
                         for_student=True,
                         source_display=source_display,
+                        rich_fn=rich_fn,
                     )
                 )
                 first = False
@@ -1679,7 +1884,7 @@ def _build_pdf_html(
                 body_parts.append(
                     '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
                 )
-                body_parts.append(f"<p>{_html_rich(entry)}</p>")
+                body_parts.append(f"<p>{rich_fn(entry)}</p>")
                 body_parts.append("<p><b>Phần trình bày bài làm của học sinh:</b></p>")
                 body_parts.extend(
                     '<p class="write-line">....................................................................................................................................</p>'
@@ -1692,6 +1897,7 @@ def _build_pdf_html(
                     plan,
                     for_student=True,
                     source_display=source_display,
+                    rich_fn=rich_fn,
                 )
             )
     else:
@@ -1708,16 +1914,16 @@ def _build_pdf_html(
             f'<p class="center muted">{_html_esc(source_display)} &nbsp;|&nbsp; Thời lượng: {plan.profile.duration_min} phút &nbsp;|&nbsp; Phiên bản v{plan.version}</p>'
         )
         body_parts.append(f'<div class="{banner_cls}"><b>TRẠNG THÁI KIỂM CHỨNG: {_html_esc(status_label)}</b><ul>')
-        body_parts.extend(f"<li>{_html_rich(line)}</li>" for line in banner_lines)
+        body_parts.extend(f"<li>{rich_fn(line)}</li>" for line in banner_lines)
         body_parts.append("</ul></div>")
 
         # I. Objectives (MOET Công văn 5512)
         body_parts.append("<h2>I. MỤC TIÊU</h2>")
         body_parts.append("<p><b>1. Về kiến thức:</b></p><ul>")
-        body_parts.extend(f"<li>{_html_rich(obj)}</li>" for obj in plan.objectives)
+        body_parts.extend(f"<li>{rich_fn(obj)}</li>" for obj in plan.objectives)
         body_parts.append("</ul>")
         if plan.shared_core_task:
-            body_parts.append(f'<p><b>Nhiệm vụ trọng tâm chung (Shared Core):</b> {_html_rich(plan.shared_core_task)}</p>')
+            body_parts.append(f'<p><b>Nhiệm vụ trọng tâm chung (Shared Core):</b> {rich_fn(plan.shared_core_task)}</p>')
         body_parts.append("<p><b>2. Về năng lực:</b></p><ul>")
         body_parts.append(
             "<li>Năng lực toán học: tư duy và lập luận toán học, mô hình hóa toán học, giải quyết vấn đề và giao tiếp toán học theo mức phân hóa.</li>"
@@ -1738,7 +1944,7 @@ def _build_pdf_html(
             )
             for row in matrix_rows:
                 body_parts.append(
-                    f"<tr><td>{_html_rich(row['objective'])}</td><td>{_html_esc(row['moet_level'])}</td>"
+                    f"<tr><td>{rich_fn(row['objective'])}</td><td>{_html_esc(row['moet_level'])}</td>"
                     f"<td>{_html_esc(row['bloom_label'])}</td><td>{_html_esc(row['activities_or_tiers'])}</td>"
                     f"<td>{_html_esc(row['assessment_criteria'])}</td></tr>"
                 )
@@ -1775,12 +1981,18 @@ def _build_pdf_html(
         total_minutes = 0
         for act in plan.activities:
             total_minutes += act.minutes
-            time_txt = f"{act.phase}\n{act.title}\n({act.minutes} phút)"
+            if act.title and act.title.strip().lower() != (act.phase or "").strip().lower():
+                time_txt = f"{act.phase}\n{act.title}\n({act.minutes} phút)"
+            else:
+                time_txt = f"{act.phase}\n({act.minutes} phút)"
             gv_txt = act.teacher_action or act.description
+            gv_html = rich_fn(gv_txt)
+            if act.teacher_action and act.description and act.description not in act.teacher_action:
+                gv_html += f"<br/><b>Mô tả chung:</b> {rich_fn(act.description)}"
             hs_txt = act.student_action or "Thực hiện nhiệm vụ học tập theo hướng dẫn của giáo viên."
             sp_txt = act.expected_product or "Hoàn thành phiếu học tập và thống nhất kết quả."
             body_parts.append(
-                f"<tr><td><b>{_html_rich(time_txt)}</b></td><td>{_html_rich(gv_txt)}</td><td>{_html_rich(hs_txt)}</td><td>{_html_rich(sp_txt)}</td></tr>"
+                f"<tr><td><b>{rich_fn(time_txt)}</b></td><td>{gv_html}</td><td>{rich_fn(hs_txt)}</td><td>{rich_fn(sp_txt)}</td></tr>"
             )
         body_parts.append("</tbody></table>")
         body_parts.append(
@@ -1790,7 +2002,7 @@ def _build_pdf_html(
         # IV. Live Pivot rules
         if plan.pivot_rules:
             body_parts.append("<h2>IV. PHƯƠNG ÁN ĐIỀU PHỐI LINH HOẠT (LIVE PIVOT)</h2><ul>")
-            body_parts.extend(f"<li>{_html_rich(rule)}</li>" for rule in plan.pivot_rules)
+            body_parts.extend(f"<li>{rich_fn(rule)}</li>" for rule in plan.pivot_rules)
             body_parts.append("</ul>")
 
         rubric_rows = build_bloom_rubric(plan)
@@ -1811,10 +2023,15 @@ def _build_pdf_html(
         if plot_entries:
             body_parts.append('<div class="pb">')
             body_parts.append("<h2>Hình vẽ / Đồ thị minh họa</h2>")
-            for idx, (caption, _) in enumerate(plot_entries, start=1):
+            for idx, (caption, png_bytes) in enumerate(plot_entries, start=1):
+                if katex_mode:
+                    b64 = base64.b64encode(png_bytes).decode("ascii")
+                    img_tag = f'<img src="data:image/png;base64,{b64}" class="plot-img" />'
+                else:
+                    img_tag = f'<img src="plot_{idx}.png" width="380"/>'
                 body_parts.append(
-                    f'<p class="center"><img src="plot_{idx}.png" width="380"/></p>'
-                    f'<p class="center muted"><i>{_html_rich(caption)}</i></p>'
+                    f'<p class="center">{img_tag}</p>'
+                    f'<p class="center muted"><i>{rich_fn(caption)}</i></p>'
                 )
             body_parts.append("</div>")
 
@@ -1832,6 +2049,7 @@ def _build_pdf_html(
                         page_break=True,
                         for_student=False,
                         source_display=source_display,
+                        rich_fn=rich_fn,
                     )
                 )
         else:
@@ -1844,7 +2062,7 @@ def _build_pdf_html(
                 body_parts.append('<div class="pb">')
                 body_parts.append(f'<h1 class="center">{_html_esc(heading)}</h1>')
                 body_parts.append(f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display)}</p>')
-                body_parts.append(f"<p>{_html_rich(entry)}</p>")
+                body_parts.append(f"<p>{rich_fn(entry)}</p>")
                 body_parts.append("</div>")
 
         if plan.exit_ticket:
@@ -1853,6 +2071,7 @@ def _build_pdf_html(
                     plan,
                     for_student=False,
                     source_display=source_display,
+                    rich_fn=rich_fn,
                 )
             )
 
@@ -1860,7 +2079,7 @@ def _build_pdf_html(
         body_parts.append('<div class="pb">')
         body_parts.append('<h1 class="center">ĐÁP ÁN DÀNH CHO GIÁO VIÊN</h1>')
         if plan.answer and not (has_tiers and _is_meta_placeholder_answer(plan.answer)):
-            body_parts.append(f"<h2>Đáp án trọng tâm chung</h2><p>{_html_rich(plan.answer)}</p>")
+            body_parts.append(f"<h2>Đáp án trọng tâm chung</h2><p>{rich_fn(plan.answer)}</p>")
         if has_tiers:
             for tier in TIER_ORDER:
                 items = grouped_tiers[tier]
@@ -1870,13 +2089,13 @@ def _build_pdf_html(
                 body_parts.append(f"<h2>Đáp án mức {_html_esc(code)} — {_html_esc(label)}</h2>")
                 for idx, (act, task) in enumerate(items, start=1):
                     body_parts.append(
-                        f"<p><b>{idx}. [{_html_rich(act.title)}]</b> {_html_rich(task.answer)}</p>"
+                        f"<p><b>{idx}. [{rich_fn(act.title)}]</b> {rich_fn(task.answer)}</p>"
                     )
         if plan.exit_ticket:
             body_parts.append("<h2>Đáp án Phiếu kiểm tra nhanh (Exit Ticket)</h2>")
             for idx, item in enumerate(plan.exit_ticket, start=1):
                 body_parts.append(
-                    f"<p><b>{_html_esc(item.id or f'ET{idx}')} [{_html_esc(format_bloom_badge(item.bloom_level))}]:</b> {_html_rich(item.answer)}</p>"
+                    f"<p><b>{_html_esc(item.id or f'ET{idx}')} [{_html_esc(format_bloom_badge(item.bloom_level))}]:</b> {rich_fn(item.answer)}</p>"
                 )
 
         source_ids = _collect_source_chunk_ids(plan)
@@ -1893,6 +2112,63 @@ def _build_pdf_html(
                 )
             body_parts.append("</tbody></table>")
         body_parts.append("</div>")
+
+    if katex_mode and katex_dist_dir is not None:
+        katex_url = katex_dist_dir.as_uri()
+        css = """
+@page { size: A4; margin: 14mm 14mm 15mm 14mm; }
+body { font-family: 'Times New Roman', 'DejaVu Serif', Georgia, serif; font-size: 10.5pt; line-height: 1.48; color: #172b23; margin: 0; }
+h1 { font-size: 14.5pt; color: #1b365d; margin: 0 0 6pt 0; break-after: avoid; }
+h2 { font-size: 12pt; color: #1f4e79; margin: 12pt 0 5pt 0; break-after: avoid; }
+h3 { font-size: 10.8pt; color: #2e5b88; margin: 9pt 0 4pt 0; break-after: avoid; }
+p { margin: 0 0 5pt 0; }
+ul { margin: 2pt 0 7pt 16pt; padding: 0; }
+li { margin: 0 0 3pt 0; }
+.center { text-align: center; }
+.muted { color: #526071; font-size: 9.2pt; }
+.student-line { margin: 6pt 0 8pt 0; }
+.write-line { color: #64748b; margin: 3pt 0; overflow: hidden; white-space: nowrap; }
+.pb { break-before: page; page-break-before: always; }
+.banner { padding: 7pt 10pt; margin: 8pt 0; border: 1px solid #cbd5e1; border-left: 3.5pt solid #1f4e79; background: #f8fafc; break-inside: avoid; }
+.banner.warn { border-color: #e6c38d; border-left: 3.5pt solid #d99b26; background: #fffbf2; }
+table { width: 100%; border-collapse: collapse; margin: 6pt 0 10pt 0; font-size: 9.4pt; }
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+th, td { border: 1px solid #cbd5e1; padding: 5pt 6pt; text-align: left; vertical-align: top; word-break: break-word; }
+th { border-bottom: 1.5pt solid #1b365d; background: #eef3f9; color: #1b365d; font-weight: bold; }
+.katex { font-size: 1.04em; }
+.katex-display-math { display: block; text-align: center; margin: 5pt 0; }
+.plot-img { max-width: 380pt; width: auto; height: auto; display: inline-block; }
+"""
+        katex_script = """
+<script>
+window.__katexReady = (function () {
+  if (typeof katex === 'undefined') return true;
+  document.querySelectorAll('.katex-math').forEach(function (el) {
+    var tex = el.getAttribute('data-tex') || '';
+    var displayMode = el.getAttribute('data-display') === '1';
+    try {
+      katex.render(tex, el, {
+        displayMode: displayMode,
+        throwOnError: true,
+        strict: 'ignore',
+        output: 'html'
+      });
+    } catch (_err) {
+      // Keep clean pre-rendered fallback HTML inside el on malformed TeX
+    }
+  });
+  return true;
+})();
+</script>
+"""
+        pdf_title = build_export_filename(plan, "pdf", include_answers=include_answers)
+        return (
+            f"<!doctype html><html><head><meta charset='utf-8'><title>{_html_esc(pdf_title)}</title>"
+            f'<link rel="stylesheet" href="{katex_url}/katex.min.css">'
+            f'<script src="{katex_url}/katex.min.js"></script>'
+            f"<style>{css}</style></head><body>{''.join(body_parts)}{katex_script}</body></html>"
+        )
 
     css = """
 @font-face { font-family: 'VN'; src: url('DejaVuSans.ttf'); font-weight: normal; font-style: normal; }
@@ -1927,7 +2203,7 @@ def export_pdf(
     plot_images: Sequence[Path | str | bytes | tuple[str, Path | str | bytes]] | None = None,
     auto_render_plots: bool = True,
 ) -> bytes:
-    """Export ``LessonPlan`` to a compact A4 PDF (Vietnamese + math + embedded Teacher plots)."""
+    """Export ``LessonPlan`` to a compact A4 PDF (offline KaTeX via Chromium, PyMuPDF fallback)."""
     if not include_answers:
         plan = student_safe_plan(plan)
     lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
@@ -1937,11 +2213,29 @@ def export_pdf(
         plot_images=plot_images,
         auto_render_plots=auto_render_plots,
     )
+
+    if is_chromium_katex_available():
+        katex_dir = find_katex_dist_dir()
+        if katex_dir is not None:
+            katex_html = _build_pdf_html(
+                plan,
+                include_answers=include_answers,
+                lookup=lookup,
+                plot_entries=plot_entries,
+                use_katex=True,
+                katex_dist_dir=katex_dir,
+            )
+            pdf_bytes = render_html_to_pdf_chromium(katex_html)
+            if pdf_bytes and pdf_bytes.startswith(b"%PDF-"):
+                return pdf_bytes
+            logger.warning("Falling back to PyMuPDF Story PDF renderer.")
+
     html_doc = _build_pdf_html(
         plan,
         include_answers=include_answers,
         lookup=lookup,
         plot_entries=plot_entries,
+        use_katex=False,
     )
 
     ttf_dir = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")

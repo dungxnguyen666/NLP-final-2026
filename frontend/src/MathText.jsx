@@ -14,7 +14,7 @@ const MATH_DELIM_RE =
 const INLINE_RICH_RE = new RegExp(
   [
     String.raw`(?<bold>\*\*([^*\n]+?)\*\*)`,
-    String.raw`(?<bare_latex>\\(?:d|t)?frac\{[^{}]+\}\{[^{}]+\}|\\sqrt\{[^{}]+\}|\\mathbb\{[RNZQ]\}|\\(?:overline|bar|text|mathrm)\{(?:[^{}]|\{[^{}]*\})+\}|\\(?:Delta|Omega|forall|exists|infty|pm|neq|leq|geq|le|ge|in|notin|cup|cap|subset|subseteq|supset|setminus|Rightarrow|Leftrightarrow|Leftarrow|rightarrow|iff|implies|neg|lnot|land|lor|cdot|times|div|mid|nmid|approx|equiv|varnothing|emptyset|ldots|dots|to)(?![A-Za-z]))`,
+    String.raw`(?<bare_latex>(?:\\?(?:d|t)?frac\{(?:[^{}]|\{[^{}]*\})+\}\{(?:[^{}]|\{[^{}]*\})+\}|\\?sqrt(?:\[[^\[\]]+\])?\{(?:[^{}]|\{[^{}]*\})+\}|(?<![A-Za-z0-9_])\\?sqrt\((?:[^()]|\([^()]*\))+\)|\\?mathbb\{[RNZQ]\}|\\?(?:overline|bar|binom)\{(?:[^{}]|\{[^{}]*\})+\}|\\(?:text|mathrm)\{(?:[^{}]|\{[^{}]*\})+\}|\\(?:Delta|Omega|forall|exists|infty|pm|neq|leq|geq|le|ge|in|notin|cup|cap|subset|subseteq|supset|setminus|Rightarrow|Leftrightarrow|Leftarrow|rightarrow|iff|implies|neg|lnot|land|lor|cdot|times|div|mid|nmid|approx|equiv|varnothing|emptyset|ldots|dots|to)(?![A-Za-z])))`,
     String.raw`(?<comb>(?<![A-Za-z0-9_])(?:[CAP]_(?:\{[^{}]+\}|[A-Za-z0-9]+)\^(?:\{[^{}]+\}|[A-Za-z0-9]+)|P_(?:\{[^{}]+\}|[0-9]+|n))(?![A-Za-z0-9_]))`,
     String.raw`(?<bar>(?<![A-Za-z0-9_])([A-Za-z])_bar(?![A-Za-z0-9_]))`,
     String.raw`(?<pow>([A-Za-z0-9)])\^(\{[^{}]+\}|[+-]?[0-9]+|[nk])(?![A-Za-z0-9_]))`,
@@ -23,14 +23,81 @@ const INLINE_RICH_RE = new RegExp(
   "g",
 );
 
+const UNICODE_TO_LATEX = [
+  [/·/g, "\\cdot "],
+  [/≤/g, "\\le "],
+  [/≥/g, "\\ge "],
+  [/≠/g, "\\neq "],
+  [/±/g, "\\pm "],
+  [/×/g, "\\times "],
+  [/⇒/g, "\\Rightarrow "],
+  [/⇔/g, "\\Leftrightarrow "],
+  [/→/g, "\\to "],
+  [/∞/g, "\\infty "],
+  [/∅/g, "\\varnothing "],
+  [/∈/g, "\\in "],
+  [/∉/g, "\\notin "],
+  [/∪/g, "\\cup "],
+  [/∩/g, "\\cap "],
+  [/ℝ/g, "\\mathbb{R}"],
+  [/ℕ/g, "\\mathbb{N}"],
+  [/ℤ/g, "\\mathbb{Z}"],
+  [/ℚ/g, "\\mathbb{Q}"],
+  [/²/g, "^{2}"],
+  [/³/g, "^{3}"],
+  [/½/g, "\\frac{1}{2}"],
+  [/¼/g, "\\frac{1}{4}"],
+  [/¾/g, "\\frac{3}{4}"],
+];
+
+function replaceParenSqrtToLatex(expr) {
+  if (!expr || !expr.includes("sqrt")) return expr;
+  const re = /(?<![A-Za-z0-9_])\\?sqrt\s*\(/g;
+  let out = "";
+  let pos = 0;
+  let match;
+  while ((match = re.exec(expr)) !== null) {
+    out += expr.slice(pos, match.index);
+    const openIdx = re.lastIndex - 1;
+    let depth = 0;
+    let closeIdx = -1;
+    for (let i = openIdx; i < expr.length; i++) {
+      if (expr[i] === "(") depth++;
+      else if (expr[i] === ")") {
+        depth--;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx === -1) {
+      out += expr.slice(match.index, re.lastIndex);
+      pos = re.lastIndex;
+      continue;
+    }
+    const inner = replaceParenSqrtToLatex(expr.slice(openIdx + 1, closeIdx));
+    out += `\\sqrt{${inner}}`;
+    pos = closeIdx + 1;
+    re.lastIndex = pos;
+  }
+  out += expr.slice(pos);
+  return out;
+}
+
 function normalizeLatexQuirks(expr) {
-  return expr
-    .trim()
+  let out = replaceParenSqrtToLatex(expr.trim())
+    .replace(
+      /(?<!\\)\b(sqrt(?=\s*[\[{])|(?:d|t)?frac(?=\s*\{)|(?:overline|bar|mathbb|binom|text|mathrm|vec)(?=\s*\{))/g,
+      "\\$1",
+    )
+    .replace(/(?<!\\)\b(left(?=\s*(?:[(\[|]|\\\{))|right(?=\s*(?:[)\]|]|\\\})))/g, "\\$1")
     .replace(/(?<!\\)\bDelta\b/g, "\\Delta")
-    .replace(/(?<!\\)\bOmega\b/g, "\\Omega")
-    .replace(/½/g, "\\frac{1}{2}")
-    .replace(/¼/g, "\\frac{1}{4}")
-    .replace(/¾/g, "\\frac{3}{4}");
+    .replace(/(?<!\\)\bOmega\b/g, "\\Omega");
+  for (const [pattern, replacement] of UNICODE_TO_LATEX) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
 }
 
 function normalizePlainText(text) {

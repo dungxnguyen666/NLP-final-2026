@@ -200,18 +200,24 @@ _SWALLOWED_COMMAND_RE = re.compile(
 )
 # "\Delta", "\overline", "\{"... with one backslash are not JSON escapes at all, so the whole reply would be unreadable.
 _INVALID_ESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\(?![\"\\/bfnrt]|u[0-9a-fA-F]{4})")
-# Models sometimes write "$Ileft(...\right)$": the opening command has lost its backslash.
+# Models sometimes write "$Ileft(...\right)$" or "$sqrt{...}$": the opening command has lost its backslash.
 _MATH_SPAN_RE = re.compile(r"\$[^$\n]{1,400}\$")
 _BARE_DELIMITER_RE = re.compile(r"(?<!\\)(?:left(?=\s*(?:[(\[|]|\\\\\{))|right(?=\s*(?:[)\]|]|\\\\\})))")
+_BARE_MATH_CMD_RE = re.compile(
+    r"(?<!\\)\b(?:sqrt(?=\s*[\[{])|(?:d|t)?frac(?=\s*\{)|(?:overline|bar|mathbb|binom)(?=\s*\{))"
+)
 
 
 def _repair_latex_commands(raw_json: str) -> str:
     """Restore LaTeX backslashes the model dropped or under-escaped inside raw JSON text."""
     text = _SWALLOWED_COMMAND_RE.sub(lambda m: m.group(1) + "\\\\", raw_json)
     text = _INVALID_ESCAPE_RE.sub(lambda m: m.group(1) + "\\\\", text)
-    return _MATH_SPAN_RE.sub(
-        lambda span: _BARE_DELIMITER_RE.sub(lambda m: "\\\\" + m.group(0), span.group(0)), text
-    )
+
+    def _restore_in_math(span: re.Match[str]) -> str:
+        fixed = _BARE_DELIMITER_RE.sub(lambda m: "\\\\" + m.group(0), span.group(0))
+        return _BARE_MATH_CMD_RE.sub(lambda m: "\\\\" + m.group(0), fixed)
+
+    return _MATH_SPAN_RE.sub(_restore_in_math, text)
 
 
 def _extract_json_text(content: str | None) -> str:

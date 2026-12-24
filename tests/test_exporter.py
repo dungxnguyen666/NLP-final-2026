@@ -36,17 +36,30 @@ def _load_v4_plan() -> LessonPlan:
     )
 
 
+_W_T_TAG = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"
+_M_T_TAG = "{http://schemas.openxmlformats.org/officeDocument/2006/math}t"
+
+
+def _paragraph_visible_text(paragraph) -> str:
+    """Extract visible text from both Word runs (<w:t>) and OMML equations (<m:t>)."""
+    return "".join(
+        el.text or ""
+        for el in paragraph._p.iter()
+        if el.tag in (_W_T_TAG, _M_T_TAG)
+    )
+
+
 def _extract_docx_all_text(raw_docx: bytes) -> tuple[Document, str, str]:
     """Open DOCX bytes and return (Document, visible_text, raw_document_xml)."""
     assert raw_docx.startswith(b"PK\x03\x04"), "DOCX output must be a valid OOXML ZIP archive."
     with zipfile.ZipFile(io.BytesIO(raw_docx), "r") as zf:
         raw_xml = zf.read("word/document.xml").decode("utf-8")
     doc = Document(io.BytesIO(raw_docx))
-    parts: list[str] = [p.text for p in doc.paragraphs]
+    parts: list[str] = [_paragraph_visible_text(p) for p in doc.paragraphs]
     for table in doc.tables:
         for row in table.rows:
             for cell in row.cells:
-                parts.append(cell.text)
+                parts.append("\n".join(_paragraph_visible_text(p) for p in cell.paragraphs))
     return doc, "\n".join(parts), raw_xml
 
 
@@ -579,7 +592,7 @@ def test_week4_smoke_all_22_lessons_export_md_docx_pdf_teacher_and_student():
                     assert isinstance(student_out, bytes) and student_out.startswith(b"%PDF-")
                     t_pdf = pymupdf.open(stream=teacher_out, filetype="pdf")
                     try:
-                        t_raw = "\n".join(page.get_text() for page in t_pdf)
+                        t_raw = "\n".join(page.get_text("text", sort=True) for page in t_pdf)
                     finally:
                         t_pdf.close()
                     s_pdf = pymupdf.open(stream=student_out, filetype="pdf")
@@ -587,7 +600,7 @@ def test_week4_smoke_all_22_lessons_export_md_docx_pdf_teacher_and_student():
                         assert sum(len(page.get_images()) for page in s_pdf) == 0, (
                             f"Image leaked in student PDF for {lesson_id}"
                         )
-                        s_raw = "\n".join(page.get_text() for page in s_pdf)
+                        s_raw = "\n".join(page.get_text("text", sort=True) for page in s_pdf)
                     finally:
                         s_pdf.close()
                     t_norm = " ".join(t_raw.split())
@@ -600,9 +613,27 @@ def test_week4_smoke_all_22_lessons_export_md_docx_pdf_teacher_and_student():
                         if fmt == "md"
                         else " ".join("".join(v for _, v in exporter._tokenize_rich_math(norm_answer)).split())
                     )
-                    assert expected_ans in t_norm, f"Missing answer in teacher {fmt} for {lesson_id}"
+                    if fmt in ("docx", "pdf"):
+                        # OMML <m:rad> and KaTeX SVG radicals omit literal "√"/outer parens and may insert U+200B.
+                        def _cmp_key(s: str) -> str:
+                            return (
+                                s.replace("\u200b", "")
+                                .replace("√", "")
+                                .replace("(", "")
+                                .replace(")", "")
+                                .replace(" ", "")
+                            )
+
+                        assert _cmp_key(expected_ans) in _cmp_key(t_norm), (
+                            f"Missing answer in teacher {fmt} for {lesson_id}"
+                        )
+                        assert _cmp_key(expected_ans) not in _cmp_key(s_norm), (
+                            f"Formatted answer leaked in student {fmt} for {lesson_id}"
+                        )
+                    else:
+                        assert expected_ans in t_norm, f"Missing answer in teacher {fmt} for {lesson_id}"
+                        assert expected_ans not in s_norm, f"Formatted answer leaked in student {fmt} for {lesson_id}"
                     assert is_hidden(norm_answer, s_norm), f"Answer leaked in student {fmt} for {lesson_id}"
-                    assert expected_ans not in s_norm, f"Formatted answer leaked in student {fmt} for {lesson_id}"
                 for cid, page in expected_pages.items():
                     assert cid in t_norm and f"Trang {page}" in t_norm, (
                         f"Citation mismatch ({cid} Trang {page}) in teacher {fmt} for {lesson_id}"
@@ -711,10 +742,12 @@ def test_docx_and_pdf_format_latex_math_cleanly_while_markdown_preserves_raw_lat
     assert r"$C_5^3 = \frac{5!}{3!2!} = 10$" in md_out
     assert r"\(A_n^k = \frac{n!}{(n-k)!}\)" in md_out
 
-    # 2. DOCX renders real superscript/subscript runs & Unicode math symbols
+    # 2. DOCX renders native Word OMML equations + superscript/subscript for bare math
     docx_bytes = exporter.export_plan(math_plan, fmt="docx", include_answers=True)
     assert isinstance(docx_bytes, bytes)
     _, docx_text, docx_xml = _extract_docx_all_text(docx_bytes)
+    assert "<m:oMath" in docx_xml
+    assert "<m:f>" in docx_xml
     assert 'w:vertAlign w:val="superscript"' in docx_xml
     assert 'w:vertAlign w:val="subscript"' in docx_xml
     for bad in (r"\frac", r"\ge", r"\forall", r"\mathbb", "$"):
@@ -723,18 +756,25 @@ def test_docx_and_pdf_format_latex_math_cleanly_while_markdown_preserves_raw_lat
         assert sym in docx_text
     assert shown("x^2 - 4x + 3 <= 0") in docx_text
 
-    # 3. PDF renders clean Unicode math symbols & preserves plain ASCII inequalities
+    # 3. PDF renders real KaTeX math fonts (or clean Unicode fallback) & preserves ASCII inequalities
     pdf_bytes = exporter.export_plan(math_plan, fmt="pdf", include_answers=True)
     assert isinstance(pdf_bytes, bytes)
     pdf_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
         pdf_text = "\n".join(page.get_text() for page in pdf_doc)
+        has_katex_fonts = any(
+            "KaTeX" in f[3] for page in pdf_doc for f in page.get_fonts()
+        )
     finally:
         pdf_doc.close()
     for bad in (r"\frac", r"\ge", r"\forall", r"\mathbb", "$"):
         assert bad not in pdf_text
-    for sym in ("≥", "Δ", "∀", "∈", "ℝ"):
+    for sym in ("≥", "Δ", "∀", "∈"):
         assert sym in pdf_text
+    if has_katex_fonts:
+        assert "R" in pdf_text
+    else:
+        assert "ℝ" in pdf_text
     assert shown("x^2 - 4x + 3 <= 0") in pdf_text
 
 
@@ -799,3 +839,185 @@ def test_unwrapped_math_is_typeset_instead_of_showing_latex_code():
     text = "".join(content for _, content in segments)
     assert "∃ x ∈ ℤ, ¬(x" in text and "\\" not in text and "^" not in text
     assert [content for kind, content in segments if kind == "sup"] == ["2", "10", "n"]
+
+
+def test_dropped_backslash_latex_commands_render_cleanly_in_exports():
+    raw = r"Giải $sqrt{2x^2-5x-9}=x-1$ và $sqrt[3]{8}=2$, $frac{1}{2}$."
+    segments = exporter._tokenize_rich_math(raw)
+    text = "".join(content for _, content in segments)
+    assert "√(2x" in text
+    assert "∛8=2" in text
+    assert "1/2" in text
+    assert "sqrt" not in text
+    assert "frac" not in text
+    assert "$" not in text
+
+
+def test_docx_omml_renders_fractions_radicals_display_math_and_falls_back_safely():
+    base = _load_v4_plan()
+    practice = next(act for act in base.activities if act.id == "practice")
+    secret_latex_ans = "SECRETOMML42"
+    math_plan = base.model_copy(
+        update={
+            "shared_core_task": (
+                r"Tính $\frac{1}{2} + \dfrac{3}{4}$, $C_5^3$, "
+                r"$\sqrt{2x^2-5x-9} = x-1$, $\sqrt[3]{8}=2$, "
+                r"$\begin{cases} x+y \le 4 \\ x \ge 0 \end{cases}$, "
+                r"$sqrt{x+1}$ và $frac{1}{2}$."
+                "\n"
+                r"$$\Delta = b^2 - 4ac$$"
+                "\n"
+                r"Biểu thức lỗi: $\frac{1$."
+            ),
+            "answer": f"Kết quả: ${secret_latex_ans}$ và $\\frac{{1}}{{2}}$.",
+            "activities": [
+                act.model_copy(
+                    update={
+                        "tiers": [
+                            t.model_copy(update={"answer": f"${secret_latex_ans}T{idx}$"})
+                            for idx, t in enumerate(act.tiers)
+                        ]
+                    }
+                )
+                if act.id == "practice"
+                else act
+                for act in base.activities
+            ],
+        }
+    )
+
+    teacher_docx = exporter.export_plan(math_plan, fmt="docx", include_answers=True)
+    assert isinstance(teacher_docx, bytes)
+    _, t_text, t_xml = _extract_docx_all_text(teacher_docx)
+    assert "<m:oMath" in t_xml
+    assert "<m:oMathPara" in t_xml
+    assert "<m:f>" in t_xml
+    assert "<m:rad>" in t_xml
+    assert "Δ" in t_text
+    assert secret_latex_ans in t_text
+
+    # Student DOCX MUST NOT leak answers inside <w:t> OR <m:t> OMML nodes
+    student_docx = exporter.export_plan(math_plan, fmt="docx", include_answers=False)
+    assert isinstance(student_docx, bytes)
+    _, s_text, s_xml = _extract_docx_all_text(student_docx)
+    assert "<m:oMath" in s_xml
+    assert secret_latex_ans not in s_text
+    assert secret_latex_ans not in s_xml
+    assert is_hidden(f"${secret_latex_ans}$", s_text, s_xml)
+
+
+def test_pdf_katex_rendering_and_pymupdf_fallback(monkeypatch):
+    from backend import pdf_renderer
+
+    base = _load_v4_plan()
+    math_plan = base.model_copy(
+        update={
+            "shared_core_task": (
+                r"Tính $C_5^3 = \frac{5!}{3!2!} = 10$, "
+                r"$\sqrt{2x^2 - 5x - 9} = x - 1$, "
+                r"$\Delta = b^2 - 4ac \ge 0$, $\forall x \in \mathbb{R}$."
+            ),
+            "answer": r"SECRET_KATEX_ANS: $\frac{5!}{3!2!} = 10$, $\Delta \ge 0$.",
+        }
+    )
+
+    # 1. Offline KaTeX via headless Chromium (when available on this machine)
+    if pdf_renderer.is_chromium_katex_available():
+        teacher_pdf = exporter.export_pdf(math_plan, include_answers=True)
+        assert teacher_pdf.startswith(b"%PDF-")
+        t_doc = pymupdf.open(stream=teacher_pdf, filetype="pdf")
+        try:
+            assert sum(len(page.get_images()) for page in t_doc) == 2
+            t_fonts = [f[3] for page in t_doc for f in page.get_fonts()]
+            assert any("KaTeX" in name for name in t_fonts), f"Expected KaTeX font, got {t_fonts}"
+            t_text = "\n".join(page.get_text() for page in t_doc)
+        finally:
+            t_doc.close()
+        for bad in (r"\frac", r"\sqrt", r"\ge", r"\forall", r"\mathbb", "$"):
+            assert bad not in t_text
+        assert "SECRET_KATEX_ANS" in t_text
+
+        student_pdf = exporter.export_pdf(math_plan, include_answers=False)
+        assert student_pdf.startswith(b"%PDF-")
+        s_doc = pymupdf.open(stream=student_pdf, filetype="pdf")
+        try:
+            assert sum(len(page.get_images()) for page in s_doc) == 0
+            s_text = "\n".join(page.get_text() for page in s_doc)
+        finally:
+            s_doc.close()
+        assert "SECRET_KATEX_ANS" not in s_text
+
+    # 2. Automatic fallback to PyMuPDF Story when no Chromium binary is available
+    monkeypatch.setattr(pdf_renderer, "find_chromium_executable", lambda: None)
+    fb_teacher = exporter.export_pdf(math_plan, include_answers=True)
+    assert fb_teacher.startswith(b"%PDF-")
+    fb_t_doc = pymupdf.open(stream=fb_teacher, filetype="pdf")
+    try:
+        assert sum(len(page.get_images()) for page in fb_t_doc) == 2
+        fb_t_text = "\n".join(page.get_text() for page in fb_t_doc)
+    finally:
+        fb_t_doc.close()
+    for sym in ("≥", "Δ", "∀", "∈", "ℝ"):
+        assert sym in fb_t_text
+    assert "SECRET_KATEX_ANS" in fb_t_text
+
+    fb_student = exporter.export_pdf(math_plan, include_answers=False)
+    assert fb_student.startswith(b"%PDF-")
+    fb_s_doc = pymupdf.open(stream=fb_student, filetype="pdf")
+    try:
+        assert sum(len(page.get_images()) for page in fb_s_doc) == 0
+        fb_s_text = "\n".join(page.get_text() for page in fb_s_doc)
+    finally:
+        fb_s_doc.close()
+    assert "SECRET_KATEX_ANS" not in fb_s_text
+
+
+def test_bare_paren_sqrt_compiles_to_omml_and_katex_without_raw_sqrt(monkeypatch):
+    from backend import pdf_renderer
+
+    base = _load_v4_plan()
+    b18_plan = base.model_copy(
+        update={
+            "lesson_id": "B18",
+            "version": 3,
+            "title": "Phương trình quy về phương trình bậc hai",
+            "objectives": [
+                "Giải được phương trình chứa căn thức dạng sqrt(ax^2 + bx + c) = sqrt(dx^2 + ex + f) và sqrt(ax^2 + bx + c) = dx + e.",
+                "Kiểm tra điều kiện với dạng sqrt(f(x)) = g(x).",
+            ],
+        }
+    )
+
+    # 1. DOCX compiles bare sqrt(...) into native Word OMML <m:rad>
+    docx_bytes = exporter.export_docx(b18_plan, include_answers=True)
+    _, docx_text, docx_xml = _extract_docx_all_text(docx_bytes)
+    assert "<m:rad>" in docx_xml
+    assert "sqrt" not in docx_text.lower()
+
+    # 2. KaTeX PDF HTML contains proper filename <title> and compiled PDF has 0 literal "sqrt"
+    if pdf_renderer.is_chromium_katex_available():
+        katex_dir = pdf_renderer.find_katex_dist_dir()
+        katex_html = exporter._build_pdf_html(
+            b18_plan,
+            include_answers=True,
+            lookup=exporter.load_chunk_lookup(),
+            plot_entries=[],
+            use_katex=True,
+            katex_dist_dir=katex_dir,
+        )
+        assert "<title>Toan10_T2_B18_Giao_an_v3.pdf</title>" in katex_html
+
+        pdf_bytes = exporter.export_pdf(b18_plan, include_answers=True)
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as pdf_doc:
+            pdf_fonts = [f[3] for page in pdf_doc for f in page.get_fonts()]
+            pdf_text = "\n".join(page.get_text() for page in pdf_doc)
+        assert any("KaTeX" in name for name in pdf_fonts)
+        assert "sqrt" not in pdf_text.lower()
+
+    # 3. PyMuPDF fallback converts bare sqrt(...) to √(...) with 0 literal "sqrt"
+    monkeypatch.setattr(pdf_renderer, "find_chromium_executable", lambda: None)
+    fb_pdf = exporter.export_pdf(b18_plan, include_answers=True)
+    with pymupdf.open(stream=fb_pdf, filetype="pdf") as fb_doc:
+        fb_text = "\n".join(page.get_text() for page in fb_doc)
+    assert "sqrt" not in fb_text.lower()
+    assert "√(" in fb_text
