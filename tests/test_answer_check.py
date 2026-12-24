@@ -13,6 +13,7 @@ from backend.llm_client import LLMError
 from backend.patching import merge_allowed_fields
 from backend.schemas import (
     ActivityPatch,
+    AnswerComparison,
     BloomAssessmentItem,
     CurriculumSpec,
     IndependentSolutions,
@@ -112,13 +113,17 @@ def test_option_letter_is_read_from_the_answer(answer, choice):
 
 def test_solver_never_sees_the_stored_answers(plan):
     _, llm = _run_critic(plan, _solutions(plan), _review(plan))
-    solving, reviewing = llm.calls
-    assert solving.operation == "answer_check" and reviewing.operation == "lesson_review"
+    solving, comparing, reviewing = llm.calls
+    assert [call.operation for call in llm.calls] == ["answer_check", "answer_compare", "lesson_review"]
     sent = json.loads(solving.user_prompt)["questions"]
     assert [question["id"] for question in sent] == [question.id for question in plan_questions(plan)]
     assert all(set(question) <= {"id", "question", "options"} for question in sent)
     assert "10 \\cdot 27" not in solving.user_prompt
-    assert len(json.loads(reviewing.user_prompt)["independent_solutions"]) == len(sent)
+    # Option letters are compared in code, so only the open answers go to the comparison.
+    compared = json.loads(comparing.user_prompt)["questions"]
+    assert [question["id"] for question in compared] == [q.id for q in plan_questions(plan) if not q.options]
+    assert all(question["answer"] and question["other_solution"] for question in compared)
+    assert len(json.loads(reviewing.user_prompt)["answer_checks"]) == len(sent)
 
 
 def test_a_different_option_blocks_the_plan_even_when_the_reviewer_agrees(plan):
@@ -135,7 +140,24 @@ def test_a_different_option_blocks_the_plan_even_when_the_reviewer_agrees(plan):
     assert [item.code for item in merged.issues] == ["ANSWER_INCORRECT"]
 
     no_option, _ = _run_critic(plan, _solutions(plan, ET1={"choice": "NONE"}), _review(plan))
-    assert [item.field_path for item in no_option.issues] == ["exit_ticket[0].answer"]
+    assert [item.field_path for item in no_option.issues] == ["exit_ticket[0].options"]
+
+
+def test_reviewer_advice_that_contradicts_the_recomputed_exit_answer_is_dropped(plan):
+    """Seen in a live run on B25: the reviewer advised another wrong option and the repair followed it."""
+    def finding(**updates):
+        return Issue(**{
+            "severity": "major", "code": "EXIT_TICKET_ANSWER_INCONSISTENT", "field_path": "answer",
+            "evidence": "Đáp án là 6.", "suggestion": "Chọn A.", **updates,
+        })
+
+    unrelated = finding(code="SUMMARY_IS_META", evidence="Chỉ ghi xem ở trên.")
+    in_activity = finding(activity_id="practice", field_path="activities[2].tiers[0].hints")
+    review = _review(plan, issues=[finding(), unrelated, in_activity])
+    wrong, _ = _run_critic(plan, _solutions(plan, ET1={"choice": "NONE", "result": "54"}), review)
+    assert [issue.code for issue in wrong.issues] == [unrelated.code, in_activity.code, "ANSWER_INCORRECT"]
+    right, _ = _run_critic(plan, _solutions(plan), review)
+    assert len(right.issues) == 3
 
 
 def test_a_review_that_is_too_large_is_retried_with_shorter_excerpts(plan):
@@ -161,10 +183,11 @@ def test_reviewer_findings_copied_from_the_validators_are_dropped(plan):
     assert result.issues == [] and result.blocking_count == 1 and not result.passed
 
 
-def test_reviewer_decides_on_open_answers(plan):
+def test_comparison_decides_on_open_answers_whatever_the_reviewer_says(plan):
+    """Seen in a live run on B17: the reviewer of the whole plan confirmed a wrong sign table."""
     checks = confirmed_answers(plan)
     checks[0] = checks[0].model_copy(update={"correct": False, "result": "Đỉnh $I(2; -1)$", "id": checks[0].id.upper()})
-    result, _ = _run_critic(plan, _solutions(plan), _review(plan, answer_checks=checks))
+    result, _ = _run_critic(plan, _solutions(plan), AnswerComparison(answer_checks=checks), _review(plan))
     issue, = result.issues
     assert issue.activity_id == "practice" and issue.field_path == "activities[2].tiers[0].answer"
     assert "Đỉnh $I(2; -1)$" in issue.evidence
@@ -180,6 +203,11 @@ def test_answers_stay_unchecked_when_the_solver_fails_or_skips_them(plan, monkey
         patched.setattr(critic, "solve_questions", unavailable)
         failed, _ = _run_critic(plan, _review(plan))
     assert failed.passed and unchecked_questions(plan, failed) == every_id
+
+    with monkeypatch.context() as patched:
+        patched.setattr(critic, "compare_answers", unavailable)
+        failed, _ = _run_critic(plan, _solutions(plan), _review(plan))
+    assert failed.passed and unchecked_questions(plan, failed) == [q.id for q in plan_questions(plan) if not q.options]
 
     skipped = IndependentSolutions(solutions=_solutions(plan, ET1={"choice": ""}).solutions[:-1])
     partial, _ = _run_critic(plan, skipped, _review(plan))
@@ -222,8 +250,22 @@ def test_incomplete_options_are_refused_and_asked_for_again(plan):
     llm = MockLLMClient([broken, fixed])
     patch = patch_lesson_plan(plan, _review(plan), [_exit_issue()], llm=llm)
     assert patch.exit_ticket[0].answer == "C. 3" and len(llm.calls) == 2
-    with pytest.raises(ValueError, match="every option"):
+    with pytest.raises(ValueError, match="đủ mọi phương án"):
         patch_lesson_plan(plan, _review(plan), [_exit_issue()], llm=MockLLMClient([broken, broken]))
+
+
+def test_question_without_a_right_option_cannot_be_fixed_by_another_letter(plan):
+    """Seen in a live run on B17: the repair only moved the answer from one wrong option to another."""
+    issue = _exit_issue("exit_ticket[1].options")
+    letter_only = {"exit_ticket": [{"id": "ET2", "answer": "D. 15"}]}
+    fixed = {"exit_ticket": [{"id": "ET2", "options": ["A. 90", "B. 271", "C. 30", "D. 270"], "answer": "D. 270"}]}
+    llm = MockLLMClient([letter_only, fixed])
+    patch = patch_lesson_plan(plan, _review(plan), [issue], llm=llm)
+    assert patch.exit_ticket[0].options[3] == "D. 270"
+    told = json.loads(llm.calls[1].user_prompt)["fix_previous_errors"]
+    assert "ET2" in told and "options mới" in told
+    with pytest.raises(ValueError, match="không có phương án nào đúng"):
+        patch_lesson_plan(plan, _review(plan), [issue], llm=MockLLMClient([letter_only, letter_only]))
 
 
 def test_a_concrete_fix_wins_over_a_replan_request(plan):

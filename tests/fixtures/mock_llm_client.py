@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from backend.answer_check import plan_questions, stated_choice
 from backend.schemas import (
     ActivityPatch,
+    AnswerComparison,
     AnswerVerdict,
     ChatAnswer,
     ChatCitation,
@@ -106,6 +107,12 @@ class MockLLMClient:
             questions = json.loads(user_prompt)["questions"]
             return schema.model_validate({
                 "solutions": [{"id": question["id"], "result": "Lời giải mẫu."} for question in questions],
+            })
+
+        if schema is AnswerComparison and not (self._queue and isinstance(self._queue[0], AnswerComparison)):
+            questions = json.loads(user_prompt)["questions"]
+            return schema.model_validate({
+                "answer_checks": [{"id": question["id"], "result": "Khớp.", "correct": True} for question in questions],
             })
 
         if self._queue:

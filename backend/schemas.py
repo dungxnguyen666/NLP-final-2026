@@ -607,6 +607,10 @@ class AnswerVerdict(BaseModel):
     correct: bool
 
 
+class AnswerComparison(BaseModel):
+    answer_checks: list[AnswerVerdict] = Field(default_factory=list)
+
+
 class ReviewResult(BaseModel):
     answer_checks: list[AnswerVerdict] = Field(default_factory=list)
     passed: bool

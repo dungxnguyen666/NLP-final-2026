@@ -245,7 +245,10 @@ def _merge_tiers(
 
 
 def _merge_exit_items(
-    plan: LessonPlan, changes: Sequence[ExitTicketPatchReply], exit_ids: Collection[str],
+    plan: LessonPlan,
+    changes: Sequence[ExitTicketPatchReply],
+    exit_ids: Collection[str],
+    without_right_option: Collection[str],
 ) -> list[BloomAssessmentItem]:
     """Return the complete new version of every flagged exit-ticket question that really changed."""
     if len({change.id for change in changes}) != len(changes):
@@ -255,11 +258,21 @@ def _merge_exit_items(
         change.options is not None and change.id in current and len(change.options) != len(current[change.id].options)
         for change in changes
     ):
-        raise ValueError("Patch must send every option of an exit-ticket question.")
+        raise ValueError("Phải gửi đủ mọi phương án khi sửa options của câu exit_ticket.")
     merged = [
         current[change.id].model_copy(update=change.model_dump(exclude={"id"}, exclude_none=True))
         for change in changes if change.id in current
     ]
+    letter_only = [
+        item.id for item in merged
+        if item.id in without_right_option
+        and (item.question, item.options) == (current[item.id].question, current[item.id].options)
+    ]
+    if letter_only:
+        raise ValueError(
+            f"Câu {', '.join(letter_only)} không có phương án nào đúng nên chỉ đổi answer là chưa đủ. "
+            "Phải gửi options mới (đủ mọi phương án, đúng một phương án bằng kết quả giải lại) hoặc question mới."
+        )
     return [item for item in merged if item != current[item.id]]
 
 
@@ -268,6 +281,7 @@ def _complete_patch(
     reply: PlanPatchReply,
     allowed_fields: dict[str, set[tuple[str, ...]]],
     exit_ids: Collection[str],
+    without_right_option: Collection[str],
     allow_answer_summary: bool,
 ) -> PlanPatch:
     """Turn a reply that lists only the changes into a patch with complete tiers."""
@@ -287,7 +301,7 @@ def _complete_patch(
     summary = (reply.answer or "").strip()
     return PlanPatch(
         patches=[change for change in completed if change is not None],
-        exit_ticket=_merge_exit_items(plan, reply.exit_ticket or [], exit_ids) or None,
+        exit_ticket=_merge_exit_items(plan, reply.exit_ticket or [], exit_ids, without_right_option) or None,
         answer=summary if summary and summary != plan.answer and allow_answer_summary else None,
         pivot_rules=reply.pivot_rules or None,
         requires_replan=reply.requires_replan,
@@ -563,11 +577,14 @@ def patch_lesson_plan(
     allow_pivot_rules = False
     allow_answer_summary = False
     exit_ids: set[str] = set()
+    without_right_option: set[str] = set()
     for issue in target_issues:
         raw_path = (issue.field_path or "").strip()
         flagged_exit_ids = _flagged_exit_ids(plan, raw_path)
         if flagged_exit_ids is not None:
             exit_ids.update(flagged_exit_ids)
+            if issue.code == "ANSWER_INCORRECT" and raw_path.endswith(".options"):
+                without_right_option.update(flagged_exit_ids)
             continue
         if raw_path == "answer" and issue.activity_id is None:
             allow_answer_summary = True
@@ -630,7 +647,9 @@ def patch_lesson_plan(
             schema=PlanPatchReply,
             operation="lesson_patch",
         )
-        patch = _complete_patch(plan, reply, allowed_fields, exit_ids, allow_answer_summary)
+        patch = _complete_patch(
+            plan, reply, allowed_fields, exit_ids, without_right_option, allow_answer_summary,
+        )
         if patch.requires_replan and not _has_changes(patch):
             return patch
         # A concrete fix is worth more than discarding the whole lesson, so it wins over a replan request.
@@ -643,11 +662,8 @@ def patch_lesson_plan(
         if patch.requires_replan or _has_changes(patch):
             return patch
         problem = "Bản sửa trước không thay đổi gì so với giáo án hiện tại, nên lỗi vẫn còn."
-    except ValueError:
-        problem = (
-            "Bản sửa trước bị từ chối vì sửa ngoài allowed_activity_fields, lặp tầng/hoạt động/câu hỏi, "
-            "hoặc gửi options không đủ phương án. Chỉ gửi đúng các trường được phép."
-        )
+    except ValueError as error:
+        problem = f"Bản sửa trước bị từ chối: {str(error)[:400]} Chỉ gửi đúng các trường được phép."
     logger.info("Lesson patch was refused or empty; asking once more")
     patch_payload["fix_previous_errors"] = problem
     return request_patch()

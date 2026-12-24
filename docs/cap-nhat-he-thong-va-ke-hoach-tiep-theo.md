@@ -1,6 +1,6 @@
 # Cập nhật hệ thống và kế hoạch tiếp theo
 
-> Ngày 24/12/2026 · Người tổng hợp: TV4 · Phiên bản prompt: `v9`
+> Ngày 24/12/2026 · Người tổng hợp: TV4 · Phiên bản prompt: `v10`
 >
 > Dành cho cả nhóm và người chạy hộ phần đo cuối. Người chạy hộ chỉ cần đọc [mục 5](#5-hướng-dẫn-chạy-phần-đo-cuối).
 
@@ -17,9 +17,9 @@
 
 | Thay đổi | File chính |
 |---|---|
-| Một lượt AI giải lại cả ba tầng và Exit Ticket mà không thấy đáp án. Đáp án khác nhau là lỗi chặn. | `backend/answer_check.py`, `backend/agents/critic.py` |
+| Một lượt AI giải lại cả ba tầng và Exit Ticket mà không thấy đáp án, và kiểm cả đề có mâu thuẫn không. Lượt AI thứ hai chỉ đối chiếu lời giải đó với đáp án của bài tự luận; câu trắc nghiệm thì so chữ cái bằng mã. Đáp án sai là lỗi chặn. | `backend/answer_check.py`, `backend/agents/critic.py` |
 | Tính lại các đẳng thức số viết trong đáp án, không dùng AI (ví dụ bắt được `73/10 = 7.4`). | `backend/arithmetic_check.py`, `backend/validators.py` |
-| Sửa riêng từng câu Exit Ticket và từng tầng, không phải soạn lại cả bài. | `backend/agents/designer.py`, `backend/patching.py`, `backend/schemas.py` |
+| Sửa riêng từng câu Exit Ticket và từng tầng, không phải soạn lại cả bài. Câu không có phương án đúng thì phải sửa phương án hoặc đề, không được chỉ đổi chữ cái. | `backend/agents/designer.py`, `backend/patching.py`, `backend/schemas.py` |
 | Nhãn `VERIFIED` cần: không còn lỗi chặn, mọi đáp án đã được giải lại và khớp, SymPy xác minh ít nhất một câu. | `backend/quality_gate.py`, `backend/graph.py` |
 | SymPy hiểu biểu thức có `C(n,k)`, `A(n,k)`, `n!`, chấp nhận số làm tròn đúng, không báo sai oan với khoảng/đoạn. | `backend/math_verifier.py` |
 | Gọi AI ổn định hơn: tự sửa JSON bị hỏng do lệnh LaTeX, hỗ trợ thêm Cerebras. | `backend/llm_client.py` |
@@ -44,6 +44,7 @@
 - Giám khảo AI (`judge-v2`) phải tự giải từng câu trước khi cho điểm.
 - Hết hạn mức API thì dừng, giữ các giáo án đã xong và chạy tiếp được bằng `--resume`.
 - Thêm chế độ `--mode heldout` cho phần đo cuối. File `manifest.json` ghi thêm model embedding đã dùng.
+- Thêm `--lessons` để chia phần đo cho nhiều người. Mã nhận dạng dữ liệu không còn phụ thuộc kiểu xuống dòng, nên kết quả từ hai máy gộp được với nhau.
 - Thêm 4 câu hỏi ngoài phạm vi, tổng cộng 42 câu Q&A.
 
 ## 3. Thay đổi so với kế hoạch gốc
@@ -78,20 +79,25 @@ Hồ sơ A, 8 bài, mỗi phương pháp 8 giáo án, giám khảo `gpt-4.1-mini
 
 B5 đứng cuối trong lần đo này. Với 8 bài mỗi phương pháp, chênh lệch giữa B5 và B4 chưa có ý nghĩa thống kê (p ≈ 0,09). **Không dùng bảng này làm kết quả cuối**; nó là lý do của các cải tiến ở mục 2.
 
-### Kiểm tra bản `v9`
+### Kiểm tra bản `v10`
 
-- Bộ test tự động: 747 đạt, 1 bỏ qua (24/12/2026). Test không gọi AI thật.
-- Chạy với AI thật trên giáo án B13 cũ: hệ thống tìm ra cả 3 đáp án sai và sửa đúng trong một lần.
-- Chưa có điểm giám khảo cho `v9`. Phải chờ phần đo cuối mới biết B5 có tốt hơn các phương pháp khác hay không.
+`v9` là bản đã merge ở PR #20. `v10` sửa các lỗi tìm được khi chạy thử `v9` với AI thật, nên **không dùng `v9` để đo**.
+
+- Bộ test tự động: 752 đạt, 1 bỏ qua (24/12/2026). Test không gọi AI thật.
+- Bước soát đáp án, thử hai lượt trên 24 câu tự luận của 8 giáo án cũ: 48/48 lần kết luận đúng, bắt đủ 6 đáp án sai và không báo oan câu nào. Mốc đúng/sai do TV4 và công cụ AI tự soát, chưa có giáo viên Toán xác nhận.
+- Soạn mới B17: phát hiện tọa độ đỉnh sai, sửa đúng trong một lần, kết quả `VERIFIED`.
+- Soạn mới B25: phát hiện 2 câu Exit Ticket sai (một câu không có phương án đúng), sửa đúng cả hai, kết quả `VERIFIED`. Còn một chỗ mô tả sản phẩm dự kiến không khớp đáp án, được hiện thành cảnh báo cho giáo viên.
+- Các bài trên thuộc bộ phát triển nên không dùng làm điểm cuối.
+- Chưa có điểm giám khảo cho `v10`. Phải chờ phần đo cuối mới biết B5 có tốt hơn các phương pháp khác hay không.
 
 ## 5. Hướng dẫn chạy phần đo cuối
 
-Phần này sinh 40 giáo án (8 bài × 5 phương pháp, hồ sơ A). Cần khoảng 650.000–800.000 token, và khoảng 1–2 giờ nếu hạn mức còn đủ.
+Phần này sinh 40 giáo án (8 bài × 5 phương pháp, hồ sơ A). Cần khoảng 700.000–900.000 token, và khoảng 1–2 giờ nếu hạn mức còn đủ.
 
 ### Cần có
 
 - Python 3.11 trở lên và Git.
-- Khóa Cerebras **của chính người chạy**, còn ít nhất khoảng 800.000 token trong ngày. Gói dùng thử có 1 triệu token mỗi ngày.
+- Khóa Cerebras **của chính người chạy**, còn ít nhất khoảng 900.000 token trong ngày (nếu chia đôi thì khoảng 450.000). Gói dùng thử có 1 triệu token mỗi ngày.
 - Khóa OpenAI cho embedding. Chi phí rất nhỏ nhưng bắt buộc: thiếu khóa này, B2 đến B5 nhận đoạn SGK khác và kết quả không so được.
 
 Mỗi người dùng khóa của mình. Không gửi khóa qua chat, không ghi khóa vào `.env.example` và không commit file `.env`.
@@ -127,12 +133,12 @@ Các dòng khác giữ nguyên. Không cần khóa Groq.
 .\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --mock --output-dir outputs/heldout_mock
 ```
 
-Màn hình phải in ra `"prompt_version": "v4.0-eval-w4-v9"` và `"run_count": 40`.
+Màn hình phải in ra `"prompt_version": "v4.0-eval-w4-v10"` và `"run_count": 40`.
 
 ### Bước 4 — Chạy thật
 
 ```powershell
-.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --resume --output-dir outputs/benchmark_v9_heldout
+.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --resume --output-dir outputs/benchmark_v10_heldout
 ```
 
 - Giữ máy bật và không để máy ngủ. Mỗi giáo án xong được lưu ngay.
@@ -142,16 +148,32 @@ Màn hình phải in ra `"prompt_version": "v4.0-eval-w4-v9"` và `"run_count": 
 
 ### Bước 5 — Gửi kết quả cho TV4
 
-Nén thư mục `outputs/benchmark_v9_heldout` và gửi riêng. Thư mục này không chứa khóa API. Git bỏ qua `outputs/`, nên không cần commit.
+Nén thư mục `outputs/benchmark_v10_heldout` và gửi riêng. Thư mục này không chứa khóa API. Git bỏ qua `outputs/`, nên không cần commit.
 
-Chỉ nên một người chạy phần này. Nếu đã có người chạy, hãy hỏi TV4 trước để không tốn hạn mức hai lần.
+Hỏi TV4 trước khi chạy để hai người không chạy trùng một phần.
+
+### Chia đôi cho hai người chạy (tùy chọn)
+
+Mỗi người làm bước 1–3 trên máy của mình, với khóa của mình và **cùng một phiên bản mã**. Ở bước 4, thay lệnh bằng nửa được giao:
+
+```powershell
+# Nửa 1
+.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --lessons B01 B04 B12 B15 --resume --output-dir outputs/benchmark_v10_nua1
+
+# Nửa 2
+.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --lessons B16 B18 B23 B27 --resume --output-dir outputs/benchmark_v10_nua2
+```
+
+Mỗi bài luôn được chạy đủ cả 5 phương pháp trên cùng một máy, nên việc chia không làm lệch so sánh. Gửi cả thư mục kết quả cho TV4.
+
+TV4 gộp bằng cách nối hai file `runs.jsonl` thành một file trong `outputs/benchmark_v10_heldout`, rồi chạy lại lệnh ở bước 4 một lần. Lệnh này dùng lại 40 giáo án đã có và không gọi AI. Nếu màn hình báo có lượt không dùng lại được, hai máy đã chạy khác phiên bản mã hoặc dữ liệu; hãy dừng lại và kiểm tra.
 
 ### Bước 6 — Chấm điểm (TV4 hoặc TV5)
 
 Cần `JUDGE_LLM_API_KEY` trong `.env`. Lệnh mất khoảng 25 phút và chỉ ghi kết quả khi chấm xong tất cả, nên không tắt máy giữa chừng:
 
 ```powershell
-.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode judge --auto-analyze --export-human-packet --output-dir outputs/benchmark_v9_heldout
+.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode judge --auto-analyze --export-human-packet --output-dir outputs/benchmark_v10_heldout
 ```
 
 Kết quả nằm trong `summary.md`. Gói `human_packet` dành cho giáo viên chấm mù.
@@ -194,5 +216,5 @@ npm.cmd --prefix frontend run build
 ## 8. Giới hạn đã biết
 
 - AI giải lại vẫn có thể sai, nên `VERIFIED` không thay cho giáo viên duyệt.
-- Bước giải lại thêm một lượt gọi AI mỗi lần phản biện, nên tạo giáo án chậm hơn và tốn thêm khoảng 2.000–3.000 token mỗi lần. Gói miễn phí của Groq dễ chạm giới hạn mỗi phút khi demo; nên tạo sẵn một giáo án trước buổi trình bày.
+- Bước giải lại và đối chiếu thêm hai lượt gọi AI mỗi lần phản biện, nên tạo giáo án chậm hơn và tốn thêm khoảng 4.000–4.500 token mỗi lần. Gói miễn phí của Groq dễ chạm giới hạn mỗi phút khi demo; nên tạo sẵn một giáo án trước buổi trình bày.
 - Bộ lọc thông tin cá nhân không bắt được mọi trường hợp, chẳng hạn biệt danh.

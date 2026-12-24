@@ -1346,6 +1346,41 @@ def test_profiles_can_be_run_one_after_the_other(tmp_path: Path):
         run_benchmark_suite(**options, profiles=["C"])
 
 
+def test_dataset_hash_does_not_depend_on_line_endings(tmp_path: Path):
+    import evaluation.run_benchmark as bench
+
+    hashes = []
+    for folder, content in (("lf", b"a\nb\n"), ("crlf", b"a\r\nb\r\n"), ("other", b"a\nc\n")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "data.jsonl").write_bytes(content)
+        hashes.append(bench.compute_dataset_hash(tmp_path / folder / "data.jsonl"))
+    assert hashes[0] == hashes[1] != hashes[2]
+
+
+def test_lessons_split_between_people_can_be_merged(tmp_path: Path):
+    halves = (["B01", "B04", "B12", "B15"], ["B16", "B18", "B23", "B27"])
+    parts = []
+    for number, lessons in enumerate(halves):
+        run_benchmark_suite(
+            mode="heldout", output_dir=tmp_path / str(number), mock=True, profiles=["A"], lessons=lessons,
+        )
+        parts.append((tmp_path / str(number) / "runs.jsonl").read_text(encoding="utf-8"))
+        assert {json.loads(line)["lesson_id"] for line in parts[-1].splitlines()} == set(lessons)
+
+    merged = tmp_path / "merged"
+    merged.mkdir()
+    (merged / "runs.jsonl").write_text("".join(parts), encoding="utf-8")
+    manifest = run_benchmark_suite(
+        mode="heldout", output_dir=merged, mock=True, profiles=["A"], resume=True,
+    )["manifest"]
+    ids = [json.loads(line)["run_id"] for line in (merged / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert manifest["run_count"] == 40
+    assert sorted(ids) == sorted(json.loads(line)["run_id"] for part in parts for line in part.splitlines())
+
+    with pytest.raises(ValueError, match="B02"):
+        run_benchmark_suite(mode="heldout", output_dir=tmp_path / "x", mock=True, lessons=["B01", "B02"])
+
+
 def test_objective_codes_are_shown_to_the_baselines_without_brackets():
     """Live runs of B25 and B26: B2 copied "[B25_O1]" from its prompt and lost points for an unknown objective."""
     from backend.schemas import SyllabusObjective

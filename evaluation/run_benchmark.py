@@ -111,7 +111,8 @@ def compute_dataset_hash(*paths: Path | str) -> str:
         path = Path(p)
         h.update(path.name.encode("utf-8"))
         if path.is_file():
-            h.update(path.read_bytes())
+            # Git may store the same file with other line endings on another computer.
+            h.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return h.hexdigest()[:16]
 
 
@@ -763,6 +764,7 @@ def run_benchmark_suite(
     mock: bool = True,
     baselines: Sequence[BaselineId] | None = None,
     profiles: Sequence[str] | None = None,
+    lessons: Sequence[str] | None = None,
     seeds: Sequence[int] = (42,),
     max_cases: int | None = None,
     with_judge: bool = False,
@@ -977,6 +979,11 @@ def run_benchmark_suite(
             profile_ids = [pid for pid in profile_ids if pid in profiles]
             if not profile_ids:
                 raise ValueError(f"Mode '{mode}' has no profile in {list(profiles)}.")
+        if lessons is not None:
+            unknown = sorted(set(lessons) - {lrow["lesson_id"] for lrow in lesson_rows})
+            if unknown:
+                raise ValueError(f"Mode '{mode}' does not include lessons {unknown}.")
+            lesson_rows = [lrow for lrow in lesson_rows if lrow["lesson_id"] in lessons]
         scheduled: list[tuple[dict[str, Any], str, BaselineId, int]] = []
         for seed in seeds:
             for lrow in lesson_rows:
@@ -1219,6 +1226,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--profiles", nargs="+", choices=["A", "B", "C"], default=None,
         help="Only these class profiles, e.g. A first and later A B with --resume when the quota is small.",
     )
+    parser.add_argument(
+        "--lessons", nargs="+", default=None, metavar="ID",
+        help="Only these lessons of the mode, to split one measurement between people. Merge the parts by joining "
+        "their runs.jsonl files and running the full command once with --resume.",
+    )
     parser.add_argument("--seeds", nargs="+", type=int, default=[42])
     parser.add_argument("--max-cases", type=int, default=None, help="Cap number of scheduled cases.")
     parser.add_argument("--with-judge", action="store_true", help="Run independent blind LLM judge.")
@@ -1238,6 +1250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mock=args.mock,
             baselines=args.baselines,
             profiles=args.profiles,
+            lessons=args.lessons,
             seeds=args.seeds,
             max_cases=args.max_cases,
             with_judge=args.with_judge,

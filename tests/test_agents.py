@@ -53,7 +53,7 @@ def test_b16_agents_preserve_scope_and_propose_local_repair(lesson_inputs):
     patch = patch_lesson_plan(plan, review, [], llm=llm)
 
     assert [call.schema_name for call in llm.calls] == [
-        "CurriculumSpec", "LessonPlan", "IndependentSolutions", "ReviewResult", "PlanPatchReply",
+        "CurriculumSpec", "LessonPlan", "IndependentSolutions", "AnswerComparison", "ReviewResult", "PlanPatchReply",
     ]
     assert all("B17" not in call.user_prompt for call in llm.calls[:4])
     assert spec.confirmed_objectives == syllabus.objectives
