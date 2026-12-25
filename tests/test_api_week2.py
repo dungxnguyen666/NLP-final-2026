@@ -676,3 +676,54 @@ def test_export_inline_query_toggles_content_disposition():
             assert download_res.status_code == 200
             assert download_res.headers["content-disposition"].startswith("attachment; filename=")
             assert download_res.content.startswith(b"%PDF-")
+
+
+def test_patch_plan_manual_edit_persists_new_version_and_blocks_pii():
+    with TestClient(app) as client:
+        created = client.post("/api/plans", json={**PROFILE_B, "lesson_id": "B16"}).json()
+        plan_id = created["id"]
+
+        new_exit = [
+            {
+                "id": "ET1",
+                "bloom_level": "remember",
+                "question": "Trục đối xứng của $y = x^2 - 4x + 3$ là gì?",
+                "options": ["A. x = 2", "B. x = -2", "C. x = 1", "D. x = 4"],
+                "answer": "A. Vì -b/(2a) = 2.",
+            }
+        ]
+        res = client.patch(
+            f"/api/plans/{plan_id}",
+            json={
+                "title": "Hàm số bậc hai (Bản giáo viên chỉnh tay)",
+                "objectives": ["Xác định đúng đỉnh và trục đối xứng của parabol."],
+                "answer": "Đỉnh I(2; -1), trục đối xứng x = 2.",
+                "pivot_rules": ["Nếu lớp nhanh: cho thêm bài tìm GTLN/GTNN trên đoạn."],
+                "exit_ticket": new_exit,
+            },
+        )
+        assert res.status_code == 200, res.text
+        updated = res.json()
+        assert updated["id"] != plan_id
+        assert updated["parent_id"] == plan_id
+        assert updated["version"] == created["version"] + 1
+        assert updated["review_status"] == "DRAFT"
+        assert updated["title"] == "Hàm số bậc hai (Bản giáo viên chỉnh tay)"
+        assert updated["answer"] == "Đỉnh I(2; -1), trục đối xứng x = 2."
+        assert updated["exit_ticket"][0]["question"] == new_exit[0]["question"]
+
+        versions = client.get(f"/api/plans/{updated['id']}/versions")
+        assert versions.status_code == 200
+        assert len(versions.json()) >= 2
+
+        docx_res = client.get(f"/api/plans/{updated['id']}/export?fmt=docx&include_answers=true")
+        assert docx_res.status_code == 200
+        docx_text = "\n".join(p.text for p in Document(io.BytesIO(docx_res.content)).paragraphs)
+        assert "Bản giáo viên chỉnh tay" in docx_text or "BẢN GIÁO VIÊN CHỈNH TAY" in docx_text
+        assert "Đỉnh I(2; -1), trục đối xứng x = 2." in docx_text
+
+        pii_res = client.patch(
+            f"/api/plans/{updated['id']}",
+            json={"answer": "Liên hệ em Nguyễn Văn An qua số 0912345678."},
+        )
+        assert pii_res.status_code == 422
