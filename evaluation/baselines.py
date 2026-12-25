@@ -22,6 +22,7 @@ from backend import math_verifier as backend_math_verifier
 from backend import patching as backend_patching
 from backend import retrieval as backend_retrieval
 from backend import validators as backend_validators
+from backend.agents import coach as backend_coach
 from backend.agents import critic as backend_critic
 from backend.agents import curriculum as backend_curriculum
 from backend.agents import designer as backend_designer
@@ -1501,6 +1502,23 @@ def _invoke_curriculum_agent(
     )
 
 
+def _invoke_coach(
+    plan: LessonPlan, spec: CurriculumSpec, context: RetrievedContext, llm: StructuredLLMClient,
+) -> tuple[LessonPlan, AgentCallTrace]:
+    """B5 only, in the same place as backend.graph: after every fresh draft."""
+    t0 = perf_counter()
+    before = _snapshot_token_usage(llm)
+    coached = backend_coach.coach_lesson_plan(plan, spec, context, llm=llm)
+    delta = _diff_token_usage(before, _snapshot_token_usage(llm))
+    return coached, AgentCallTrace(
+        agent_name="teaching_coach",
+        latency_ms=max(0, round((perf_counter() - t0) * 1000)),
+        prompt_tokens=delta.prompt_tokens,
+        completion_tokens=delta.completion_tokens,
+        total_tokens=delta.total_tokens,
+    )
+
+
 def _invoke_designer_draft(
     spec: CurriculumSpec,
     context: RetrievedContext,
@@ -1850,6 +1868,8 @@ def run_b5_full_v4(
                 spec, context, profile, llm, deps, prompt_version, dataset_hash
             )
             traces.append(d_trace)
+            plan, coach_trace = _invoke_coach(plan, spec, context, llm)
+            traces.append(coach_trace)
 
             patched_ids: list[str] = []
             diff_summary: list[str] = []
@@ -1921,6 +1941,8 @@ def run_b5_full_v4(
                                 spec, context, profile, llm, deps, prompt_version, dataset_hash
                             )
                         traces.append(redraft_trace)
+                        next_plan, coach_trace = _invoke_coach(next_plan, spec, context, llm)
+                        traces.append(coach_trace)
                     else:
                         next_plan = fallback_merge_patch(cleaned, patch, deps)
                     patched_ids, diff_summary = _compute_diff_summary(plan, next_plan)
@@ -1939,6 +1961,22 @@ def run_b5_full_v4(
                     plan = cleaned
 
         best = fallback_choose_reviewed_version(versions, deps)
+        # Same as backend.graph._polish: the coach finishes the chosen version, keeping its reviewed questions.
+        t0 = perf_counter()
+        before = _snapshot_token_usage(llm)
+        try:
+            best = backend_coach.polish_reviewed_plan(best, spec, context, drafted=versions[0].plan, llm=llm)
+        except (NotImplementedError, ValueError) as polish_exc:
+            traces.append(AgentCallTrace(agent_name="teaching_coach_final_error", error=str(polish_exc)))
+        delta = _diff_token_usage(before, _snapshot_token_usage(llm))
+        if delta.total_tokens:
+            traces.append(AgentCallTrace(
+                agent_name="teaching_coach_final",
+                latency_ms=max(0, round((perf_counter() - t0) * 1000)),
+                prompt_tokens=delta.prompt_tokens,
+                completion_tokens=delta.completion_tokens,
+                total_tokens=delta.total_tokens,
+            ))
         final_status = decide_review_status(best.plan, best.hard_issues, best.review, best.math_results)
         final_plan = best.plan.model_copy(
             update={

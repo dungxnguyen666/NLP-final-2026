@@ -15,6 +15,8 @@ NLP-final-2026/
 |       |-- main.jsx
 |       |-- Workspace.jsx
 |       |-- SupportingViews.jsx
+|       |-- DocxEditorView.jsx
+|       |-- MathText.jsx
 |       |-- Parabola.jsx
 |       |-- api.js
 |       `-- styles.css
@@ -39,9 +41,12 @@ NLP-final-2026/
 |   |   |-- _shared.py
 |   |   |-- curriculum.py
 |   |   |-- designer.py
-|   |   `-- critic.py
+|   |   |-- critic.py
+|   |   `-- coach.py
 |   |-- graph.py
 |   |-- patching.py
+|   |-- omml.py
+|   |-- pdf_renderer.py
 |   |-- validators.py
 |   |-- math_verifier.py
 |   |-- plotter.py
@@ -171,7 +176,7 @@ Các chế độ `--mode` hỗ trợ: `smoke` (16 bài + 6 ôn chương `C01_REV
 
 Khi đọc kết quả:
 
-- 8 bài của `main` (B02, B03, B13, B14, B17, B24, B25, B26) đã được dùng để tìm lỗi và cải tiến hệ thống, nên chỉ là bộ phát triển. Điểm so sánh cuối cùng lấy từ `--mode heldout` (B01, B04, B12, B15, B16, B18, B23, B27) và không chỉnh prompt sau khi đã xem điểm của bộ này. B01 và B16 từng xuất hiện khi chạy thử và làm demo; hãy ghi rõ điều đó trong báo cáo.
+- 8 bài của `main` (B02, B03, B13, B14, B17, B24, B25, B26) đã được dùng để tìm lỗi và cải tiến hệ thống, nên chỉ là bộ phát triển. Điểm so sánh cuối cùng lấy từ `--mode heldout` (B01, B04, B12, B15, B16, B18, B23, B27). Bộ này cũng được dùng để phân tích lỗi khi phát triển B5. B01 và B16 từng xuất hiện khi chạy thử và làm demo; hãy ghi rõ điều đó trong báo cáo.
 - B1–B5 dùng cùng yêu cầu đầu ra, cùng mục tiêu bài học, cùng bộ kiểm tra cuối và cùng nguồn SGK khi giám khảo chấm. B1 không được cấp SGK nên luôn trượt phần trích dẫn; hãy so B1 bằng cột "Hard Pass (không tính trích dẫn)".
 - Cột "Rubric (lỗi = 0)" tính cả lượt chạy lỗi. Báo cáo cột này cùng điểm trung bình thường.
 - Giám khảo (`judge-v2`) phải tự giải lại từng câu ở ba tầng và Exit Ticket trước khi cho điểm. `A2`, `A4`, `P4` được mã chương trình đối chiếu theo cùng một quy tắc cho B1–B5 (xem `evaluation/judge_rubric.md`).
@@ -182,6 +187,16 @@ Khi đọc kết quả:
 - Để chạy nhiều giáo án mà không trả phí: [Cerebras](https://inference-docs.cerebras.ai/support/rate-limits) phục vụ cùng `gpt-oss-120b`, bản dùng thử cho 1 triệu token mỗi ngày và 5 yêu cầu mỗi phút, chạy `main` mất khoảng 2 ngày và đủ chỗ cho bước viết lại của B3. Phần đo cuối dùng `--mode heldout --profiles A --resume`; chỉ thêm hồ sơ `B`, `C` khi còn hạn mức để dừng lúc nào kết quả cũng cân đối. LLM client không bật chế độ JSON ép buộc của Cerebras vì chế độ đó làm hỏng lệnh LaTeX như `\Delta`. Điền `BENCHMARK_LLM_*` trong `.env`; app vẫn dùng `LLM_*`. Không trộn lượt chạy của hai nhà cung cấp trong một báo cáo; `--resume` tự loại lượt có tên model khác. Không ghép nhiều tài khoản Groq để vượt hạn mức vì [chính sách sử dụng](https://console.groq.com/docs/legal/ai-policy) cấm. Nếu trả phí được thì nâng lên gói Developer: giữ nguyên model và cấu hình, [250.000 token mỗi phút](https://console.groq.com/docs/models), và đặt trần chi tiêu ở mục Spend Limits. Theo giá 12/2026, `main` tốn khoảng 1,2 USD tiền sinh giáo án và 1,1 USD tiền giám khảo `gpt-4.1-mini`.
 - Khi nhà cung cấp báo hết hạn mức, benchmark dừng với mã thoát 3 và không lưu lượt dở dang. Chạy lại đúng lệnh cũ và thêm `--resume`.
 - `--resume` chỉ dùng lại lượt chạy cùng model, cùng phiên bản prompt và cùng dữ liệu. Kết quả cũ không dùng lại được sao lưu thành `runs.<thời gian>.jsonl` hoặc `qa_runs.<thời gian>.jsonl`.
+
+## Giới hạn
+
+- **Chưa có giáo viên chấm.** Nhóm không mời được giáo viên Toán, nên điểm giáo án do giám khảo AI (`gpt-4.1-mini`) chấm mù theo rubric 15 tiêu chí. Giám khảo AI có thể chấm sai, và nhóm chưa tính được độ đồng thuận với người chấm (Cohen's kappa, Spearman).
+- **Quy mô đo nhỏ.** So sánh B1–B5 dùng 8 bài học và 3 hồ sơ lớp (A, B, C), tổng cộng 120 giáo án. Hồ sơ A và B của các bài này cũng được dùng để phân tích lỗi khi phát triển B5, hồ sơ C chỉ dùng để đánh giá.
+- **B5 chậm và tốn hơn.** Mỗi giáo án mất khoảng 2 phút và 49.000 token, so với 48 giây và 29.000 token của B3.
+- **SymPy chỉ kiểm được một phần.** Bài chứng minh, bài toán lời văn và lời giải mở nằm ngoài các dạng được hỗ trợ. Các câu đó do AI giải lại, nên giáo viên vẫn cần duyệt trước khi dùng.
+- **Tiết 90 phút còn đơn giản.** Hệ thống kéo dài 4 hoạt động cho đủ thời gian, chưa chia thành hai tiết, và có thể đặt câu hỏi thiếu số liệu cụ thể.
+- **Dữ liệu SGK là bản biên tập rút gọn.** Kho có 100 đoạn cho 16 bài và 6 mục ôn chương, không phải nguyên văn sách, và không có các chương Hình học.
+- **Chưa thử trên lớp thật.** Hệ thống chưa được đánh giá bằng kết quả học tập của học sinh.
 
 ## Đóng gói Docker & CI tự động (P1 — TV5)
 

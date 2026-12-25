@@ -25,6 +25,7 @@ from backend.schemas import (
     PlanPatchReply,
     ReviewResult,
     RouteDecision,
+    TeachingDetails,
     TextbookChunk,
     TokenUsage,
 )
@@ -108,6 +109,9 @@ class MockLLMClient:
             return schema.model_validate({
                 "solutions": [{"id": question["id"], "result": "Lời giải mẫu."} for question in questions],
             })
+
+        if schema is TeachingDetails and not (self._queue and isinstance(self._queue[0], TeachingDetails)):
+            return schema()
 
         if schema is AnswerComparison and not (self._queue and isinstance(self._queue[0], AnswerComparison)):
             questions = json.loads(user_prompt)["questions"]

@@ -15,7 +15,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
 from . import validators
-from .agents import critic, curriculum, designer
+from .agents import coach, critic, curriculum, designer
 from .agents._shared import PROMPT_VERSION_TAG, dataset_hash_context, scope_context, teacher_request_context
 from .llm_client import LLMError, StructuredLLMClient, get_llm_client
 from .patching import INVALID_CITATION_CODES, drop_invalid_citations, merge_allowed_fields
@@ -206,6 +206,7 @@ def _prepare(state: GraphState, llm: StructuredLLMClient) -> GraphState:
         or (requested_objectives is not None and requested_objectives != plan.objectives)
     ):
         draft = designer.draft_lesson_plan(spec, context, profile, llm=llm)
+        draft = coach.coach_lesson_plan(draft, spec, context, llm=llm)
         if plan is not None:
             draft = draft.model_copy(update={"version": plan.version + 1, "parent_id": plan.id})
         plan = draft
@@ -270,6 +271,7 @@ def _repair(flow: _Flow, llm: StructuredLLMClient) -> _Flow:
             candidate = designer.redraft_lesson_plan(spec, context, state.profile, [
                 *last.hard_issues, *review.issues,
             ], llm=llm)
+            candidate = coach.coach_lesson_plan(candidate, spec, context, llm=llm)
         else:
             candidate = merge_allowed_fields(cleaned, patch)
             if candidate is plan:
@@ -281,6 +283,19 @@ def _repair(flow: _Flow, llm: StructuredLLMClient) -> _Flow:
             return {"state": state.model_copy(update={"plan": cleaned}), "parent": plan, "failure": None}
         return {**flow, "state": state, "failure": _failure("PATCH", error)}
     return {"state": state.model_copy(update={"plan": candidate}), "parent": plan, "failure": None}
+
+
+def _polish(flow: _Flow, llm: StructuredLLMClient) -> _Flow:
+    """Let the coach finish the version that will be returned."""
+    state = flow["state"]
+    if not state.history or state.spec is None or state.context is None:
+        return flow
+    best = choose_reviewed_version(state.history)
+    polished = coach.polish_reviewed_plan(
+        best, state.spec, state.context, drafted=state.history[0].plan, llm=llm,
+    )
+    history = [polished if snapshot is best else snapshot for snapshot in state.history]
+    return {**flow, "state": state.model_copy(update={"history": history})}
 
 
 def _finish(flow: _Flow) -> _Flow:
@@ -341,26 +356,38 @@ def _workflow():
     def repair(flow: _Flow, runtime: Runtime[_Runtime]) -> _Flow:
         return _repair(flow, runtime.context["llm"])
 
+    def polish(flow: _Flow, runtime: Runtime[_Runtime]) -> _Flow:
+        try:
+            return _polish(flow, runtime.context["llm"])
+        except WORKFLOW_ERRORS as error:
+            logger.warning("Final teaching pass was skipped (%s)", type(error).__name__)
+            return flow
+
     def after_review(flow: _Flow) -> str:
         state = flow["state"]
         if flow["failure"] is not None or state.attempt >= MAX_REPAIR_ATTEMPTS:
-            return "finish"
+            return "polish"
         last = state.history[-1]
         assert last.review is not None
-        return "repair" if is_blocked(last.hard_issues, last.review) else "finish"
+        return "repair" if is_blocked(last.hard_issues, last.review) else "polish"
 
     def after_draft(flow: _Flow) -> str:
         return "review" if flow["failure"] is None else "finish"
+
+    def _after_repair(flow: _Flow) -> str:
+        return "review" if flow["failure"] is None else "polish"
 
     graph = StateGraph(_Flow, context_schema=_Runtime)
     graph.add_node("prepare", prepare)
     graph.add_node("review", review)
     graph.add_node("repair", repair)
+    graph.add_node("polish", polish)
     graph.add_node("finish", _finish)
     graph.add_edge(START, "prepare")
     graph.add_conditional_edges("prepare", after_draft, ["review", "finish"])
-    graph.add_conditional_edges("review", after_review, ["repair", "finish"])
-    graph.add_conditional_edges("repair", after_draft, ["review", "finish"])
+    graph.add_conditional_edges("review", after_review, ["repair", "polish"])
+    graph.add_conditional_edges("repair", _after_repair, ["review", "polish"])
+    graph.add_edge("polish", "finish")
     graph.add_edge("finish", END)
     return graph.compile()
 

@@ -21,6 +21,8 @@ _COUNT_RE = re.compile(
     r"([CA])\s*(?:_\{?(\d+)\}?\s*\^\{?(\d+)\}?|\^\{?(\d+)\}?\s*_\{?(\d+)\}?)|P_\{?(\d+)\}?(?![\d}\s]*\^)|\\d?binom\{(\d+)\}\{(\d+)\}"
 )
 _PLAIN_RE = re.compile(r"^(?:[0-9+\-*/().\s,]|C\(|A\(|P\(|R\()+$")
+# "P(2)" or "R(6)" is the value of a function. Only C(n,k) and A(n,k), with two arguments, are counting formulas.
+_FUNCTION_VALUE_RE = re.compile(r"[PR]\s*\(|[CA]\s*\([^(),]*\)")
 _LITERAL_RE = re.compile(rf"^\(?\s*([+-]?{_NUMBER})\s*\)?$")
 # The text may quote a false statement on purpose, e.g. when teaching propositions or common mistakes.
 _QUOTED_FALSE_RE = re.compile(r"\bsai\b|không đúng|phủ định|mệnh đề|nhầm", re.IGNORECASE)
@@ -30,6 +32,8 @@ _MAX_LENGTH = 200
 def _to_expression(segment: str) -> str | None:
     """Rewrite one side of an equality as a plain arithmetic expression, or return None when it is not numeric."""
     text = re.sub(r"\\text\{[^{}]*\}\s*$", "", segment.strip()).strip().rstrip(".,")
+    if _FUNCTION_VALUE_RE.search(text.replace("\\left", "")):
+        return None
     text = text.replace("\u2212", "-").replace("\\left", "").replace("\\right", "").replace("\\,", "").replace("\\!", "")
     text = _COUNT_RE.sub(
         lambda m: f"P({m[6]})" if m[6] else f"C({m[7]},{m[8]})" if m[7] else f"{m[1]}({m[2] or m[5]},{m[3] or m[4]})", text,
