@@ -34,8 +34,9 @@ QUESTION = re.compile(
 TIER_WORKSHEET_HINT = re.compile(
     r"\b(?:nhom ho tro|nhom co ban|nhom tieu chuan|nhom mo rong|"
     r"tang ho tro|tang co ban|tang tieu chuan|tang mo rong|"
-    r"phieu hoc tap|bai tap phan hoa)\b"
+    r"phieu hoc tap|phieu bai tap|bai tap phan hoa|(?:muc|nhom|phieu) [abc])\b"
 )
+ACTIVITY_NUMBER = re.compile(r"\b(?:hoat dong|hd)\s*(?:so\s*)?(\d{1,2})\b(?!\s*phut)")
 _PHASE_CUES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("khoi dong", "mo dau"), ("khoi dong", "mo dau", "warmup", "intro")),
     (("hinh thanh", "kien thuc moi", "ly thuyet"), ("hinh thanh", "kien thuc", "ly thuyet", "theory", "instruction")),
@@ -103,7 +104,9 @@ class RequestRouter:
             if plan is None:
                 return _clarify("Hãy chọn giáo án cần chỉnh sửa.")
             target = request.activity_id
-            matches = [
+            numbers = sorted({int(number) for number in ACTIVITY_NUMBER.findall(text)})
+            matches = [plan.activities[number - 1].id for number in numbers if 1 <= number <= len(plan.activities)]
+            matches = matches or [
                 activity.id for activity in plan.activities
                 if any(_mentions(text, _normalize(label)) for label in (activity.id, activity.title, activity.phase))
             ]
@@ -113,23 +116,25 @@ class RequestRouter:
                 return _clarify("Không tìm thấy hoạt động trong giáo án đã chọn.")
             if target:
                 return RouteDecision(action="edit_activity", activity_id=target)
+            if numbers and len(matches) < len(numbers):
+                return _clarify(f"Giáo án này chỉ có {len(plan.activities)} hoạt động. Bạn muốn sửa hoạt động nào?")
             if len(matches) == 1:
                 return RouteDecision(action="edit_activity", activity_id=matches[0])
             if len(matches) > 1:
-                return _clarify("Yêu cầu nhắc đến nhiều hoạt động. Hãy chọn một hoạt động để sửa.")
+                return _clarify("Mỗi lần chỉ sửa được một hoạt động. Hãy chọn một ô ở mục “Sửa phần nào?”.")
             phase_matches = _match_phase_cues(text, plan)
             if len(phase_matches) == 1:
                 return RouteDecision(action="edit_activity", activity_id=phase_matches[0])
             if len(phase_matches) > 1:
-                return _clarify("Yêu cầu nhắc đến nhiều hoạt động. Hãy chọn một hoạt động để sửa.")
+                return _clarify("Mỗi lần chỉ sửa được một hoạt động. Hãy chọn một ô ở mục “Sửa phần nào?”.")
             if TIER_WORKSHEET_HINT.search(text):
-                diff_activities = [
-                    activity.id for activity in plan.activities if activity.tiers or activity.shared_core
+                diff_activities = [activity.id for activity in plan.activities if activity.tiers] or [
+                    activity.id for activity in plan.activities if activity.shared_core
                 ]
                 if len(diff_activities) == 1:
                     return RouteDecision(action="edit_activity", activity_id=diff_activities[0])
             if request.mode == "edit":
-                return _clarify("Hãy chỉ rõ hoạt động cần sửa hoặc phần thiết lập chung muốn đổi.")
+                return _clarify("Bạn muốn sửa phần nào? Hãy chọn một ô ở mục “Sửa phần nào?”.")
 
         if request.mode == "free" and self.llm is not None and request.text:
             return self._classify(self.llm, request.text, plan)

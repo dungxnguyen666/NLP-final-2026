@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { api, exportUrl } from "./api";
+import { lessonLabel, sourceLabel } from "./labels";
 import MathText from "./MathText";
 
+const OUTSIDE_QUESTION = ["Thử câu ngoài SGK (sẽ từ chối)", "Công thức tính đạo hàm của sin(x) là gì?"];
+// Set by backend/qa.py in front of what the textbook does not say itself.
+const TEACHER_NOTE_HEADING = "Gợi ý của AI (nên xem lại):";
 const defaultQuestions = [
   ["Đỉnh parabol (B16)", "Tìm tọa độ đỉnh của parabol như thế nào?"],
   ["Quy tắc cộng/nhân (B23)", "Khi nào áp dụng quy tắc cộng và quy tắc nhân?"],
   ["Chỉnh hợp vs Tổ hợp (B24)", "Phân biệt chỉnh hợp và tổ hợp thế nào?"],
-  ["Ngoài phạm vi", "Công thức tính đạo hàm của sin(x) là gì?"],
+  OUTSIDE_QUESTION,
 ];
 
 const statusLabels = {
@@ -14,6 +18,21 @@ const statusLabels = {
   DRAFT: "Bản nháp",
   NEEDS_REVIEW: "Cần rà soát",
 };
+
+function AnswerText({ text }) {
+  const [fromTextbook, note] = String(text).split(TEACHER_NOTE_HEADING);
+  return (
+    <>
+      <div className="message-text"><MathText text={fromTextbook.trim()} /></div>
+      {note && (
+        <div className="message-note">
+          <strong>AI gợi ý thêm. Bạn xem lại trước khi dùng.</strong>
+          <div className="message-text"><MathText text={note.trim()} /></div>
+        </div>
+      )}
+    </>
+  );
+}
 
 export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSource }) {
   const [question, setQuestion] = useState("");
@@ -26,17 +45,17 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
   useEffect(() => {
     const log = messagesRef.current;
     if (visible && log) log.scrollTop = log.scrollHeight;
-  }, [visible, messages]);
+  }, [visible, messages, asking]);
 
-  const validHistoryCount = messages.filter((msg) => !msg.isError && (msg.text || msg.answer)).length;
   const activeScopeId = scopeLessonId || defaultLessonId || "";
   const activeLesson = syllabus.find((item) => item.lesson_id === activeScopeId) || null;
   const promptChips = activeLesson
     ? [
-        [`Tóm tắt trọng tâm (${activeLesson.lesson_id})`, `Tóm tắt ngắn gọn định nghĩa và công thức trọng tâm của bài ${activeLesson.title}.`],
-        [`Lỗi sai thường gặp`, `Học sinh thường mắc những lỗi sai nào khi học bài ${activeLesson.title}?`],
-        [`Ví dụ mức Vận dụng (Bloom)`, `Cho 1 ví dụ ngắn mức Vận dụng (Thang đo Bloom) bám sát bài ${activeLesson.title}.`],
-        [`Ngoài phạm vi`, "Công thức tính đạo hàm của sin(x) là gì?"],
+        ["Tóm tắt trọng tâm", `Tóm tắt ngắn gọn định nghĩa và công thức trọng tâm của bài ${activeLesson.title}.`],
+        ["Lỗi sai thường gặp", `Học sinh thường mắc những lỗi sai nào khi học bài ${activeLesson.title}?`],
+        ["Ví dụ mức Vận dụng", `Cho 1 ví dụ ngắn mức Vận dụng (Thang đo Bloom) bám sát bài ${activeLesson.title}.`],
+        ["3 câu trắc nghiệm", `Cho 3 câu trắc nghiệm kèm đáp án để kiểm tra nhanh bài ${activeLesson.title}.`],
+        OUTSIDE_QUESTION,
       ]
     : defaultQuestions;
 
@@ -86,13 +105,13 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
     <section id="chat" className="view secondary" aria-labelledby="chat-title" hidden={!visible}>
       <header className="sub-header">
         <h1 id="chat-title">Hỏi đáp theo SGK<span>.</span></h1>
-        <p>Tra cứu có trích dẫn trang in từ 6 chương Toán 10 KNTT (hoặc khóa đúng phạm vi 1 bài đang dạy).</p>
+        <p>Dành cho giáo viên khi soạn bài. AI trả lời theo SGK Toán 10 và ghi rõ trang, câu ngoài SGK sẽ bị từ chối.</p>
       </header>
       <div className="card conversation">
         <div className="qa-scope-bar">
-          <label htmlFor="qa-scope">Phạm vi tra cứu</label>
+          <label htmlFor="qa-scope">Hỏi về</label>
           <select id="qa-scope" value={scopeLessonId} onChange={(e) => setScopeLessonId(e.target.value)}>
-            <option value="">Toàn bộ 6 chương hỗ trợ (16 bài + 6 ôn chương)</option>
+            <option value="">Tất cả các bài</option>
             {syllabus.map((item) => (
               <option key={item.lesson_id} value={item.lesson_id}>
                 Tập {item.volume} · Ch.{item.chapter} · {item.lesson_id.endsWith("_REV") ? item.title : `Bài ${item.lesson_order}: ${item.title}`}
@@ -101,23 +120,13 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
           </select>
           {defaultLessonId && scopeLessonId !== defaultLessonId && (
             <button type="button" className="secondary-button" onClick={() => setScopeLessonId(defaultLessonId)}>
-              Khóa theo bài đang soạn ({defaultLessonId})
+              Chỉ hỏi về bài đang soạn
             </button>
           )}
           {messages.length > 0 && (
-            <>
-              <span className="qa-context-badge" aria-live="polite">
-                Ngữ cảnh: {Math.min(validHistoryCount, 6)} lượt
-              </span>
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={asking}
-                onClick={resetConversation}
-              >
-                Hội thoại mới
-              </button>
-            </>
+            <button type="button" className="secondary-button" disabled={asking} onClick={resetConversation}>
+              Hội thoại mới
+            </button>
           )}
         </div>
 
@@ -131,9 +140,10 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
           {messages.map((msg, index) => (
             <div key={index} className={`message ${msg.role}${msg.abstained ? " abstained" : ""}`}>
               {msg.abstained && (
-                <span className="abstain-tag">{msg.isError ? "Chưa gửi được" : "Chưa đủ căn cứ trong phạm vi SGK"}</span>
+                <span className="abstain-tag">{msg.isError ? "Chưa gửi được" : "Chưa trả lời được"}</span>
               )}
-              <div className="message-text"><MathText text={msg.text || msg.answer} /></div>
+              {msg.found_elsewhere && <p className="message-hint">Bài đang chọn không có nội dung này, nên AI tìm trong các bài khác.</p>}
+              <AnswerText text={msg.text || msg.answer} />
               {msg.citations?.length > 0 ? (
                 <div className="citation-list">
                   {msg.citations.map((cit) => (
@@ -144,7 +154,7 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
                       onClick={() => onOpenSource?.(cit.chunk_id)}
                       title={cit.quote}
                     >
-                      {cit.chunk_id} · {cit.lesson_id}{cit.printed_page ? ` · Tr.${cit.printed_page}` : ""}
+                      {sourceLabel(cit.chunk_id)} · {lessonLabel(cit.lesson_id)}{cit.printed_page ? ` · trang ${cit.printed_page}` : ""}
                     </button>
                   ))}
                 </div>
@@ -153,6 +163,7 @@ export function Chat({ visible, syllabus = [], defaultLessonId = "", onOpenSourc
               )}
             </div>
           ))}
+          {asking && <div className="message answer-message" role="status">Đang tìm trong SGK và soạn câu trả lời… Nếu hỏi nhiều câu liền nhau, có thể phải chờ khoảng 1 phút.</div>}
         </div>
 
         <form
@@ -205,7 +216,7 @@ export function History({ onOpen }) {
     setNotice("");
     try {
       const restored = await api(`/api/plans/${planId}/rollback`, "POST");
-      setNotice(`Đã khôi phục thành phiên bản mới v${restored.version} (bản cũ vẫn giữ nguyên).`);
+      setNotice(`Đã khôi phục thành phiên bản ${restored.version} (bản cũ vẫn giữ nguyên).`);
       await refresh();
     } catch (problem) {
       setError(problem.message);
@@ -218,7 +229,7 @@ export function History({ onOpen }) {
     <section id="history" className="view secondary" aria-labelledby="history-title">
       <header className="sub-header">
         <h1 id="history-title">Lịch sử giáo án<span>.</span></h1>
-        <p>Quản lý mọi phiên bản đã lưu trong SQLite, xem phần đã sửa (diff), khôi phục (rollback) hoặc tải lại học liệu.</p>
+        <p>Mỗi lần tạo hoặc sửa được lưu thành một phiên bản. Bạn có thể mở lại, khôi phục hoặc tải về.</p>
       </header>
       <div className="card history-list" aria-live="polite">
         {notice && <p className="feedback">{notice}</p>}
@@ -229,31 +240,22 @@ export function History({ onOpen }) {
         ) : snapshots.length === 0 ? (
           <p>Bạn chưa lưu giáo án nào. Hãy tạo hoặc chỉnh sửa một giáo án trong mục Soạn giáo án.</p>
         ) : (
-          snapshots.map((snap) => {
+          snapshots.map((snap, index) => {
             const plan = snap.plan;
             const issueCount = (snap.hard_issues?.length || 0) + (snap.review?.issues?.length || 0);
-            const mathTotal = snap.math_results?.length || 0;
-            const mathPass = (snap.math_results || []).filter((item) => item.status === "PASS").length;
             return (
               <div className="history-row" key={plan.id}>
                 <div className="history-info">
                   <div className="badge-row">
                     <strong><MathText text={plan.title} /></strong>
-                    <span className="version">v{snap.version}</span>
+                    <span className="version">Phiên bản {snap.version}</span>
                     <span className={`status-badge status-${(plan.review_status || "draft").toLowerCase()}`}>
                       {statusLabels[plan.review_status] || plan.review_status}
                     </span>
-                    {snap.review && (
-                      <span className="telemetry-chip">Critic: {Math.round(snap.review.quality_score)}/100</span>
-                    )}
-                    {mathTotal > 0 && (
-                      <span className="telemetry-chip ok">SymPy: {mathPass}/{mathTotal} PASS</span>
-                    )}
-                    {issueCount > 0 && <span className="issue-pill">{issueCount} lỗi ghi nhận</span>}
+                    {issueCount > 0 && <span className="issue-pill">{issueCount} chỗ cần xem</span>}
                   </div>
                   <p>
-                    {plan.lesson_id || "B16"} · {plan.profile.duration_min} phút · {plan.profile.class_size} học sinh
-                    {snap.patched_activity_ids?.length > 0 && ` · Đã sửa: ${snap.patched_activity_ids.join(", ")}`}
+                    {plan.profile.duration_min} phút · {plan.profile.class_size} học sinh
                   </p>
                   {snap.diff_summary?.length > 0 && (
                     <ul className="diff-list">
@@ -263,20 +265,20 @@ export function History({ onOpen }) {
                 </div>
                 <div className="history-actions">
                   <button className="secondary-button" type="button" onClick={() => onOpen(plan)}>
-                    Mở bản này
+                    Mở
                   </button>
-                  <button
-                    className="secondary-button"
-                    type="button"
-                    disabled={busyId === plan.id}
-                    onClick={() => handleRollback(plan.id)}
-                  >
-                    {busyId === plan.id ? "Đang khôi phục…" : "Rollback"}
-                  </button>
-                  <a className="download" href={exportUrl(plan.id, "docx", true)}>DOCX GV</a>
-                  <a className="download" href={exportUrl(plan.id, "docx", false)}>Phiếu HS</a>
-                  <a className="download" href={exportUrl(plan.id, "pdf", true)}>PDF GV</a>
-                  <a className="download" href={exportUrl(plan.id, "pdf", false)}>PDF HS</a>
+                  {index > 0 && (
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      disabled={busyId === plan.id}
+                      onClick={() => handleRollback(plan.id)}
+                    >
+                      {busyId === plan.id ? "Đang khôi phục…" : "Khôi phục"}
+                    </button>
+                  )}
+                  <a className="download" href={exportUrl(plan.id, "docx", true)}>Giáo án (Word)</a>
+                  <a className="download" href={exportUrl(plan.id, "docx", false)}>Phiếu HS (Word)</a>
                 </div>
               </div>
             );
@@ -314,8 +316,7 @@ export function SourceModal({ chunkId, onClose }) {
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <header className="modal-header">
           <div>
-            <span className="version">{chunkId}</span>
-            <h3>Nguồn SGK Toán 10 KNTT</h3>
+            <h3>SGK Toán 10 · {sourceLabel(chunkId)}</h3>
           </div>
           <button type="button" className="secondary-button" onClick={onClose}>Đóng ✕</button>
         </header>
@@ -329,9 +330,8 @@ export function SourceModal({ chunkId, onClose }) {
               <div className="preview-meta">
                 <span>Tập {chunk.volume}</span>
                 <span>Chương {chunk.chapter}</span>
-                <span>{chunk.lesson_id}</span>
-                <span>Loại: {chunk.block_type}</span>
-                {chunk.printed_page && <span>Trang in: {chunk.printed_page}</span>}
+                <span>{lessonLabel(chunk.lesson_id)}</span>
+                {chunk.printed_page && <span>Trang {chunk.printed_page}</span>}
               </div>
               <div className="source-text-box"><MathText text={chunk.content_md} /></div>
             </>

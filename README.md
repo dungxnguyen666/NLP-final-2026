@@ -129,7 +129,7 @@ Mở địa chỉ Vite in trong terminal (thường là `http://127.0.0.1:5173`)
 
 Để bật LLM, điền khóa Groq vào `LLM_API_KEY` trong `.env` rồi khởi động lại backend. `.env.example` dùng model `openai/gpt-oss-120b` và endpoint `https://api.groq.com/openai/v1`. [Groq API Keys](https://console.groq.com/keys) · [Groq Chat Completions](https://console.groq.com/docs/openai)
 
-Mẫu `.env.example` đặt timeout 45 giây mỗi lần gọi, tối đa 4 lần thử lại và chờ tối đa 65 giây mỗi lần thử lại theo `Retry-After`. Ba biến tương ứng là `LLM_TIMEOUT_SECONDS`, `LLM_MAX_RETRIES` và `LLM_MAX_RETRY_WAIT_SECONDS`. Backend dùng luật định tuyến khi chưa cấu hình LLM. Bản ghi `llm_call` có trường `rate_limit_retry_after_seconds` để kiểm tra thời gian Groq yêu cầu chờ.
+Mẫu `.env.example` đặt timeout 45 giây mỗi lần gọi, tối đa 4 lần thử lại và chờ tối đa 65 giây mỗi lần thử lại theo `Retry-After`. Ba biến tương ứng là `LLM_TIMEOUT_SECONDS`, `LLM_MAX_RETRIES` và `LLM_MAX_RETRY_WAIT_SECONDS`. Khi dùng OpenAI (trả phí), đặt `LLM_BASE_URL=https://api.openai.com/v1`, `LLM_MODEL=gpt-6-luna` và `LLM_TIMEOUT_SECONDS=120` vì model trả lời lâu hơn; kết quả benchmark trong báo cáo dùng `gpt-oss-120b`. Backend dùng luật định tuyến khi chưa cấu hình LLM. Bản ghi `llm_call` có trường `rate_limit_retry_after_seconds` để kiểm tra thời gian Groq yêu cầu chờ.
 
 Thử `POST /api/route` tại `/docs` với một trong các chế độ `qa`, `create`, `edit`, `free`. Ví dụ `{"mode":"edit","plan_id":"sample","text":"Thêm gợi ý ở phần luyện tập phân hóa"}` trả về `edit_activity` với `activity_id` là `practice`. Thay đổi thiết lập cả tiết trả về `replan`. Endpoint phân luồng chỉ trả quyết định. Việc tạo và sửa giáo án nằm ở các endpoint `/api/plans`.
 

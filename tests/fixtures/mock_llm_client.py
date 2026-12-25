@@ -196,7 +196,7 @@ class MockLLMClient:
         if schema is RouteDecision:
             return schema.model_validate({"action": "create", "activity_id": None, "message": None})
 
-        if schema is ChatAnswer:
+        if issubclass(schema, ChatAnswer):
             answer = ChatAnswer(
                 answer="Đồ thị hàm số bậc hai y = ax^2 + bx + c (a != 0) có đỉnh I(-b/(2a); -Delta/(4a)) và trục đối xứng x = -b/(2a).",
                 abstained=False,

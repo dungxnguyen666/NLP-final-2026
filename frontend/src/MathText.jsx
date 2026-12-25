@@ -17,8 +17,8 @@ const INLINE_RICH_RE = new RegExp(
     String.raw`(?<bare_latex>(?:\\?(?:d|t)?frac\{(?:[^{}]|\{[^{}]*\})+\}\{(?:[^{}]|\{[^{}]*\})+\}|\\?sqrt(?:\[[^\[\]]+\])?\{(?:[^{}]|\{[^{}]*\})+\}|(?<![A-Za-z0-9_])\\?sqrt\((?:[^()]|\([^()]*\))+\)|\\?mathbb\{[RNZQ]\}|\\?(?:overline|bar|binom)\{(?:[^{}]|\{[^{}]*\})+\}|\\(?:text|mathrm)\{(?:[^{}]|\{[^{}]*\})+\}|\\(?:Delta|Omega|forall|exists|infty|pm|neq|leq|geq|le|ge|in|notin|cup|cap|subset|subseteq|supset|setminus|Rightarrow|Leftrightarrow|Leftarrow|rightarrow|iff|implies|neg|lnot|land|lor|cdot|times|div|mid|nmid|approx|equiv|varnothing|emptyset|ldots|dots|to)(?![A-Za-z])))`,
     String.raw`(?<comb>(?<![A-Za-z0-9_])(?:[CAP]_(?:\{[^{}]+\}|[A-Za-z0-9]+)\^(?:\{[^{}]+\}|[A-Za-z0-9]+)|P_(?:\{[^{}]+\}|[0-9]+|n))(?![A-Za-z0-9_]))`,
     String.raw`(?<bar>(?<![A-Za-z0-9_])([A-Za-z])_bar(?![A-Za-z0-9_]))`,
-    String.raw`(?<pow>([A-Za-z0-9)])\^(\{[^{}]+\}|[+-]?[0-9]+|[nk])(?![A-Za-z0-9_]))`,
-    String.raw`(?<sub>(?<![A-Za-z0-9_])([A-Za-z])_(\{[^{}]+\}|0|1|2|3|n|k|i|e|o|min|max|TB)(?![A-Za-z0-9_]))`,
+    String.raw`(?<pow>([A-Za-z0-9)])\^(\{[^{}]+\}|\([^()\s]{1,8}\)|[+-]?[0-9]+|[nk])(?![A-Za-z0-9_]))`,
+    String.raw`(?<sub>(?<![A-Za-z0-9_])([A-Za-zΔδ])_(\{[^{}]+\}|0|1|2|3|n|k|i|e|o|a|Q|R|min|max|TB)(?![A-Za-z0-9_]))`,
   ].join("|"),
   "g",
 );
@@ -92,6 +92,7 @@ function normalizeLatexQuirks(expr) {
       "\\$1",
     )
     .replace(/(?<!\\)\b(left(?=\s*(?:[(\[|]|\\\{))|right(?=\s*(?:[)\]|]|\\\})))/g, "\\$1")
+    .replace(/\\(?=[Α-Ωα-ω])/g, "")
     .replace(/(?<!\\)\bDelta\b/g, "\\Delta")
     .replace(/(?<!\\)\bOmega\b/g, "\\Omega");
   for (const [pattern, replacement] of UNICODE_TO_LATEX) {
@@ -107,19 +108,35 @@ function normalizePlainText(text) {
     .replace(/=>/g, "⇒")
     .replace(/<=/g, "≤")
     .replace(/>=/g, "≥")
-    .replace(/!=/g, "≠");
+    .replace(/!=/g, "≠")
+    // Notation typed without LaTeX, as in the syllabus.
+    .replace(/(?<![\\A-Za-z])Delta(?![A-Za-z])/g, "Δ")
+    .replace(/(?<![\\A-Za-z])Omega(?![A-Za-z])/g, "Ω")
+    .replace(/(?<![\\A-Za-z])delta(?=_[a-z]\b)/g, "δ")
+    .replace(/(?<=\b[A-Z]) cap (?=[A-Z]\b)/g, " ∩ ")
+    .replace(/(?<=\b[A-Z]) cup (?=[A-Z]\b)/g, " ∪ ")
+    .replace(/(?<=thuộc )\(in\)/g, "(∈)")
+    .replace(/(?<=tập con )\(subset\)/g, "(⊂)");
 }
 
 function stripBraces(value) {
-  return value.startsWith("{") && value.endsWith("}") ? value.slice(1, -1) : value;
+  return /^(\{.*\}|\(.*\))$/.test(value) ? value.slice(1, -1) : value;
 }
 
+// KaTeX builds letters such as "ẵ" from loose accents that end up misplaced. \\char draws the letter itself.
+const VIETNAMESE_LETTERS = Object.fromEntries(
+  [..."ăâđêôơưáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"]
+    .flatMap((letter) => [letter, letter.toUpperCase()])
+    .map((letter) => [letter, `{\\char"${letter.codePointAt(0).toString(16).toUpperCase()}}`]),
+);
+
 function renderLatexHtml(expr, displayMode) {
-  return katex.renderToString(normalizeLatexQuirks(expr), {
+  return katex.renderToString(normalizeLatexQuirks(expr.normalize("NFC")), {
     displayMode,
     throwOnError: false,
     strict: "ignore",
     trust: false,
+    macros: { ...VIETNAMESE_LETTERS },
   });
 }
 

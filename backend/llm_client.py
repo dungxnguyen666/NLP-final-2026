@@ -39,13 +39,20 @@ GROQ_COMPLETION_LIMITS = {
     "lesson_patch": 3600,
     "diagnostic_quiz": 1800,
     "request_routing": 500,
+    "answer_qa": 3000,
+    "answer_qa_check": 6000,
 }
 # Smallest completion cap worth retrying after HTTP 413. A full lesson does not fit below 3000 tokens, so going
 # lower only burns quota on truncated JSON; the caller shortens its prompt instead.
 GROQ_COMPLETION_FLOORS = {"lesson_draft": 3000, "lesson_patch": 1800, "lesson_review": 1800}
 DEFAULT_COMPLETION_FLOOR = 1200
 # Solving, comparing and repairing decide whether answers are right, so they may think longer than the others.
-GPT_OSS_REASONING_EFFORT = {"answer_check": "medium", "answer_compare": "medium", "lesson_patch": "medium"}
+GPT_OSS_REASONING_EFFORT = {
+    "answer_check": "medium", "answer_compare": "medium", "lesson_patch": "medium", "answer_qa": "medium",
+    "answer_qa_check": "high",
+}
+# OpenAI's own reasoning models. Some of them do not reason at all unless the request asks for it.
+OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:gpt-(?:[5-9]|\d{2})|o\d)")
 Schema = TypeVar("Schema", bound=BaseModel)
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
@@ -327,6 +334,8 @@ class LLMClient:
         is_metered_host = self._http.base_url.host in METERED_HOSTS
         if is_metered_host and self.settings.model in GPT_OSS_MODELS:
             request["max_completion_tokens"] = GROQ_COMPLETION_LIMITS.get(operation, 1600)
+            request["reasoning_effort"] = GPT_OSS_REASONING_EFFORT.get(operation, "low")
+        elif self._http.base_url.host == "api.openai.com" and OPENAI_REASONING_MODEL_RE.match(self.settings.model):
             request["reasoning_effort"] = GPT_OSS_REASONING_EFFORT.get(operation, "low")
         groq_completion_cap = request.get("max_completion_tokens")
         completion_floor = GROQ_COMPLETION_FLOORS.get(operation, DEFAULT_COMPLETION_FLOOR)

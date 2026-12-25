@@ -454,3 +454,22 @@ def test_another_provider_block_is_read_by_prefix(tmp_path, monkeypatch):
     bench = LLMSettings.from_env(env, prefix="BENCHMARK_LLM")
     assert (bench.model, bench.api_key.get_secret_value(), bench.max_retry_wait_seconds) == ("gpt-oss-120b", "bench", 65)
     assert LLMSettings.from_env(env).api_key.get_secret_value() == "app"
+
+
+@pytest.mark.parametrize(("model", "operation", "effort"), [
+    ("gpt-5.4-mini", "answer_check", "medium"),
+    ("gpt-6-luna", "lesson_draft", "low"),
+    ("gpt-4o-mini", "answer_check", None),
+])
+def test_openai_models_that_can_reason_are_asked_to(model, operation, effort):
+    # gpt-5.4-mini does not reason by default, which is too weak for solving the questions again.
+    bodies = []
+
+    def send(request):
+        bodies.append(json.loads(request.content))
+        return reply('{"score":5}')
+
+    with closing(LLMClient(LLMSettings(model=model, api_key="key"), transport=httpx.MockTransport(send))) as client:
+        client.complete(system_prompt="s", user_prompt="u", schema=Answer, operation=operation, prompt_version="v")
+    assert bodies[0].get("reasoning_effort") == effort
+    assert "max_completion_tokens" not in bodies[0]
