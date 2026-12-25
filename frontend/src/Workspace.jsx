@@ -8,6 +8,12 @@ const groups = [
   ["standard", "standard_pct", "Tiêu chuẩn"],
   ["extension", "extension_pct", "Mở rộng"],
 ];
+const DURATION_PRESETS = [45, 90];
+const DISTRIBUTION_PRESETS = [
+  { id: "balanced", label: "Cân bằng", ratio: "30/50/20", support_pct: 30, standard_pct: 50, extension_pct: 20 },
+  { id: "support", label: "Hỗ trợ nhiều", ratio: "50/40/10", support_pct: 50, standard_pct: 40, extension_pct: 10 },
+  { id: "advanced", label: "Khá giỏi", ratio: "10/50/40", support_pct: 10, standard_pct: 50, extension_pct: 40 },
+];
 const previewTabs = {
   activities: "Tiến trình",
   objectives: "Mục tiêu & Điều phối",
@@ -959,28 +965,32 @@ function Settings({
     () => syllabus.find((item) => item.lesson_id === selectedLessonId) || null,
     [syllabus, selectedLessonId],
   );
-  const [volumeFilter, setVolumeFilter] = useState(2);
-
-  useEffect(() => {
-    if (currentLesson && currentLesson.volume !== volumeFilter) {
-      setVolumeFilter(currentLesson.volume);
-    }
-  }, [currentLesson]);
-
-  const lessonsInVolume = useMemo(
-    () => syllabus.filter((item) => item.volume === volumeFilter),
-    [syllabus, volumeFilter],
+  const vol1Lessons = useMemo(() => syllabus.filter((item) => item.volume === 1), [syllabus]);
+  const vol2Lessons = useMemo(() => syllabus.filter((item) => item.volume === 2), [syllabus]);
+  const activeDistPreset = useMemo(
+    () =>
+      DISTRIBUTION_PRESETS.find(
+        (preset) =>
+          Number(profile.support_pct) === preset.support_pct &&
+          Number(profile.standard_pct) === preset.standard_pct &&
+          Number(profile.extension_pct) === preset.extension_pct,
+      ) || null,
+    [profile.support_pct, profile.standard_pct, profile.extension_pct],
   );
+  const advancedSummary = [
+    `${profile.class_size} HS`,
+    profile.equipment,
+    currentLesson?.objectives?.length ? `MT ${selectedObjectives.length}/${currentLesson.objectives.length}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
-  function handleVolumeChange(event) {
-    const nextVol = Number(event.target.value);
-    setVolumeFilter(nextVol);
-    const first = syllabus.find((item) => item.volume === nextVol);
-    if (first) {
-      setSelectedLessonId(first.lesson_id);
-      setSelectedObjectives(first.objectives.map((o) => o.text));
-    }
-    clearMessage();
+  function renderLessonOption(item) {
+    return (
+      <option key={item.lesson_id} value={item.lesson_id}>
+        Ch.{item.chapter} · {item.lesson_id.endsWith("_REV") ? item.title : `Bài ${item.lesson_order}: ${item.title}`}
+      </option>
+    );
   }
 
   function handleLessonChange(event) {
@@ -990,6 +1000,21 @@ function Settings({
     if (found) {
       setSelectedObjectives(found.objectives.map((o) => o.text));
     }
+    clearMessage();
+  }
+
+  function applyDuration(minutes) {
+    setProfile((previous) => ({ ...previous, duration_min: minutes }));
+    clearMessage();
+  }
+
+  function applyDistributionPreset(preset) {
+    setProfile((previous) => ({
+      ...previous,
+      support_pct: preset.support_pct,
+      standard_pct: preset.standard_pct,
+      extension_pct: preset.extension_pct,
+    }));
     clearMessage();
   }
 
@@ -1011,97 +1036,95 @@ function Settings({
         <span className="heading-icon" aria-hidden="true">≡</span>
         <div>
           <h2 id="settings-title">Thiết lập tiết học</h2>
-          <p>Chọn bài trong 2 tập SGK và hồ sơ lớp học.</p>
+          <p>Chọn nhanh bài học và mức phân hóa, tinh chỉnh sâu khi cần.</p>
         </div>
       </div>
       <form id="plan-form" onSubmit={onGenerate}>
-        <div className="two-fields compact-top">
-          <div>
-            <label htmlFor="volume">Tập sách</label>
-            <select id="volume" value={volumeFilter} onChange={handleVolumeChange}>
-              <option value={1}>Tập 1 (Ch. I, II, V)</option>
-              <option value={2}>Tập 2 (Ch. VI, VIII, IX)</option>
-            </select>
-          </div>
-          <div>
-            <label htmlFor="lesson">Bài học / Ôn chương</label>
-            {lessonsInVolume.length > 0 ? (
-              <select id="lesson" value={selectedLessonId} onChange={handleLessonChange}>
-                {lessonsInVolume.map((item) => (
-                  <option key={item.lesson_id} value={item.lesson_id}>
-                    Ch.{item.chapter} · {item.lesson_id.endsWith("_REV") ? item.title : `Bài ${item.lesson_order}: ${item.title}`}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input id="lesson" value="Bài 16 · Hàm số bậc hai" readOnly />
+        <label htmlFor="lesson">Bài học / Ôn chương</label>
+        {syllabus.length > 0 ? (
+          <select id="lesson" className="lesson-select" value={selectedLessonId} onChange={handleLessonChange}>
+            {vol1Lessons.length > 0 && (
+              <optgroup label="Tập 1 (Ch. I, II, V)">
+                {vol1Lessons.map(renderLessonOption)}
+              </optgroup>
             )}
-          </div>
-        </div>
-
-        {currentLesson && currentLesson.objectives?.length > 0 && (
-          <div className="objectives-picker">
-            <span className="picker-label">Mục tiêu bài học ({selectedObjectives.length}/{currentLesson.objectives.length})</span>
-            {currentLesson.objectives.map((obj) => (
-              <label key={obj.id} className="objective-check">
-                <input
-                  type="checkbox"
-                  checked={selectedObjectives.includes(obj.text)}
-                  onChange={() => toggleObjective(obj.text)}
-                />
-                <span><MathText text={obj.text} /></span>
-              </label>
-            ))}
-          </div>
+            {vol2Lessons.length > 0 && (
+              <optgroup label="Tập 2 (Ch. VI, VIII, IX)">
+                {vol2Lessons.map(renderLessonOption)}
+              </optgroup>
+            )}
+          </select>
+        ) : (
+          <input id="lesson" className="lesson-select" value="Bài 16 · Hàm số bậc hai" readOnly />
         )}
 
-        <div className="two-fields">
-          <NumberField id="duration" name="duration_min" label="Thời lượng" unit="phút" min={30} max={120} value={profile.duration_min} onChange={change} />
-          <NumberField id="size" name="class_size" label="Sĩ số" unit="HS" min={1} max={100} value={profile.class_size} onChange={change} />
-        </div>
-        <DiagnosticPanel
-          selectedLessonId={selectedLessonId}
-          currentLesson={currentLesson}
-          profile={profile}
-          setProfile={setProfile}
-          clearMessage={clearMessage}
-        />
-        <fieldset className="distribution">
-          <legend>Phân bố học sinh <output className={ratio !== 100 ? "invalid" : undefined}>{ratio}%</output></legend>
-          <div className="distribution-bar" aria-hidden="true">
-            {groups.map(([id, key]) => <span key={id} hidden={Number(profile[key]) <= 0} style={{ flexGrow: Math.min(100, Math.max(0, Number(profile[key]))) }} />)}
-          </div>
-          <div className="three-fields">
-            {groups.map(([id, key, label]) => (
-              <NumberField key={id} id={id} name={key} label={label} unit="%" min={0} max={100} value={profile[key]} onChange={change} indicator />
+        <label htmlFor="duration" className="spaced-label">Thời lượng</label>
+        <div className="duration-row">
+          <div className="duration-presets" role="group" aria-label="Chọn nhanh thời lượng">
+            {DURATION_PRESETS.map((minutes) => (
+              <button
+                key={minutes}
+                type="button"
+                className={`preset-pill${Number(profile.duration_min) === minutes ? " active" : ""}`}
+                aria-pressed={Number(profile.duration_min) === minutes}
+                onClick={() => applyDuration(minutes)}
+              >
+                {minutes}p
+              </button>
             ))}
           </div>
-        </fieldset>
-        <label htmlFor="equipment">Thiết bị</label>
-        <select name="equipment" id="equipment" value={profile.equipment} onChange={change}>
-          {equipmentOptions.map((option) => <option key={option}>{option}</option>)}
-        </select>
-        <label htmlFor="learning-gap">Kiến thức cần ôn <small>Không bắt buộc</small></label>
-        <textarea
-          id="learning-gap"
-          name="learning_gap"
-          rows={2}
-          maxLength={350}
-          value={profile.learning_gap}
-          onChange={change}
-          placeholder="Ví dụ: Đọc tọa độ điểm trên đồ thị, phân biệt quy tắc cộng/nhân"
-        />
-        <LiveMathPreview text={profile.learning_gap} />
-        <label htmlFor="natural-request" className="spaced-label">Yêu cầu tự nhiên <small>Không bắt buộc</small></label>
+          <div className="with-unit">
+            <input
+              id="duration"
+              name="duration_min"
+              type="number"
+              min={30}
+              max={120}
+              value={profile.duration_min}
+              onChange={change}
+              required
+            />
+            <span>phút</span>
+          </div>
+        </div>
+
+        <label className="spaced-label">
+          Phân bố học sinh (A / B / C)
+          <small className={ratio !== 100 ? "invalid" : undefined}>
+            {activeDistPreset
+              ? activeDistPreset.ratio
+              : `Tùy chỉnh: ${profile.support_pct}/${profile.standard_pct}/${profile.extension_pct}%`}
+          </small>
+        </label>
+        <div className="preset-grid" role="group" aria-label="Chọn nhanh phân bố học sinh">
+          {DISTRIBUTION_PRESETS.map((preset) => {
+            const active = activeDistPreset?.id === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                className={`preset-card${active ? " active" : ""}`}
+                aria-pressed={active}
+                onClick={() => applyDistributionPreset(preset)}
+              >
+                <strong>{preset.label}</strong>
+                <span>{preset.ratio}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <label htmlFor="natural-request" className="spaced-label">Yêu cầu riêng / Lỗ hổng cần ôn <small>Không bắt buộc</small></label>
         <textarea
           id="natural-request"
           rows={2}
           maxLength={600}
           value={naturalRequest}
           onChange={(event) => setNaturalRequest(event.target.value)}
-          placeholder="Ví dụ: Tập trung nhiều bài tập thực tế cho nhóm Tiêu chuẩn, thêm gợi ý trực quan cho nhóm Hỗ trợ"
+          placeholder="Ví dụ: Nhiều HS hay nhầm dấu đỉnh, tăng bài tập thực tế cho nhóm Tiêu chuẩn"
         />
         <LiveMathPreview text={naturalRequest} />
+
         <button className="primary generate" type="submit" disabled={loading || generating}>
           <span aria-hidden="true">✧</span>{generating ? "Đang tạo giáo án…" : "Tạo giáo án"}<span className="button-arrow" aria-hidden="true">→</span>
         </button>
@@ -1113,6 +1136,71 @@ function Settings({
           </div>
         )}
         <Feedback message={message} />
+
+        <details className="diagnostic-box advanced-box">
+          <summary>
+            <span>Tùy chỉnh nâng cao</span>
+            <small>{advancedSummary}</small>
+          </summary>
+          <div className="diagnostic-body">
+            {currentLesson && currentLesson.objectives?.length > 0 && (
+              <div className="objectives-picker">
+                <span className="picker-label">Mục tiêu bài học ({selectedObjectives.length}/{currentLesson.objectives.length})</span>
+                {currentLesson.objectives.map((obj) => (
+                  <label key={obj.id} className="objective-check">
+                    <input
+                      type="checkbox"
+                      checked={selectedObjectives.includes(obj.text)}
+                      onChange={() => toggleObjective(obj.text)}
+                    />
+                    <span><MathText text={obj.text} /></span>
+                  </label>
+                ))}
+              </div>
+            )}
+            <div className="two-fields">
+              <NumberField id="size" name="class_size" label="Sĩ số" unit="HS" min={1} max={100} value={profile.class_size} onChange={change} />
+              <div>
+                <label htmlFor="equipment">Thiết bị</label>
+                <select name="equipment" id="equipment" value={profile.equipment} onChange={change}>
+                  {equipmentOptions.map((option) => <option key={option}>{option}</option>)}
+                </select>
+              </div>
+            </div>
+            <fieldset className="distribution">
+              <legend>Chỉnh tay tỷ lệ A / B / C <output className={ratio !== 100 ? "invalid" : undefined}>{ratio}%</output></legend>
+              <div className="distribution-bar" aria-hidden="true">
+                {groups.map(([id, key]) => <span key={id} hidden={Number(profile[key]) <= 0} style={{ flexGrow: Math.min(100, Math.max(0, Number(profile[key]))) }} />)}
+              </div>
+              <div className="three-fields">
+                {groups.map(([id, key, label]) => (
+                  <NumberField key={id} id={id} name={key} label={label} unit="%" min={0} max={100} value={profile[key]} onChange={change} indicator />
+                ))}
+              </div>
+            </fieldset>
+            <div>
+              <label htmlFor="learning-gap">Kiến thức cần ôn <small>Tự điền từ Chẩn đoán</small></label>
+              <textarea
+                id="learning-gap"
+                name="learning_gap"
+                rows={2}
+                maxLength={350}
+                value={profile.learning_gap}
+                onChange={change}
+                placeholder="Ví dụ: Đọc tọa độ điểm trên đồ thị, phân biệt quy tắc cộng/nhân"
+              />
+              <LiveMathPreview text={profile.learning_gap} />
+            </div>
+          </div>
+        </details>
+
+        <DiagnosticPanel
+          selectedLessonId={selectedLessonId}
+          currentLesson={currentLesson}
+          profile={profile}
+          setProfile={setProfile}
+          clearMessage={clearMessage}
+        />
       </form>
     </section>
   );
@@ -2177,7 +2265,9 @@ export default function Workspace({
     event.preventDefault();
     const sum = groups.reduce((total, [, key]) => total + Number(profile[key]), 0);
     if (sum !== 100) {
-      event.currentTarget.elements.support_pct.focus();
+      const supportInput = event.currentTarget.elements.support_pct;
+      supportInput?.closest("details")?.setAttribute("open", "");
+      supportInput?.focus();
       setMessage({ text: "Tổng tỷ lệ ba nhóm học sinh phải bằng 100%.", error: true });
       return;
     }
