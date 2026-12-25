@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { sourceLabel } from "./labels";
 import MathText from "./MathText";
 
 const DOTS = "................................................................................................................";
@@ -10,6 +11,10 @@ const PHASE_TITLES = [
   ["luyện tập", "Luyện tập"],
   ["vận dụng", "Vận dụng"],
 ];
+
+function lowerFirst(text) {
+  return /^\p{Lu}\p{Ll}/u.test(text) ? text[0].toLowerCase() + text.slice(1) : text;
+}
 
 function hasMathSyntax(text) {
   if (!text) return false;
@@ -31,19 +36,69 @@ export function LiveMathPreview({ text }) {
   );
 }
 
-function phaseDisplayTitle(phase) {
+export function phaseDisplayTitle(phase) {
   const lower = String(phase || "").toLowerCase();
   const match = PHASE_TITLES.find(([key]) => lower.includes(key));
   return match ? match[1] : phase || "Hoạt động";
 }
 
+function decapitalize(text) {
+  return /^\p{Lu}(?!\p{Lu})/u.test(text) ? text[0].toLowerCase() + text.slice(1) : text;
+}
+
+// Same rule as the exported file: name the objectives of the activity, or fall back to its description.
+function activityGoal(activity, plan, lesson) {
+  const texts = {};
+  for (const objective of lesson?.objectives || []) texts[objective.id] = objective.text;
+  (plan.objectives || []).forEach((text, idx) => {
+    texts[`${plan.lesson_id}_CUSTOM_${idx + 1}`] = text;
+    texts[`${plan.lesson_id}_OBJ_${idx + 1}`] = text;
+  });
+  const goals = (activity.objective_ids || []).map((id) => texts[id]).filter(Boolean);
+  if (goals.length === 0) return activity.description || activity.title;
+  return `HS ${goals.map((goal) => decapitalize(goal.trim().replace(/[.;]+$/, ""))).join("; ")}.`;
+}
+
+// Tells the teacher, at the place itself, what the check found there.
+function CheckNote({ spot, onEdit, isEditing = false }) {
+  if (!spot) return null;
+  return (
+    <aside className={`check-note ${spot.level}`}>
+      <strong>{spot.level === "fix" ? "Cần sửa" : "Nên xem lại"}</strong>
+      {spot.reasons.map((reason) => <p key={reason}><MathText text={reason} /></p>)}
+      {spot.answer && (
+        <dl>
+          <dt>Đáp án đang ghi</dt>
+          <dd><MathText text={spot.answer} /></dd>
+          {spot.aiResult && (
+            <>
+              <dt>AI giải ra</dt>
+              <dd><MathText text={spot.aiResult} /></dd>
+            </>
+          )}
+        </dl>
+      )}
+      {spot.aiResult && <p>AI cũng có thể nhầm. Bạn xem bên nào đúng rồi hãy sửa.</p>}
+      {!isEditing && (
+        <div className="check-note-actions">
+          {onEdit && <button type="button" onClick={onEdit}>✎ Sửa</button>}
+          {spot.canAskAi && <button type="button" onClick={spot.onAskAi}>{spot.recheckOnly ? "✧ Nhờ AI kiểm tra" : "✧ Nhờ AI sửa"}</button>}
+          <button type="button" className="quiet" onClick={spot.onIgnore}>Không cần sửa</button>
+        </div>
+      )}
+    </aside>
+  );
+}
+
 function InlineEditFrame({
   anchor,
+  spot,
   editKey,
   activeKey,
   canEdit,
   onStartEdit,
   editLabel = "Sửa",
+  onAskAi,
   children,
   editor,
   className = "",
@@ -52,6 +107,7 @@ function InlineEditFrame({
   if (isEditing) {
     return (
       <div className={`docx-inline-editing ${className}`} data-check-anchor={anchor}>
+        <CheckNote spot={spot} isEditing />
         {editor}
       </div>
     );
@@ -63,17 +119,21 @@ function InlineEditFrame({
       onDoubleClick={canEdit ? () => onStartEdit(editKey) : undefined}
       title={canEdit ? "Nhấn nút Sửa hoặc nháy đúp để chỉnh sửa trực tiếp" : undefined}
     >
-      {canEdit && (
-        <button
-          type="button"
-          className="docx-edit-btn"
-          onClick={(event) => {
-            event.stopPropagation();
-            onStartEdit(editKey);
-          }}
-        >
-          ✎ {editLabel}
-        </button>
+      <CheckNote spot={spot} onEdit={() => onStartEdit(editKey)} />
+      {canEdit && !spot && (
+        <div className="docx-edit-tools">
+          <button
+            type="button"
+            className="docx-edit-btn"
+            onClick={(event) => {
+              event.stopPropagation();
+              onStartEdit(editKey);
+            }}
+          >
+            ✎ {editLabel}
+          </button>
+          {onAskAi && <button type="button" className="docx-edit-btn" onClick={onAskAi}>✧ Nhờ AI</button>}
+        </div>
       )}
       {children}
     </div>
@@ -395,6 +455,7 @@ function SimplePlanTextEditor({ plan, field, label, multiline = false, help = ""
 
 export default function DocxEditorView({
   plan,
+  lesson,
   bloomInfo,
   docEdition,
   tierMeta,
@@ -403,18 +464,28 @@ export default function DocxEditorView({
   allSources,
   onSavePlan,
   onOpenSource,
+  onAskAi,
+  onFixSpot,
+  checkSpots,
+  onIgnoreSpot,
+  focusAnchor,
   activeEditRequest,
-  onClearEditRequest,
 }) {
   const [editingKey, setEditingKey] = useState(null);
   const stageRef = useRef(null);
   const paperRef = useRef(null);
   const isStudent = docEdition === "student";
   const canEdit = !isStudent && plan?.id && plan.id !== "sample";
+  const spotAt = (id) => {
+    const spot = canEdit ? checkSpots.find((item) => item.id === id) : undefined;
+    return spot && { ...spot, onAskAi: () => onFixSpot(spot), onIgnore: () => onIgnoreSpot(spot.key) };
+  };
 
   function scrollElementIntoStage(el) {
     const stage = stageRef.current;
     if (!el || !stage) return;
+    const fold = el.closest("details");
+    if (fold) fold.open = true;
     const top = stage.scrollTop + (el.getBoundingClientRect().top - stage.getBoundingClientRect().top) - 24;
     stage.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
   }
@@ -426,27 +497,39 @@ export default function DocxEditorView({
     }, 40);
   }
 
+  const shownPlanId = useRef(null);
   useEffect(() => {
     setEditingKey(null);
-    if (stageRef.current) stageRef.current.scrollTop = 0;
+    const isNextVersion = Boolean(plan?.parent_id) && plan.parent_id === shownPlanId.current;
+    shownPlanId.current = plan?.id;
+    // After an edit, stay where the teacher was reading; show the changed activity if the AI edited it.
+    if (!isNextVersion) {
+      if (stageRef.current) stageRef.current.scrollTop = 0;
+      return undefined;
+    }
+    if (!focusAnchor) return undefined;
+    const timer = window.setTimeout(() => {
+      const el = paperRef.current?.querySelector(`[data-check-anchor="${focusAnchor}"]`);
+      if (!el) return;
+      scrollElementIntoStage(el);
+      el.classList.add("check-highlight");
+      window.setTimeout(() => el.classList.remove("check-highlight"), 2500);
+    }, 80);
+    return () => window.clearTimeout(timer);
   }, [plan?.id, docEdition]);
 
   useEffect(() => {
     if (!activeEditRequest?.anchor || !paperRef.current) return undefined;
     const anchor = activeEditRequest.anchor;
-    if (!isStudent && anchor !== "exit-section" && plan?.id && plan.id !== "sample") {
-      setEditingKey(anchor);
-    }
     const timer = window.setTimeout(() => {
-      stageRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      const el = paperRef.current?.querySelector(`[data-check-anchor="${anchor}"]`);
+      stageRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      const el = paperRef.current?.querySelector(`[data-check-anchor="${anchor}"], #${CSS.escape(anchor)}`);
       if (el) {
         scrollElementIntoStage(el);
         el.classList.add("check-highlight");
         window.setTimeout(() => el.classList.remove("check-highlight"), 1900);
       }
     }, 80);
-    onClearEditRequest?.();
     return () => window.clearTimeout(timer);
   }, [activeEditRequest?.nonce]);
 
@@ -559,8 +642,8 @@ export default function DocxEditorView({
       <div className="docx-paper" ref={paperRef}>
         <div className="docx-hint-bar">
           {canEdit
-            ? "Di chuột vào từng mục và bấm “✎ Sửa” (hoặc nháy đúp) để chỉnh sửa trực tiếp như trên file Word. Công thức toán viết trong $...$."
-            : "Đây là giáo án mẫu — hãy bấm “Tạo giáo án” ở cột trái để chỉnh sửa và lưu phiên bản riêng."}
+            ? "Rê chuột vào mục cần đổi rồi bấm “Sửa”, hoặc nháy đúp."
+            : "Đây là bản mẫu viết sẵn, chỉ để xem bố cục. Bấm “Tạo giáo án” ở cột trái để có giáo án của bạn."}
         </div>
 
         {/* Letterhead (Công văn 5512) */}
@@ -587,6 +670,11 @@ export default function DocxEditorView({
           editor={<TitleEditor plan={plan} onSave={finishSave} onCancel={() => setEditingKey(null)} />}
         >
           <p className="docx-kicker">KẾ HOẠCH BÀI DẠY</p>
+          {lesson && (
+            <p className="docx-kicker">
+              CHƯƠNG {lesson.chapter}{lesson.lesson_id.endsWith("_REV") ? "" : ` · BÀI ${lesson.lesson_order}`}
+            </p>
+          )}
           <h3 className="docx-main-title"><MathText text={cleanTitle.toUpperCase()} /></h3>
           <p className="docx-sub-meta"><em>Môn học: Toán học; Lớp: 10 (Bộ sách Kết nối tri thức với cuộc sống)</em></p>
           <p className="docx-sub-meta"><em>Thời gian thực hiện: {periodLabel} · Sĩ số: {plan.profile.class_size} học sinh</em></p>
@@ -595,8 +683,10 @@ export default function DocxEditorView({
         {/* I. Objectives */}
         <section id="docx-sec-objectives" className="docx-section">
           <h4 className="docx-h1">I. MỤC TIÊU</h4>
+          <CheckNote spot={spotAt("docx-sec-objectives")} />
           <InlineEditFrame
             anchor="objectives-section"
+            spot={spotAt("objectives-section")}
             editKey="objectives-section"
             activeKey={editingKey}
             canEdit={canEdit}
@@ -615,8 +705,9 @@ export default function DocxEditorView({
           </InlineEditFrame>
           <p><strong>2. Về năng lực:</strong></p>
           <ul className="docx-list">
-            <li><strong>Tư duy và lập luận toán học:</strong> So sánh, phân tích và giải thích từng bước làm trong các nhiệm vụ bài học.</li>
-            <li><strong>Giao tiếp &amp; giải quyết vấn đề:</strong> Trình bày đúng thuật ngữ, kí hiệu toán học và tự kiểm tra lại kết quả.</li>
+            <li><strong>Tư duy và lập luận toán học:</strong> So sánh, phân tích và giải thích được từng bước làm trong các nhiệm vụ của bài.</li>
+            <li><strong>Giao tiếp toán học:</strong> Sử dụng đúng thuật ngữ, kí hiệu toán học khi trình bày lời giải, thảo luận nhóm và báo cáo kết quả.</li>
+            <li><strong>Giải quyết vấn đề toán học:</strong> Lựa chọn được cách giải phù hợp cho nhiệm vụ được giao và kiểm tra lại kết quả.</li>
           </ul>
           <p><strong>3. Về phẩm chất:</strong> Chăm chỉ, trung thực khi báo cáo kết quả và có trách nhiệm khi hợp tác nhóm.</p>
         </section>
@@ -626,7 +717,7 @@ export default function DocxEditorView({
           <h4 className="docx-h1">II. THIẾT BỊ DẠY HỌC VÀ HỌC LIỆU</h4>
           <ul className="docx-list">
             <li><strong>Giáo viên:</strong> SGK Toán 10 KNTT, kế hoạch bài dạy, {plan.profile.equipment || "bảng và máy chiếu"}, phiếu học tập 3 mức.</li>
-            <li><strong>Học sinh:</strong> SGK, vở ghi, dụng cụ học tập, máy tính cầm tay{plan.profile.learning_gap ? `; ôn trước: ${plan.profile.learning_gap}` : ""}.</li>
+            <li><strong>Học sinh:</strong> SGK, vở ghi, dụng cụ học tập, máy tính cầm tay{plan.profile.learning_gap && <>; phần còn yếu cần ôn: <MathText text={lowerFirst(plan.profile.learning_gap)} /></>}.</li>
             <li><strong>Đặc điểm lớp học:</strong> {plan.profile.class_size} học sinh (A – Hỗ trợ: {plan.profile.support_pct}% · B – Tiêu chuẩn: {plan.profile.standard_pct}% · C – Mở rộng: {plan.profile.extension_pct}%).</li>
           </ul>
         </section>
@@ -634,6 +725,7 @@ export default function DocxEditorView({
         {/* III. Teaching Progress */}
         <section id="docx-sec-activities" className="docx-section">
           <h4 className="docx-h1">III. TIẾN TRÌNH DẠY HỌC</h4>
+          <CheckNote spot={spotAt("docx-sec-activities")} />
           {(plan.activities || []).map((act, idx) => (
             <InlineEditFrame
               key={act.id}
@@ -642,6 +734,8 @@ export default function DocxEditorView({
               activeKey={editingKey}
               canEdit={canEdit}
               onStartEdit={setEditingKey}
+              spot={spotAt(`activity-${act.id}`)}
+              onAskAi={() => onAskAi(act.id, "")}
               className="docx-activity"
               editor={
                 <ActivityEditor
@@ -656,6 +750,7 @@ export default function DocxEditorView({
                 <strong>{idx + 1}. Hoạt động {idx + 1}: {phaseDisplayTitle(act.phase)} – {act.minutes} phút</strong>
               </p>
               <p><strong><em>Nội dung: <MathText text={act.title} /></em></strong></p>
+              <p className="docx-indent"><strong>a) Mục tiêu:</strong> <MathText text={activityGoal(act, plan, lesson)} /></p>
               <p className="docx-indent"><strong>b) Nội dung:</strong> <MathText text={act.description} /></p>
               {act.shared_core && (
                 <p className="docx-indent2"><em>+ Nhiệm vụ chung cả lớp:</em> <MathText text={act.shared_core} /></p>
@@ -667,8 +762,8 @@ export default function DocxEditorView({
               {act.source_chunk_ids?.length > 0 && (
                 <div className="docx-src-row">
                   {act.source_chunk_ids.map((cid) => (
-                    <button key={cid} type="button" className="source-chip tiny" onClick={() => onOpenSource(cid)}>
-                      {cid}
+                    <button key={cid} type="button" className="source-chip tiny" title={cid} onClick={() => onOpenSource(cid)}>
+                      SGK: {sourceLabel(cid)}
                     </button>
                   ))}
                 </div>
@@ -683,6 +778,7 @@ export default function DocxEditorView({
         {/* IV. Differentiated Worksheets & Exit Ticket */}
         <section id="docx-sec-worksheets" className="docx-section">
           <h4 className="docx-h1">IV. HỒ SƠ DẠY HỌC (PHIẾU HỌC TẬP)</h4>
+          <CheckNote spot={spotAt("docx-sec-worksheets")} />
           {hasTiers ? (
             tieredItems.map(({ activity, task, tierIndex }, idx) => {
               const [code, label] = tierMeta[task.tier] || ["?", task.tier];
@@ -698,7 +794,9 @@ export default function DocxEditorView({
                   canEdit={canEdit}
                   onStartEdit={setEditingKey}
                   className="docx-box"
-                  editLabel={`Sửa Mức ${code}`}
+                  spot={spotAt(anchor)}
+                  onAskAi={() => onAskAi(activity.id, `Mức ${code}: `)}
+                  editLabel="Sửa"
                   editor={
                     <TierEditor
                       plan={plan}
@@ -748,6 +846,7 @@ export default function DocxEditorView({
                 <div className="docx-box-sub">(Thời gian: 3–5 phút)</div>
               </div>
               <div className="docx-box-body">
+                <CheckNote spot={spotAt("exit-section")} />
                 {plan.exit_ticket.map((item, idx) => {
                   const eid = item.id || `ET${idx + 1}`;
                   const bMeta = bloomMeta[item.bloom_level] || bloomMeta.understand;
@@ -760,6 +859,7 @@ export default function DocxEditorView({
                       activeKey={editingKey}
                       canEdit={canEdit}
                       onStartEdit={setEditingKey}
+                      spot={spotAt(anchor)}
                       className="docx-et-item"
                       editLabel={`Sửa ${eid}`}
                       editor={
@@ -791,6 +891,7 @@ export default function DocxEditorView({
           <h4 className="docx-h1">V. ĐÁP ÁN DÀNH CHO GIÁO VIÊN</h4>
           <InlineEditFrame
             anchor="answer-main"
+            spot={spotAt("answer-main")}
             editKey="answer-main"
             activeKey={editingKey}
             canEdit={canEdit}
@@ -855,8 +956,8 @@ export default function DocxEditorView({
         </section>
 
         {/* VI. Bloom Matrix & Rubric */}
-        <section id="docx-sec-bloom" className="docx-section">
-          <h4 className="docx-h1">VI. KIỂM TRA, ĐÁNH GIÁ THEO THANG ĐO BLOOM</h4>
+        <details id="docx-sec-bloom" className="docx-section docx-fold">
+          <summary className="docx-h1">VI. KIỂM TRA, ĐÁNH GIÁ THEO THANG ĐO BLOOM</summary>
           {bloomInfo?.matrix?.length > 0 ? (
             <div className="table-scroll">
               <table className="docx-table">
@@ -907,13 +1008,14 @@ export default function DocxEditorView({
               </table>
             </div>
           )}
-        </section>
+        </details>
 
         {/* VII. Live Pivot */}
-        <section id="docx-sec-pivot" className="docx-section">
-          <h4 className="docx-h1">VII. PHƯƠNG ÁN ĐIỀU CHỈNH KHI LÊN LỚP (LIVE PIVOT)</h4>
+        <details id="docx-sec-pivot" className="docx-section docx-fold">
+          <summary className="docx-h1">VII. PHƯƠNG ÁN ĐIỀU CHỈNH KHI LÊN LỚP (LIVE PIVOT)</summary>
           <InlineEditFrame
             anchor="pivot-section"
+            spot={spotAt("pivot-section")}
             editKey="pivot-section"
             activeKey={editingKey}
             canEdit={canEdit}
@@ -938,23 +1040,23 @@ export default function DocxEditorView({
               <p className="docx-footnote"><em>Chưa có phương án điều phối linh hoạt.</em></p>
             )}
           </InlineEditFrame>
-        </section>
+        </details>
 
         {/* VIII. Sources */}
-        <section id="docx-sec-sources" className="docx-section">
-          <h4 className="docx-h1">VIII. NGUỒN SGK THAM CHIẾU</h4>
+        <details id="docx-sec-sources" className="docx-section docx-fold">
+          <summary className="docx-h1">VIII. NGUỒN SGK THAM CHIẾU</summary>
           {allSources.length === 0 ? (
-            <p className="docx-footnote"><em>Bản demo rút gọn chưa gắn mã trích dẫn SGK.</em></p>
+            <p className="docx-footnote"><em>Giáo án này chưa có trích dẫn SGK.</em></p>
           ) : (
             <div className="source-chips large">
               {allSources.map((cid) => (
-                <button key={cid} type="button" className="source-chip" onClick={() => onOpenSource(cid)}>
-                  {cid} → Xem SGK gốc
+                <button key={cid} type="button" className="source-chip" title={cid} onClick={() => onOpenSource(cid)}>
+                  {sourceLabel(cid)}
                 </button>
               ))}
             </div>
           )}
-        </section>
+        </details>
       </div>
     </div>
   );

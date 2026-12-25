@@ -5,20 +5,22 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from unicodedata import normalize
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from . import validators
 from .agents import critic, designer
+from .answer_check import plan_questions, settle_answers
 from .bloom import BLOOM_MOET_NOTE, build_bloom_matrix, build_bloom_rubric
 from .diagnostic import calibrate_classroom_profile, generate_diagnostic_quiz
 from .exporter import (
@@ -94,6 +96,8 @@ class ChatEditRequest(BaseModel):
     lesson_id: str | None = None
     objectives: list[str] | None = None
     profile: ClassroomProfile | None = None
+    whole_plan: bool = False
+    exit_ticket: bool = False
     confirm_replan: bool = False
 
 
@@ -106,6 +110,27 @@ class PlanManualEdit(BaseModel):
     answer: str | None = None
     pivot_rules: list[str] | None = None
     exit_ticket: list[BloomAssessmentItem] | None = None
+
+
+class FlaggedPlace(BaseModel):
+    """One place of the check list, named the way the page anchors it, with the note the teacher sees there."""
+
+    place: str = Field(min_length=1, max_length=120)
+    note: str = Field(default="", max_length=3000)
+    # Nothing is known to be wrong here; the AI only has to check the present text.
+    recheck_only: bool = False
+    # The AI has just corrected this place and it is still wrong.
+    second_try: bool = False
+
+
+class FixFlaggedRequest(BaseModel):
+    places: list[FlaggedPlace] = Field(min_length=1, max_length=30)
+
+
+class FixFlaggedResponse(BaseModel):
+    message: str = ""
+    plan: LessonPlan | None = None
+    snapshot: VersionSnapshot | None = None
 
 
 class ChatEditResponse(BaseModel):
@@ -162,6 +187,12 @@ def _load_chunk_map() -> dict[str, TextbookChunk]:
     except Exception as exc:
         logger.warning("Could not load chunk lookup: %s", exc)
         return {}
+
+
+class ActivityEdit(ActivityPatch):
+    """A teacher's edit from the web page. The title is kept out of ActivityPatch, which is also an LLM reply format."""
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
 
 
 def _apply_activity_patch(plan: LessonPlan, activity_id: str, patch: ActivityPatch) -> LessonPlan:
@@ -761,13 +792,185 @@ def _build_local_edit_spec(plan: LessonPlan, context: Any) -> CurriculumSpec:
     )
 
 
+REPLAN_NOTICE = (
+    "AI sẽ soạn lại cả giáo án theo yêu cầu này, thường mất 2–4 phút. Bản hiện tại vẫn còn trong Lịch sử giáo án."
+)
+
+
+def _activity_name(plan: LessonPlan, target: Activity) -> str:
+    """Name an activity the way the lesson plan numbers it."""
+    number = next(idx for idx, activity in enumerate(plan.activities, start=1) if activity.id == target.id)
+    return f"Hoạt động {number}"
+
+
 _TIME_REQUEST_RE = re.compile(r"phút|thời\s+(?:lượng|gian)|rút\s+ngắn|kéo\s+dài", re.IGNORECASE)
 
 
-def _editable_activity_fields(instruction: str) -> tuple[str, ...]:
-    """Fields one AI edit may change. Minutes stay fixed unless asked for, so the lesson keeps its length."""
-    fields = ("description", "teacher_action", "student_action", "expected_product", "tiers")
-    return (*fields, "minutes") if _TIME_REQUEST_RE.search(normalize("NFC", instruction)) else fields
+_LEVEL_REQUEST_RE = re.compile(r"\b(?:muc|nhom|phieu)\s+([abc])\b")
+_LEVEL_TIERS = {"a": "support", "b": "standard", "c": "extension"}
+_PRODUCT_REQUEST_RE = re.compile(r"\bsan pham\b")
+_TEACHER_REQUEST_RE = re.compile(r"\b(?:huong dan|phan|viec cua|hoat dong cua)(?: cho)? giao vien\b")
+_NEW_CONTENT_RE = re.compile(r"\b(?:vi du|bai toan|bai tap|cau hoi|tinh huong)\b")
+_CORRECTION_REQUEST_RE = re.compile(r"\b(?:cho dung|giai lai|dap an|loi giai|sua loi|theo ghi chu)\b")
+
+
+def _editable_activity_fields(instruction: str, target: Activity) -> list[str]:
+    """Fields one AI edit may change: only the named part, or the whole activity when no part is named.
+
+    Minutes stay fixed unless asked for, so the lesson keeps its length.
+    """
+    text = _normalize_ascii(instruction)
+    levels = {_LEVEL_TIERS[letter] for letter in _LEVEL_REQUEST_RE.findall(text)}
+    named_tiers = [index for index, tier in enumerate(target.tiers) if tier.tier in levels]
+    fields: list[str] = []
+    if not _NEW_CONTENT_RE.search(text):
+        if _PRODUCT_REQUEST_RE.search(text):
+            products = named_tiers or range(len(target.tiers))
+            fields += [f"tiers[{index}].expected_product" for index in products]
+            if not named_tiers:
+                fields.append("expected_product")
+        if _TEACHER_REQUEST_RE.search(text):
+            fields.append("teacher_action")
+    if not fields:
+        fields = [f"tiers[{index}]" for index in named_tiers] or [
+            "description", "teacher_action", "student_action", "expected_product",
+            # Worksheets belong to the practice activity; an edit does not add them elsewhere.
+            *(["tiers"] if target.tiers else []),
+        ]
+    if _TIME_REQUEST_RE.search(normalize("NFC", instruction)):
+        fields.append("minutes")
+    return fields
+
+
+def _keep_answer_checks(before: Activity, candidate: LessonPlan) -> LessonPlan:
+    """A question and answer the edit left alone keep their automatic check, even if the model dropped it."""
+    checks = {(tier.tier, tier.task, tier.answer): tier.verification for tier in before.tiers}
+
+    def restore(activity: Activity) -> Activity:
+        if activity.id != before.id:
+            return activity
+        tiers = [
+            tier if tier.verification
+            else tier.model_copy(update={"verification": checks.get((tier.tier, tier.task, tier.answer))})
+            for tier in activity.tiers
+        ]
+        return activity.model_copy(update={"tiers": tiers})
+
+    return candidate.model_copy(update={"activities": [restore(activity) for activity in candidate.activities]})
+
+
+_LOCAL_EDIT_ONLY = (
+    "Giáo viên chỉ muốn sửa phần này, không soạn lại giáo án. Nếu nội dung đã đúng, hãy viết lại phần bị nhận xét "
+    "cho rõ ràng và đầy đủ hơn."
+)
+
+
+def _is_same_part(before: Activity | None, now: Activity, path: str) -> bool:
+    """Whether the part a finding points at is still the text the reviewer read."""
+    if before is None:
+        return False
+    tier = re.match(r"tiers\[(\d+)\]", path)
+    if tier:
+        index = int(tier[1])
+        return before.tiers[index:index + 1] == now.tiers[index:index + 1]
+    return before.model_copy(update={"tiers": []}) == now.model_copy(update={"tiers": []})
+
+
+def _latest_checks(sid: str, plan: LessonPlan) -> tuple[list[Issue], VersionSnapshot | None]:
+    """The automatic findings on this version, and the latest version the reviewer has read."""
+    snapshots = history.list_snapshots(sid, plan_id=plan.id, ascending=False)
+    position = next((idx for idx, item in enumerate(snapshots) if item.plan.id == plan.id), None)
+    if position is None:
+        return [], None
+    # A manual edit has no review of its own; an older one still describes the parts nobody touched since.
+    return snapshots[position].hard_issues, next((item for item in snapshots[position:] if item.review), None)
+
+
+def _known_findings(sid: str, plan: LessonPlan, target: Activity, fields: list[str]) -> list[Issue]:
+    """Findings already reported on the parts about to be rewritten, so the model knows what is wrong there."""
+    hard_issues, reviewed = _latest_checks(sid, plan)
+    index = plan.activities.index(target)
+
+    def path_in_target(issue: Issue) -> str | None:
+        path = issue.field_path or ""
+        place = re.match(r"activities\[(\d+)\](?:\.|$)", path)
+        if place and int(place[1]) == index:
+            return path[place.end():]
+        return path if issue.activity_id == target.id and not place else None
+
+    issues = [(issue, path_in_target(issue)) for issue in hard_issues]
+    if reviewed is not None:
+        before = next((activity for activity in reviewed.plan.activities if activity.id == target.id), None)
+        for issue in reviewed.review.issues:
+            path = path_in_target(issue)
+            if path is not None and _is_same_part(before, target, path):
+                issues.append((issue, path))
+
+    findings = []
+    for issue, path in issues:
+        if path is None or issue.severity == "minor":
+            continue
+        if not path.startswith(tuple(fields)):
+            if "description" not in fields:
+                continue  # the teacher named one part, and this finding is about another one
+            path = "minutes" if path == "minutes" else "description"
+        findings.append(issue.model_copy(update={"activity_id": target.id, "field_path": path}))
+    return findings
+
+
+def _exit_findings(sid: str, plan: LessonPlan, ids: set[str]) -> list[Issue]:
+    """Findings already reported on these end-of-lesson questions, as long as their text is still the same."""
+    hard_issues, reviewed = _latest_checks(sid, plan)
+    issues = [(issue, plan) for issue in hard_issues]
+    if reviewed is not None:
+        issues += [(issue, reviewed.plan) for issue in reviewed.review.issues]
+    findings = []
+    for issue, read in issues:
+        place = re.match(r"exit_ticket\[(\d+)\]", issue.field_path or "")
+        if place is None or issue.severity == "minor":
+            continue
+        now = plan.exit_ticket[int(place[1]):int(place[1]) + 1]
+        if now and now[0].id in ids and read.exit_ticket[int(place[1]):int(place[1]) + 1] == now:
+            findings.append(issue)
+    return findings
+
+
+def _teacher_directive(evidence: str, suggestion: str, field_path: str, activity_id: str | None = None) -> Issue:
+    return Issue(
+        severity="major", source="critic", code="TEACHER_EDIT", activity_id=activity_id,
+        field_path=field_path, evidence=evidence, suggestion=suggestion,
+    )
+
+
+def _patched_by_ai(plan: LessonPlan, issues: list[Issue], client: Any) -> LessonPlan:
+    """Let the Designer rewrite only the places these issues name. Raises ValueError when nothing came of it."""
+    def request_patch(asked: list[Issue]) -> PlanPatch:
+        review = ReviewResult(passed=False, blocking_count=1, quality_score=70.0, issues=asked)
+        return designer.patch_lesson_plan(plan, review, [], llm=client)
+
+    patch = request_patch(issues)
+    if patch.requires_replan:
+        # The teacher picked these parts, so a new lesson plan is never the answer to a refusal.
+        logger.info("AI refused a local edit (%s); asking once more", patch.reason)
+        patch = request_patch([
+            issue.model_copy(update={"suggestion": f"{issue.suggestion}. {_LOCAL_EDIT_ONLY}"})
+            if issue.code == "TEACHER_EDIT" else issue
+            for issue in issues
+        ])
+    if patch.requires_replan:
+        raise ValueError(f"AI refused the edit: {patch.reason}")
+
+    candidate = merge_allowed_fields(plan, patch)
+    if candidate is plan:
+        raise ValueError("Patch produced no changes.")
+    for activity in plan.activities:
+        candidate = _keep_answer_checks(activity, candidate)
+    return candidate
+
+
+def _token_usage(client: Any) -> TokenUsage:
+    usage = getattr(client, "token_usage", None)
+    return usage if isinstance(usage, TokenUsage) else TokenUsage()
 
 
 def _apply_ai_local_edit(
@@ -777,38 +980,232 @@ def _apply_ai_local_edit(
     instruction: str,
     *,
     client: Any,
-) -> tuple[LessonPlan | None, VersionSnapshot | None, bool, str | None]:
+) -> tuple[LessonPlan, VersionSnapshot]:
     """Use Designer surgical patch + Validators/SymPy + Critic on a single local activity edit."""
-    started = perf_counter()
-    usage_before = getattr(client, "token_usage", TokenUsage())
-    if not isinstance(usage_before, TokenUsage):
-        usage_before = TokenUsage()
-
-    directive_issues = [
-        Issue(
-            severity="major",
-            source="critic",
-            code="TEACHER_EDIT",
-            activity_id=target.id,
-            field_path=field,
-            evidence=f"Yêu cầu chỉnh sửa cục bộ của giáo viên: {instruction}",
-            suggestion=instruction,
-        )
-        for field in _editable_activity_fields(instruction)
-    ]
-    teacher_review = ReviewResult(
-        passed=False,
-        blocking_count=1,
-        quality_score=70.0,
-        issues=directive_issues,
+    started, usage_before = perf_counter(), _token_usage(client)
+    fields = _editable_activity_fields(instruction, target)
+    findings = (
+        _known_findings(sid, plan, target, fields)
+        if _CORRECTION_REQUEST_RE.search(_normalize_ascii(instruction)) else []
     )
-    patch = designer.patch_lesson_plan(plan, teacher_review, [], llm=client)
-    if patch.requires_replan:
-        return None, None, True, patch.reason
+    evidence = f"Yêu cầu chỉnh sửa cục bộ của giáo viên: {instruction}"
+    directives = [_teacher_directive(evidence, instruction, field, target.id) for field in fields]
+    candidate = _patched_by_ai(plan, [*directives, *findings], client)
+    return _review_and_save(
+        sid, plan, candidate, [f"AI sửa {_activity_name(plan, target)}: {instruction}"],
+        client=client, started=started, usage_before=usage_before,
+    )
 
-    candidate = merge_allowed_fields(plan, patch)
+
+_EXIT_NUMBER_RE = re.compile(r"\b(?:cau(?: hoi)?(?: kiem tra)?(?: cuoi gio)?|et)\s*(\d+)\b")
+
+
+def _apply_ai_exit_edit(
+    sid: str, plan: LessonPlan, instruction: str, *, client: Any,
+) -> tuple[LessonPlan, VersionSnapshot]:
+    """Rewrite the end-of-lesson questions: the numbered ones, or all of them when no number is given."""
+    started, usage_before = perf_counter(), _token_usage(client)
+    text = _normalize_ascii(instruction)
+    numbers = {int(number) for number in _EXIT_NUMBER_RE.findall(text)}
+    ids = [item.id for index, item in enumerate(plan.exit_ticket, start=1) if index in numbers]
+    ids = ids or [item.id for item in plan.exit_ticket]
+    findings = _exit_findings(sid, plan, set(ids)) if _CORRECTION_REQUEST_RE.search(text) else []
+    evidence = f"Yêu cầu của giáo viên về câu kiểm tra cuối giờ: {instruction}"
+    candidate = _patched_by_ai(plan, [
+        *(_teacher_directive(evidence, instruction, f"exit_ticket[{item_id}]") for item_id in ids), *findings,
+    ], client)
+    return _review_and_save(
+        sid, plan, candidate, [f"AI sửa câu kiểm tra cuối giờ: {instruction}"],
+        client=client, started=started, usage_before=usage_before, only_questions=set(ids),
+    )
+
+
+# Checks on the whole plan that the Designer can repair by itself.
+_SECTION_CODES = {
+    "docx-sec-activities": {"TIME_BUDGET_EXCEEDED"},
+    "docx-sec-worksheets": {"MISSING_REQUIRED_TIER", "MISSING_DIFFERENTIATED_ACTIVITY"},
+}
+# The reviewer ends with this advice for a plan that was repaired before. A first correction keeps the question.
+_REPLACE_QUESTION_ADVICE = " Giáo án đã qua một lượt sửa"
+_CORRECT_FLAGGED = (
+    "Tự giải lại trước khi sửa. Chỉ sửa đúng chỗ bị nhận xét, giữ nguyên đề và các phương án nếu chúng không sai; "
+    "nếu kết quả trùng một phương án thì chỉ sửa answer"
+)
+_REPLACE_FLAGGED = (
+    "Lần sửa trước chưa đúng. Hãy thay bằng câu khác cùng mục tiêu, số liệu đơn giản, chắc chắn giải đúng, "
+    "viết lại đồng bộ đề, phương án và đáp án"
+)
+
+
+def _flagged_issues(sid: str, plan: LessonPlan, places: Sequence[FlaggedPlace]) -> dict[str, list[Issue]]:
+    """Turn the flagged places into repair issues, grouped by the part of the plan they belong to."""
+    hard_issues, _ = _latest_checks(sid, plan)
+    groups: dict[str, list[Issue]] = {}
+
+    def add(group: str, note: str, paths: list[str], findings: list[Issue], activity_id: str | None = None) -> None:
+        evidence = f"Phần kiểm tra báo: {note or 'chỗ này cần xem lại.'}"
+        suggestion = _REPLACE_FLAGGED if flagged.second_try else _CORRECT_FLAGGED
+        if not flagged.second_try:
+            findings = [
+                issue.model_copy(update={"suggestion": issue.suggestion.split(_REPLACE_QUESTION_ADVICE)[0]})
+                for issue in findings
+            ]
+        groups.setdefault(group, []).extend([
+            *(_teacher_directive(evidence, suggestion, path, activity_id) for path in paths), *findings,
+        ])
+
+    for flagged in places:
+        if flagged.recheck_only:
+            continue
+        # The note quotes the plan; it is only dropped if it looks like personal data.
+        note = "" if personal_data_message(flagged.note) else flagged.note.strip()
+        kind, _, name = flagged.place.partition("-")
+        if flagged.place == "exit-section":
+            add("exit", note, ["exit_ticket"], [])
+        elif kind == "exit" and any(item.id == name for item in plan.exit_ticket):
+            add("exit", note, [f"exit_ticket[{name}]"], _exit_findings(sid, plan, {name}))
+        elif flagged.place == "pivot-section":
+            add("pivot", note, ["pivot_rules"], [])
+        elif flagged.place == "answer-main":
+            add("answer", note, ["answer"], [])
+        elif flagged.place in _SECTION_CODES:
+            codes = _SECTION_CODES[flagged.place]
+            add("section", note, [], [issue for issue in hard_issues if issue.code in codes])
+        elif kind == "tier":
+            for activity in plan.activities:
+                fields = [f"tiers[{index}]" for index, tier in enumerate(activity.tiers) if tier.tier == name]
+                if fields:
+                    add(activity.id, note, fields, _known_findings(sid, plan, activity, fields), activity.id)
+        elif kind == "activity":
+            for activity in plan.activities:
+                if activity.id == name:
+                    fields = ["description", "teacher_action", "student_action", "expected_product"]
+                    fields += ["shared_core"] if activity.shared_core else []
+                    add(name, note, fields, _known_findings(sid, plan, activity, fields), name)
+    return {group: issues for group, issues in groups.items() if issues}
+
+
+def _fix_flagged_places(
+    sid: str, plan: LessonPlan, payload: FixFlaggedRequest, *, client: Any,
+) -> tuple[LessonPlan, VersionSnapshot]:
+    """Correct every flagged place in one version, so one undo brings the previous plan back."""
+    started, usage_before = perf_counter(), _token_usage(client)
+    groups = _flagged_issues(sid, plan, payload.places)
+    candidate = plan
+    if groups:
+        try:
+            candidate = _patched_by_ai(plan, [issue for issues in groups.values() for issue in issues], client)
+        except (LLMError, ValueError) as error:
+            # A busy provider will not answer smaller requests either.
+            if len(groups) == 1 or getattr(error, "status_code", None) in {401, 403, 429}:
+                raise
+            logger.info("Fixing everything at once failed (%s); fixing part by part", error)
+            for issues in groups.values():
+                try:
+                    candidate = _patched_by_ai(candidate, issues, client)
+                except (LLMError, ValueError) as part_error:
+                    logger.info("One flagged part was not fixed: %s", part_error)
+            if candidate is plan:
+                raise
+    elif not any(flagged.recheck_only for flagged in payload.places):
+        raise ValueError("None of these places can be corrected by the AI.")
     if candidate is plan:
-        raise ValueError("Patch produced no changes.")
+        candidate = plan.model_copy(update={"id": uuid4().hex, "parent_id": plan.id}, deep=True)
+        summary = "AI kiểm tra lại các câu vừa sửa."
+    else:
+        summary = f"AI sửa {len(payload.places)} chỗ được báo trong Kết quả kiểm tra."
+    return _review_and_save(
+        sid, plan, candidate, [summary], client=client, started=started, usage_before=usage_before,
+        only_questions=_questions_at(plan, payload.places),
+    )
+
+
+def _questions_at(plan: LessonPlan, places: Sequence[FlaggedPlace]) -> set[str] | None:
+    """The IDs of the questions to solve again, or None when these places need a review of the whole plan."""
+    ids = set()
+    for flagged in places:
+        kind, _, name = flagged.place.partition("-")
+        if kind == "tier" and flagged.recheck_only:
+            ids.update(f"{activity.id}.{name}" for activity in plan.activities if any(t.tier == name for t in activity.tiers))
+        elif kind == "exit" and any(item.id == name for item in plan.exit_ticket):
+            ids.add(name)
+        else:
+            return None
+    return ids
+
+
+def _still_applies(issue: Issue, before: LessonPlan, now: LessonPlan, checked_again: set[str]) -> bool:
+    """Whether a finding of an earlier review is about text that is still the same."""
+    path = issue.field_path or ""
+    place = re.match(r"(activities|exit_ticket)\[(\d+)\]\.?(.*)", path)
+    if place and place[1] == "exit_ticket":
+        index = slice(int(place[2]), int(place[2]) + 1)
+        current = now.exit_ticket[index]
+        return before.exit_ticket[index] == current and all(item.id not in checked_again for item in current)
+    index = int(place[2]) if place else next(
+        (idx for idx, activity in enumerate(now.activities) if activity.id == issue.activity_id), None,
+    )
+    if index is not None:
+        if index >= min(len(before.activities), len(now.activities)):
+            return False
+        tier = re.match(r"tiers\[(\d+)\]", place[3] if place else path)
+        activity = now.activities[index]
+        if tier and any(f"{activity.id}.{item.tier}" in checked_again for item in activity.tiers[int(tier[1]):int(tier[1]) + 1]):
+            return False
+        return _is_same_part(before.activities[index], activity, place[3] if place else path)
+    field = re.split(r"[.\[]", path)[0]
+    return field not in LessonPlan.model_fields or getattr(before, field) == getattr(now, field)
+
+
+def _check_questions_again(
+    plan: LessonPlan, reviewed: VersionSnapshot, ids: set[str], client: Any,
+) -> ReviewResult:
+    """Solve only these questions again and keep what the last review said about everything that did not change.
+
+    A full review costs four requests, and may call an answer nobody touched wrong the second time.
+    """
+    asked = plan.model_copy(update={
+        "activities": [
+            activity.model_copy(update={"tiers": [t for t in activity.tiers if f"{activity.id}.{t.tier}" in ids]})
+            for activity in plan.activities
+        ],
+        "exit_ticket": [item for item in plan.exit_ticket if item.id in ids],
+    })
+    solutions = critic.solve_questions(asked, llm=client)
+    verdicts = critic.compare_answers(asked, solutions, llm=client)
+    fresh = settle_answers(plan, ReviewResult(passed=True, answer_checks=verdicts), solutions)
+    before = {question.id: question for question in plan_questions(reviewed.plan)}
+    unchanged = {question.id for question in plan_questions(plan) if before.get(question.id) == question} - ids
+    issues = [
+        *(issue for issue in reviewed.review.issues if _still_applies(issue, reviewed.plan, plan, ids)), *fresh.issues,
+    ]
+    blocking = sum(issue.severity == "critical" for issue in issues)
+    return reviewed.review.model_copy(update={
+        "answer_checks": [
+            *(verdict for verdict in reviewed.review.answer_checks if verdict.id in unchanged), *fresh.answer_checks,
+        ],
+        "issues": issues, "blocking_count": blocking, "passed": blocking == 0,
+    })
+
+
+def _review_and_save(
+    sid: str,
+    plan: LessonPlan,
+    candidate: LessonPlan,
+    diff_summary: list[str],
+    *,
+    client: Any,
+    started: float,
+    usage_before: TokenUsage,
+    only_questions: set[str] | None = None,
+) -> tuple[LessonPlan, VersionSnapshot]:
+    """Check an AI edit the way a new plan is checked, then save it as the next version.
+
+    When only questions changed, solving those again is enough. A finished edit is kept even if the provider
+    refuses the check; the page then shows its answers as not checked yet.
+    """
+    # Warnings describe the version before this edit; the reviewer would report them again.
+    candidate = candidate.model_copy(update={"warnings": []})
 
     hard_issues: list[Issue] = []
     math_results: list[Any] = []
@@ -816,10 +1213,23 @@ def _apply_ai_local_edit(
 
     syllabus_map = _load_syllabus_map()
     if plan.lesson_id and plan.lesson_id in syllabus_map:
-        context = retrieve_context(plan.lesson_id, plan.profile)
+        reviewed = _latest_checks(sid, plan)[1] if only_questions else None
+        # Solving questions again needs no textbook excerpts, only the list of sources a plan may name.
+        context = (
+            full_scope_context(plan.lesson_id, plan.profile, syllabus=syllabus_map, chunks=list(_load_chunk_map().values()))
+            if reviewed else retrieve_context(plan.lesson_id, plan.profile)
+        )
         spec = _build_local_edit_spec(candidate, context)
         hard_issues, math_results = validators.run_validators_with_math(candidate, spec, context)
-        review = critic.review_lesson_plan(candidate, spec, context, hard_issues, llm=client)
+        try:
+            review = (
+                _check_questions_again(candidate, reviewed, only_questions, client) if reviewed
+                else critic.review_lesson_plan(candidate, spec, context, hard_issues, llm=client)
+            )
+        except (LLMError, ValueError) as error:
+            if candidate.activities == plan.activities and candidate.exit_ticket == plan.exit_ticket:
+                raise
+            logger.warning("The AI edit is saved without a new check: %s", error)
         review_status = decide_review_status(candidate, hard_issues, review, math_results)
     else:
         # Without a known lesson there is no scope to check and no Critic review.
@@ -832,7 +1242,7 @@ def _apply_ai_local_edit(
         *unchecked_answers_warning(candidate, review),
     ]
     if review_status == "NEEDS_REVIEW":
-        warnings.insert(0, "Giáo án sau chỉnh sửa cục bộ còn cảnh báo cần giáo viên rà soát.")
+        warnings.insert(0, "Sau khi sửa vẫn còn chỗ cần giáo viên rà soát.")
 
     existing_plans = history.list(sid)
     next_version = max((p.version for p in existing_plans), default=0) + 1
@@ -851,14 +1261,14 @@ def _apply_ai_local_edit(
             hard_issues=hard_issues,
             math_results=math_results,
             review=review,
-            patched_activity_ids=[target.id],
-            diff_summary=[f"Chỉnh sửa cục bộ AI hoạt động '{target.id}': {instruction}"],
+            patched_activity_ids=[
+                now.id for before, now in zip(plan.activities, candidate.activities) if before != now
+            ],
+            diff_summary=diff_summary,
         ),
     )
 
-    usage_after = getattr(client, "token_usage", TokenUsage())
-    if not isinstance(usage_after, TokenUsage):
-        usage_after = TokenUsage()
+    usage_after = _token_usage(client)
     delta_usage = TokenUsage(
         prompt_tokens=max(0, usage_after.prompt_tokens - usage_before.prompt_tokens),
         completion_tokens=max(0, usage_after.completion_tokens - usage_before.completion_tokens),
@@ -876,7 +1286,7 @@ def _apply_ai_local_edit(
         ),
         plan_id=saved_snapshot.plan.id,
     )
-    return saved_snapshot.plan, saved_snapshot, False, None
+    return saved_snapshot.plan, saved_snapshot
 
 
 @app.get("/api/sessions/snapshots", response_model=list[VersionSnapshot])
@@ -1016,14 +1426,14 @@ def patch_plan(
 def patch_activity(
     plan_id: str,
     activity_id: str,
-    patch: ActivityPatch,
+    patch: ActivityEdit,
     request: Request,
     response: Response,
 ):
     session = session_id(request, response)
     plan = get_plan(session, plan_id)
     _reject_personal_data(
-        patch.description, patch.teacher_action, patch.student_action, patch.expected_product, patch.shared_core,
+        patch.title, patch.description, patch.teacher_action, patch.student_action, patch.expected_product, patch.shared_core,
         *(text for tier in patch.tiers or [] for text in (tier.task, *tier.hints, tier.expected_product, tier.answer)),
     )
     try:
@@ -1043,6 +1453,60 @@ def rollback_plan(plan_id: str, request: Request, response: Response):
         return history.rollback(sid, plan_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Không tìm thấy phiên bản để khôi phục.") from None
+
+
+def _ai_failed_message(error: Exception) -> str:
+    if not isinstance(error, LLMError):
+        return _EDIT_REFUSED_MESSAGE
+    if error.reason in {"rate_limit_wait_too_long", "insufficient_quota"}:
+        return "Khóa AI đang dùng đã hết lượt gọi miễn phí lúc này. Giáo án vẫn giữ nguyên, bạn thử lại sau."
+    return "AI đang bận nên chưa sửa được. Giáo án vẫn giữ nguyên, bạn thử lại sau khoảng 1 phút."
+
+
+def _edited_message(text: str, snapshot: VersionSnapshot) -> str:
+    return text if snapshot.review else f"{text} {_NOT_CHECKED_MESSAGE}"
+
+
+_NOT_CHECKED_MESSAGE = "AI chưa kiểm tra lại được vì hết lượt gọi, bạn đọc lại phần này giúp."
+_EDIT_REFUSED_MESSAGE = (
+    "AI chưa sửa được theo yêu cầu này. Giáo án vẫn giữ nguyên. Bạn viết rõ muốn đổi câu nào, "
+    "đổi thành gì, hoặc bấm “Sửa” để tự sửa."
+)
+_NO_AI_MESSAGE = "Chưa cài AI nên chưa sửa được. Giáo án vẫn giữ nguyên, bạn bấm “Sửa” để tự sửa."
+
+
+@app.post("/api/plans/{plan_id}/fix-flagged", response_model=FixFlaggedResponse)
+def fix_flagged_places(plan_id: str, payload: FixFlaggedRequest, request: Request, response: Response):
+    """Let the AI correct the places of the check list, then check the whole plan again."""
+    sid = session_id(request, response)
+    plan = get_plan(sid, plan_id)
+    client = getattr(request.app.state, "llm_client", None)
+    if client is None:
+        return FixFlaggedResponse(message=_NO_AI_MESSAGE)
+    try:
+        updated_plan, snapshot = _fix_flagged_places(sid, plan, payload, client=client)
+    except (LLMError, ValueError, KeyError, RuntimeError) as exc:
+        logger.warning("AI could not fix the flagged places, the plan stays as it was: %s", exc)
+        return FixFlaggedResponse(message=_ai_failed_message(exc) if isinstance(exc, LLMError) else (
+            "AI chưa sửa được chỗ này. Giáo án vẫn giữ nguyên, bạn bấm “Sửa” ở đúng chỗ đó để tự sửa."
+        ))
+    return FixFlaggedResponse(plan=updated_plan, snapshot=snapshot)
+
+
+def _edit_exit_ticket(sid: str, plan: LessonPlan, instruction: str, client: Any) -> ChatEditResponse:
+    decision = RouteDecision(action="clarify")
+    if client is None or not plan.exit_ticket:
+        message = "Giáo án này chưa có câu kiểm tra cuối giờ." if client is not None else _NO_AI_MESSAGE
+        return ChatEditResponse(action="clarify", message=message, decision=decision)
+    try:
+        updated_plan, snapshot = _apply_ai_exit_edit(sid, plan, instruction, client=client)
+    except (LLMError, ValueError, KeyError, RuntimeError) as exc:
+        logger.warning("AI edit of the exit ticket failed, the plan stays as it was: %s", exc)
+        return ChatEditResponse(action="clarify", message=_ai_failed_message(exc), decision=decision)
+    return ChatEditResponse(
+        action="edit_activity", message=_edited_message("Đã sửa câu kiểm tra cuối giờ.", snapshot),
+        decision=decision, plan=updated_plan, snapshot=snapshot,
+    )
 
 
 @app.post("/api/plans/{plan_id}/chat-edit", response_model=ChatEditResponse)
@@ -1066,47 +1530,56 @@ def chat_edit_plan(
         objectives=payload.objectives,
         profile=payload.profile,
     )
-    decision: RouteDecision = request.app.state.request_router.route(routing_req, plan)
+    if payload.exit_ticket:
+        return _edit_exit_ticket(sid, plan, payload.text.strip(), getattr(request.app.state, "llm_client", None))
+    decision: RouteDecision = (
+        RouteDecision(action="replan")
+        if payload.whole_plan
+        else request.app.state.request_router.route(routing_req, plan)
+    )
 
     if decision.action == "edit_activity" and decision.activity_id:
         target = next((act for act in plan.activities if act.id == decision.activity_id), None)
         if target is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy hoạt động cần chỉnh sửa.")
+        target_name = _activity_name(plan, target)
 
         client = getattr(request.app.state, "llm_client", None)
         if client is not None:
             try:
-                updated_plan, saved_snapshot, needs_replan, replan_reason = _apply_ai_local_edit(
+                updated_plan, saved_snapshot = _apply_ai_local_edit(
                     sid,
                     plan,
                     target,
                     payload.text.strip(),
                     client=client,
                 )
-                if needs_replan:
-                    replan_decision = decision.model_copy(update={"action": "replan"})
-                    return ChatEditResponse(
-                        action="replan",
-                        activity_id=target.id,
-                        requires_confirmation=True,
-                        message=replan_reason
-                        or "Yêu cầu chỉnh sửa vượt phạm vi cục bộ và cần tái lập toàn cục giáo án. Vui lòng xác nhận.",
-                        decision=replan_decision,
-                        plan=None,
-                        snapshot=None,
-                    )
-                assert updated_plan is not None and saved_snapshot is not None
                 return ChatEditResponse(
                     action="edit_activity",
                     activity_id=target.id,
                     requires_confirmation=False,
-                    message=f"Đã chỉnh sửa cục bộ hoạt động '{target.title}' qua AI & kiểm định, lưu phiên bản v{saved_snapshot.version}.",
+                    message=_edited_message(f"Đã sửa {target_name}.", saved_snapshot),
                     decision=decision,
                     plan=updated_plan,
                     snapshot=saved_snapshot,
                 )
             except (LLMError, ValueError, KeyError, RuntimeError) as exc:
-                logger.warning("AI local edit failed, falling back to deterministic patch: %s", exc)
+                logger.warning("AI local edit failed, the plan stays as it was: %s", exc)
+                return ChatEditResponse(
+                    action="clarify",
+                    activity_id=target.id,
+                    message=_ai_failed_message(exc),
+                    decision=decision,
+                )
+
+        if _CORRECTION_REQUEST_RE.search(_normalize_ascii(payload.text)):
+            # A correction noted in the text corrects nothing.
+            return ChatEditResponse(
+                action="clarify",
+                activity_id=target.id,
+                message=_NO_AI_MESSAGE,
+                decision=decision,
+            )
 
         updated_desc = f"{target.description.rstrip()} [Điều chỉnh theo yêu cầu GV: {payload.text.strip()}]"
         updated_plan = _apply_activity_patch(
@@ -1118,15 +1591,15 @@ def chat_edit_plan(
             sid,
             updated_plan,
             target.id,
-            [f"Chỉnh sửa cục bộ hoạt động '{target.id}': {payload.text.strip()}"],
+            [f"Ghi chú vào {target_name}: {payload.text.strip()}"],
         )
         return ChatEditResponse(
             action="edit_activity",
             activity_id=target.id,
             requires_confirmation=False,
             message=(
-                f"Đã ghi chú yêu cầu vào hoạt động '{target.title}' và lưu bản nháp v{saved_snapshot.version}. "
-                "AI chưa viết lại nội dung, giáo viên cần tự chỉnh phần này."
+                f"Chưa cài AI nên yêu cầu chỉ được ghi chú vào {target_name}. "
+                "Nội dung chưa được viết lại, bạn cần tự sửa phần này."
             ),
             decision=decision,
             plan=saved_snapshot.plan,
@@ -1138,10 +1611,7 @@ def chat_edit_plan(
             return ChatEditResponse(
                 action="replan",
                 requires_confirmation=True,
-                message=(
-                    decision.message
-                    or "Yêu cầu này làm thay đổi bài học, mục tiêu hoặc cấu hình toàn lớp và cần tái lập toàn cục giáo án. Vui lòng xác nhận để tạo lại."
-                ),
+                message=decision.message or REPLAN_NOTICE,
                 decision=decision,
                 plan=None,
                 snapshot=None,
@@ -1160,7 +1630,7 @@ def chat_edit_plan(
             return ChatEditResponse(
                 action="replan",
                 requires_confirmation=False,
-                message=f"Đã tái lập toàn cục giáo án qua Multi-Agent và lưu phiên bản v{saved_snapshot.version}.",
+                message="Đã soạn lại cả giáo án.",
                 decision=decision,
                 plan=saved_plan,
                 snapshot=saved_snapshot,
@@ -1179,13 +1649,13 @@ def chat_edit_plan(
                 version=next_version,
                 plan=replanned.model_copy(update={"version": next_version}),
                 patched_activity_ids=[act.id for act in replanned.activities],
-                diff_summary=[f"Tái lập toàn cục giáo án ({next_lesson}): {payload.text.strip()}"],
+                diff_summary=[f"Soạn lại cả giáo án: {payload.text.strip()}"],
             ),
         )
         return ChatEditResponse(
             action="replan",
             requires_confirmation=False,
-            message=f"Đã tái lập toàn cục giáo án và lưu phiên bản v{saved_snapshot.version}.",
+            message="Đã soạn lại cả giáo án.",
             decision=decision,
             plan=saved_snapshot.plan,
             snapshot=saved_snapshot,
@@ -1388,17 +1858,26 @@ def ask(question: QARequest, request: Request):
     history_payload = [{"role": t.role, "content": t.content} for t in question.history]
     turns_used = len(history_payload)
     client = getattr(request.app.state, "llm_client", None)
+
+    def ask_ai(lesson_id: str | None) -> ChatAnswer:
+        if history_payload:
+            return answer_qa_with_history(question.text, history=history_payload, lesson_id=lesson_id)
+        return answer_qa(question.text, lesson_id=lesson_id)
+
     if client is not None:
         try:
+            found_elsewhere = False
             with qa_llm_override(client):
-                if history_payload:
-                    result = answer_qa_with_history(
-                        question.text,
-                        history=history_payload,
-                        lesson_id=question.lesson_id,
-                    )
-                else:
-                    result = answer_qa(question.text, lesson_id=question.lesson_id)
+                result = ask_ai(question.lesson_id)
+                if (
+                    result.abstained
+                    and question.lesson_id in _load_syllabus_map()
+                    and _detect_out_of_scope_reason(question.text) is None
+                ):
+                    # The teacher may ask about another lesson than the selected one, and the textbook has it.
+                    wider = ask_ai(None)
+                    if not wider.abstained:
+                        result, found_elsewhere = wider, True
             source_summary = None
             if result.citations:
                 first = result.citations[0]
@@ -1411,6 +1890,7 @@ def ask(question: QARequest, request: Request):
                 "source": source_summary,
                 "citations": [cit.model_dump(mode="json") for cit in result.citations],
                 "scoped_lesson_id": result.scoped_lesson_id,
+                "found_elsewhere": found_elsewhere,
                 "history_turns_used": turns_used,
             }
         except Exception as exc:

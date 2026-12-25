@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, exportUrl } from "./api";
-import DocxEditorView from "./DocxEditorView";
+import { buildChecks } from "./checks";
+import DocxEditorView, { phaseDisplayTitle } from "./DocxEditorView";
 import MathText from "./MathText";
 import Parabola from "./Parabola";
 
@@ -11,10 +12,66 @@ const groups = [
 ];
 const DURATION_PRESETS = [45, 90];
 const DISTRIBUTION_PRESETS = [
-  { id: "balanced", label: "Cân bằng", ratio: "30/50/20", support_pct: 30, standard_pct: 50, extension_pct: 20 },
-  { id: "support", label: "Hỗ trợ nhiều", ratio: "50/40/10", support_pct: 50, standard_pct: 40, extension_pct: 10 },
-  { id: "advanced", label: "Khá giỏi", ratio: "10/50/40", support_pct: 10, standard_pct: 50, extension_pct: 40 },
+  { id: "support", label: "Nhiều em cần hỗ trợ", support_pct: 50, standard_pct: 40, extension_pct: 10 },
+  { id: "balanced", label: "Cân bằng", support_pct: 30, standard_pct: 50, extension_pct: 20 },
+  { id: "advanced", label: "Nhiều em khá giỏi", support_pct: 10, standard_pct: 50, extension_pct: 40 },
 ];
+
+// Same rounding as the lesson-writing step, so the page and the plan name the same group sizes.
+function studentsPerGroup(profile) {
+  const size = Number(profile.class_size) || 0;
+  const support = Math.round((size * Number(profile.support_pct)) / 100);
+  const extension = Math.round((size * Number(profile.extension_pct)) / 100);
+  return { support, standard: Math.max(0, size - support - extension), extension };
+}
+
+// The server reports no progress. These are typical start times, so steps are shown as expected, never as done.
+const GENERATION_STAGES = [
+  [0, "Tìm nội dung SGK"],
+  [4, "Soạn giáo án"],
+  [15, "Giải lại đáp án"],
+  [40, "Phản biện và sửa lỗi"],
+];
+
+function formatDuration(seconds) {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return minutes > 0 ? `${minutes} phút ${String(rest).padStart(2, "0")} giây` : `${rest} giây`;
+}
+
+const FIX_STAGES = [
+  [0, "AI đang giải lại và sửa các chỗ được báo"],
+  [12, "Kiểm tra lại đáp án và giáo án"],
+];
+const FIX_AGAIN_STAGES = [
+  [0, "Còn chỗ chưa đúng, AI đang sửa thêm một lần"],
+  [12, "Kiểm tra lại đáp án và giáo án"],
+];
+const EDIT_NOTE = "Thường dưới 1 phút, có lúc lâu hơn vì phải chờ lượt gọi AI.";
+const EDIT_STAGES = [
+  [0, "AI đang viết lại phần này"],
+  [4, "Kiểm tra lại đáp án và giáo án"],
+];
+
+function GenerationProgress({ stages = GENERATION_STAGES, note = "Thường mất 2–4 phút. Bạn cứ để trang này mở." }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => setElapsed(Math.round((Date.now() - startedAt) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const current = stages.filter(([start]) => elapsed >= start).length - 1;
+  return (
+    <div className="progress-card" role="status">
+      <strong>{stages[current][1]}…</strong>
+      <div className="progress-steps" aria-hidden="true">
+        {stages.map(([, label], idx) => <span key={label} className={idx <= current ? "on" : ""} />)}
+      </div>
+      <p><span aria-hidden="true">{formatDuration(elapsed)} · </span>{note}</p>
+    </div>
+  );
+}
+
 const previewTabs = {
   activities: "Tiến trình",
   objectives: "Mục tiêu & Điều phối",
@@ -72,197 +129,13 @@ const perspectiveLabels = {
   extension: "Nhóm C · Mở rộng",
   teacher: "Giáo viên điều phối",
 };
-const mathStatusLabels = {
-  PASS: "PASS",
-  FAIL: "FAIL",
-  UNSUPPORTED: "Chưa hỗ trợ tự động",
-  ERROR: "Lỗi kiểm toán",
-};
-const mathProblemTypeLabels = {
-  quadratic_vertex: "Đỉnh parabol",
-  quadratic_roots: "Nghiệm tam thức bậc hai",
-  combinatorics: "Hoán vị · Chỉnh hợp · Tổ hợp",
-  binomial_term: "Nhị thức Newton",
-  classical_probability: "Xác suất cổ điển",
-  finite_set: "Tập hợp hữu hạn",
-  sample_stats: "Số đặc trưng mẫu số liệu",
-  linear_inequality_point: "Miền nghiệm BPT bậc nhất",
-  numeric_expression: "Biểu thức số học",
-  unsupported: "Bài tự luận / thực tế",
-};
 const severityLabels = {
   critical: "Chặn",
   major: "Quan trọng",
   minor: "Nhẹ",
 };
 
-const WARNING_CODE_MESSAGES = {
-  TIME_BUDGET_EXCEEDED:
-    "Tổng thời lượng các hoạt động và thời gian đệm đang vượt ngân sách tiết học — bạn có thể rút ngắn một hoạt động.",
-  INSUFFICIENT_BUFFER:
-    "Thời gian đệm dự phòng hơi ít so với thời lượng tiết học — nên cân nhắc chừa vài phút xử lý tình huống.",
-  MATH_VERIFICATION_UNSUPPORTED:
-    "Một số bài tập mở/thực tế chưa thuộc dạng kiểm chứng tự động — giáo viên vui lòng soát nhanh đáp án.",
-  MATH_VERIFICATION_FAILED:
-    "Phát hiện một số phép tính có thể sai đáp số — hãy kiểm tra lại trong tab Kiểm định trước khi dạy.",
-  ANSWER_INCORRECT:
-    "Hệ thống giải lại và thấy có đáp án chưa đúng — hãy xem tab Kiểm định và sửa trước khi dạy.",
-  ARITHMETIC_ERROR:
-    "Có phép tính trong đáp án cho kết quả sai — hãy xem tab Kiểm định và tính lại.",
-  ANSWER_NOT_CHECKED:
-    "Một số đáp án chưa được giải kiểm lại — giáo viên vui lòng tự giải các câu này.",
-  MATH_VERIFICATION_ERROR:
-    "Không kiểm chứng tự động được một biểu thức toán — giáo viên nên kiểm tra thủ công câu đó.",
-  MATH_TASK_SPEC_MISMATCH:
-    "Đề bài và thông số kiểm chứng toán chưa thật sự khớp — giáo viên vui lòng đối chiếu lại đáp án.",
-  WORKFLOW_PATCH:
-    "Bước tự động tinh chỉnh gặp gián đoạn kết nối API; hệ thống đang giữ bản đã đánh giá tốt nhất để bạn rà soát.",
-  WORKFLOW_REVIEW:
-    "Bước phản biện tự động chưa hoàn tất do gián đoạn API; giáo án đã tạo xong nhưng nên soát lại trước khi lên lớp.",
-  SCOPE_KEYWORD_WARNING:
-    "Có từ khóa có thể vượt nhẹ phạm vi chương trình hiện tại — bạn nên rà lại trong tab Kiểm định.",
-  UNCOVERED_OBJECTIVE:
-    "Một số mục tiêu bài học chưa được phủ đầy đủ trong các hoạt động — nên bổ sung nếu cần.",
-  UNKNOWN_OBJECTIVE_ID:
-    "Liên kết mã mục tiêu bài học có chỗ chưa đồng bộ — vui lòng xem nhanh mục Mục tiêu & Điều phối.",
-  INVALID_CITATION:
-    "Một vài trích dẫn nguồn SGK chưa hợp lệ — hãy kiểm tra lại trong tab Nguồn SGK.",
-  ANSWER_LEAK_IN_STUDENT_TEXT:
-    "Có gợi ý hoặc đề bài ghi sẵn đáp án — hệ thống sẽ ẩn câu đó trong phiếu học sinh, bạn nên viết lại.",
-};
-
-const CHECK_LEVEL_META = {
-  must_fix: { label: "Cần sửa trước khi dạy", className: "must-fix", rank: 0 },
-  should_check: { label: "Nên kiểm tra kỹ", className: "should-check", rank: 1 },
-  quick_look: { label: "Soát nhanh", className: "quick-look", rank: 2 },
-};
-
-const ISSUE_TEACHER_GUIDE = {
-  ANSWER_INCORRECT: {
-    title: "Đáp án hiện tại có thể bị sai",
-    action: "Tự giải lại câu này và sửa lại đáp án trước khi dạy.",
-    level: "must_fix",
-  },
-  ARITHMETIC_ERROR: {
-    title: "Có phép tính bị tính sai trong đáp án",
-    action: "Tính lại từng bước số học trong lời giải rồi cập nhật lại kết quả.",
-    level: "must_fix",
-  },
-  MATH_VERIFICATION_FAILED: {
-    title: "Phép tính tự kiểm báo đáp số không khớp",
-    action: "Đối chiếu lại đề bài và từng bước tính trong đáp án.",
-    level: "must_fix",
-  },
-  MATH_VERIFICATION_ERROR: {
-    title: "Chưa tính kiểm được một biểu thức toán",
-    action: "Tự kiểm tra nhanh kết quả câu toán này bằng tay hoặc máy tính.",
-    level: "should_check",
-  },
-  MATH_TASK_SPEC_MISMATCH: {
-    title: "Đề bài và phép tính tự kiểm chưa khớp số",
-    action: "Đối chiếu lại số liệu trong đề bài và đáp án để chắc chắn không lệch dữ kiện.",
-    level: "should_check",
-  },
-  MATH_VERIFICATION_UNSUPPORTED: {
-    title: "Câu lý thuyết / bài tập mở chưa kiểm tự động được",
-    action: "Soát nhanh lại đề bài và đáp án trước khi in phiếu.",
-    level: "quick_look",
-  },
-  ANSWER_NOT_CHECKED: {
-    title: "Câu này chưa được giải kiểm lại",
-    action: "Giáo viên tự giải nhanh để xác nhận đáp án đúng.",
-    level: "should_check",
-  },
-  ANSWER_LEAK_IN_STUDENT_TEXT: {
-    title: "Đề bài hoặc gợi ý có thể làm lộ đáp án",
-    action: "Kiểm tra lại câu chữ phần học sinh xem có vô tình ghi sẵn kết quả không.",
-    level: "should_check",
-  },
-  TIME_BUDGET_EXCEEDED: {
-    title: "Tổng thời lượng vượt quá số phút tiết học",
-    action: "Rút ngắn thời gian ở một hoạt động để đủ thời gian dự phòng.",
-    level: "must_fix",
-  },
-  INSUFFICIENT_BUFFER: {
-    title: "Thời gian dự phòng hơi ít",
-    action: "Nên chừa thêm vài phút để chuyển ý và hỗ trợ học sinh.",
-    level: "quick_look",
-  },
-  UNCOVERED_OBJECTIVE: {
-    title: "Chưa đủ hoạt động phủ mục tiêu bài học",
-    action: "Kiểm tra lại xem mục tiêu này đã được dạy hoặc luyện tập chưa.",
-    level: "should_check",
-  },
-  UNKNOWN_OBJECTIVE_ID: {
-    title: "Liên kết mục tiêu bài học chưa đồng bộ",
-    action: "Xem lại bảng mục tiêu và gắn lại hoạt động phù hợp.",
-    level: "quick_look",
-  },
-  SCOPE_KEYWORD_WARNING: {
-    title: "Có thể chứa kiến thức vượt khung bài hiện tại",
-    action: "Đọc lại để chắc chắn không dùng khái niệm học sinh chưa học.",
-    level: "should_check",
-  },
-  STIGMATIZING_LABEL: {
-    title: "Cách gọi nhóm học sinh chưa phù hợp",
-    action: "Đổi sang nhãn trung tính: Hỗ trợ / Tiêu chuẩn / Mở rộng.",
-    level: "should_check",
-  },
-  CITATION_OUT_OF_SCOPE: {
-    title: "Trích dẫn SGK nằm ngoài phạm vi bài đã học",
-    action: "Kiểm tra lại nguồn SGK và thay bằng mục phù hợp với bài hiện tại.",
-    level: "should_check",
-  },
-  CITATION_NOT_FOUND: {
-    title: "Có mã nguồn SGK không tồn tại",
-    action: "Xóa hoặc kiểm tra lại trích dẫn trong danh mục nguồn SGK.",
-    level: "should_check",
-  },
-  CITATION_PAGE_MISMATCH: {
-    title: "Số trang sách giáo khoa ghi chưa khớp",
-    action: "Đối chiếu lại số trang in trên SGK trước khi dạy.",
-    level: "quick_look",
-  },
-  MISSING_CITATIONS: {
-    title: "Thiếu trích dẫn nguồn sách giáo khoa",
-    action: "Gắn bổ sung nguồn SGK để dễ đối chiếu khi giảng bài.",
-    level: "quick_look",
-  },
-  INVALID_CITATION: {
-    title: "Có trích dẫn nguồn SGK chưa hợp lệ",
-    action: "Mở tab Nguồn SGK để rà lại các mục trích dẫn.",
-    level: "should_check",
-  },
-  MISSING_REQUIRED_TIER: {
-    title: "Thiếu một mức trong phiếu học tập phân hóa",
-    action: "Kiểm tra phiếu 3 tầng đã có đủ các nhóm theo tỷ lệ lớp chưa.",
-    level: "must_fix",
-  },
-  MISSING_DIFFERENTIATED_ACTIVITY: {
-    title: "Thiếu hoạt động luyện tập phân hóa 3 tầng",
-    action: "Bổ sung phần nhiệm vụ phân hóa cho các nhóm học sinh.",
-    level: "must_fix",
-  },
-  EXIT_TICKET_ANSWER_FORMAT: {
-    title: "Cách ghi đáp án cuối giờ chưa đồng nhất",
-    action: "Soát lại chữ cái đáp án (nên ghi gọn dạng A, B, C hoặc D).",
-    level: "quick_look",
-  },
-  WORKFLOW_PATCH: {
-    title: "Bước tự sửa lỗi bị gián đoạn",
-    action: "Hệ thống đang giữ bản đã đánh giá tốt nhất; bạn rà lại trước khi in.",
-    level: "should_check",
-  },
-  WORKFLOW_REVIEW: {
-    title: "Bước rà soát tự động chưa chạy xong",
-    action: "Giáo án đã tạo xong nhưng bạn nên đọc kỹ toàn bộ trước khi dạy.",
-    level: "should_check",
-  },
-};
-
 const HAS_MATH_SYNTAX_RE = /\$|\\[a-zA-Z]+|\^|_|(?:sqrt|frac)\s*[\[{]/;
-const EXCERPT_MATH_SPAN_RE =
-  /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$/g;
 
 function LiveMathPreview({ label = "Xem trước công thức đã biên dịch", text, alwaysShow = false }) {
   const clean = String(text || "").trim();
@@ -274,488 +147,6 @@ function LiveMathPreview({ label = "Xem trước công thức đã biên dịch"
       <div><MathText text={clean} /></div>
     </div>
   );
-}
-
-function shortExcerpt(text, maxLen = 72) {
-  const clean = String(text || "").replace(/\s+/g, " ").trim();
-  if (!clean) return "";
-  if (clean.length <= maxLen) return clean;
-  let cut = maxLen - 1;
-  const re = new RegExp(EXCERPT_MATH_SPAN_RE.source, "g");
-  let match;
-  while ((match = re.exec(clean)) !== null) {
-    const start = match.index;
-    const end = match.index + match[0].length;
-    if (start < cut && end > cut) {
-      cut = end <= maxLen + 40 ? end : start;
-      break;
-    }
-    if (start >= cut) break;
-  }
-  const head = clean.slice(0, cut).trim();
-  return cut < clean.length ? `${head}…` : head;
-}
-
-function fieldPartLabel(pathStr) {
-  const p = String(pathStr || "").toLowerCase();
-  if (p.includes("verification")) return "Đề bài & đáp án";
-  if (p.includes("answer")) return "Đáp án";
-  if (p.includes("hint")) return "Gợi ý";
-  if (p.includes("expected_product")) return "Sản phẩm dự kiến";
-  if (p.includes("task")) return "Đề bài";
-  if (p.includes("minute")) return "Thời lượng";
-  if (p.includes("objective")) return "Mục tiêu";
-  return "";
-}
-
-function resolveCheckTarget(plan, { code, activity_id, field_path, tier, questionId } = {}) {
-  const activities = plan?.activities || [];
-  const exitItems = plan?.exit_ticket || [];
-  const rawPath = String(field_path || "").trim();
-  const part = fieldPartLabel(rawPath);
-
-  // Exit Ticket matching
-  let resolvedExitId = questionId && /^et/i.test(String(questionId)) ? String(questionId) : null;
-  if (!resolvedExitId) {
-    const etIdxMatch = rawPath.match(/^exit_ticket\[(\d+)\]/i);
-    if (etIdxMatch) {
-      const idx = Number(etIdxMatch[1]);
-      resolvedExitId = exitItems[idx]?.id || `ET${idx + 1}`;
-    } else if (/^exit_ticket/i.test(rawPath)) {
-      const etIdMatch = rawPath.match(/^exit_ticket\[([^\]]+)\]/i);
-      if (etIdMatch) resolvedExitId = etIdMatch[1];
-    }
-  }
-  if (!resolvedExitId && String(code || "").toUpperCase().startsWith("EXIT_TICKET")) {
-    return {
-      location: "Phiếu 3 tầng · Câu kiểm tra cuối giờ (Exit Ticket)",
-      targetTab: "worksheet",
-      targetActivityId: null,
-      targetAnchor: exitItems[0]?.id ? `exit-${exitItems[0].id}` : "exit-section",
-      jumpLabel: "Mở câu cuối giờ →",
-    };
-  }
-  if (resolvedExitId) {
-    const displayId = resolvedExitId.toUpperCase();
-    return {
-      location: `Phiếu 3 tầng · Câu kiểm tra cuối giờ ${displayId}${part ? ` — ${part}` : ""}`,
-      targetTab: "worksheet",
-      targetActivityId: null,
-      targetAnchor: `exit-${resolvedExitId}`,
-      jumpLabel: `Mở câu ${displayId} →`,
-    };
-  }
-
-  // Activity lookup
-  let actIndex = -1;
-  if (activity_id) {
-    actIndex = activities.findIndex((a) => a.id === activity_id);
-  }
-  if (actIndex === -1) {
-    const actMatch = rawPath.match(/^activities\[(\d+)\]/i);
-    if (actMatch) {
-      const idx = Number(actMatch[1]);
-      if (idx >= 0 && idx < activities.length) actIndex = idx;
-    }
-  }
-  const act = actIndex >= 0 ? activities[actIndex] : null;
-
-  // Tier lookup
-  let resolvedTier = tier || null;
-  if (!resolvedTier) {
-    const tierMatch = rawPath.match(/tiers\[(\d+)\]/i);
-    if (tierMatch && act?.tiers) {
-      const tIdx = Number(tierMatch[1]);
-      resolvedTier = act.tiers[tIdx]?.tier || null;
-    } else if (questionId && String(questionId).includes(".")) {
-      const maybeTier = String(questionId).split(".").pop();
-      if (tierMeta[maybeTier]) resolvedTier = maybeTier;
-    }
-  }
-  if (resolvedTier && tierMeta[resolvedTier]) {
-    const [tCode, tLabel] = tierMeta[resolvedTier];
-    return {
-      location: `Phiếu 3 tầng · Mức ${tCode} (${tLabel})${part ? ` — ${part}` : ""}`,
-      targetTab: "worksheet",
-      targetActivityId: null,
-      targetAnchor: `tier-${resolvedTier}`,
-      jumpLabel: `Mở Phiếu Mức ${tCode} →`,
-    };
-  }
-
-  // Plan-level targets
-  if (/pivot_rules/i.test(rawPath)) {
-    return {
-      location: "Mục tiêu & Điều phối · Phương án ứng biến (Live Pivot)",
-      targetTab: "objectives",
-      targetActivityId: null,
-      targetAnchor: "pivot-section",
-      jumpLabel: "Mở mục Điều phối →",
-    };
-  }
-  if (
-    /source_chunk_ids|^source$/i.test(rawPath) ||
-    ["CITATION_OUT_OF_SCOPE", "CITATION_NOT_FOUND", "CITATION_PAGE_MISMATCH", "MISSING_CITATIONS", "INVALID_CITATION"].includes(code)
-  ) {
-    return {
-      location: "Nguồn SGK · Danh mục trích dẫn",
-      targetTab: "sources",
-      targetActivityId: null,
-      targetAnchor: null,
-      jumpLabel: "Mở tab Nguồn SGK →",
-    };
-  }
-  if (
-    /^objectives$/i.test(rawPath) ||
-    ["UNCOVERED_OBJECTIVE", "UNKNOWN_OBJECTIVE_ID"].includes(code)
-  ) {
-    return {
-      location: "Mục tiêu & Điều phối · Mục tiêu bài học",
-      targetTab: "objectives",
-      targetActivityId: null,
-      targetAnchor: "objectives-section",
-      jumpLabel: "Mở mục Mục tiêu →",
-    };
-  }
-  if (["MISSING_REQUIRED_TIER", "MISSING_DIFFERENTIATED_ACTIVITY"].includes(code)) {
-    return {
-      location: "Phiếu 3 tầng · Bài tập phân hóa",
-      targetTab: "worksheet",
-      targetActivityId: null,
-      targetAnchor: null,
-      jumpLabel: "Mở Phiếu 3 tầng →",
-    };
-  }
-  if (act) {
-    const actNum = actIndex + 1;
-    return {
-      location: `Tiến trình · Hoạt động ${actNum}: ${act.title} (${act.minutes} phút)${part ? ` — ${part}` : ""}`,
-      targetTab: "activities",
-      targetActivityId: act.id,
-      targetAnchor: `activity-${act.id}`,
-      jumpLabel: `Mở Hoạt động ${actNum} →`,
-    };
-  }
-  if (code === "TIME_BUDGET_EXCEEDED" || code === "INSUFFICIENT_BUFFER") {
-    return {
-      location: "Tiến trình · Phân bổ thời lượng tiết học",
-      targetTab: "activities",
-      targetActivityId: null,
-      targetAnchor: null,
-      jumpLabel: "Mở tab Tiến trình →",
-    };
-  }
-  return {
-    location: "Toàn bộ giáo án",
-    targetTab: "activities",
-    targetActivityId: null,
-    targetAnchor: null,
-    jumpLabel: "Mở tab Tiến trình →",
-  };
-}
-
-function buildQuestionCheckRows(plan, snapshot) {
-  if (!plan) return [];
-  const answerChecks = snapshot?.review?.answer_checks || [];
-  const checkById = new Map();
-  for (const ac of answerChecks) {
-    if (ac?.id) checkById.set(String(ac.id).trim().toLowerCase(), ac);
-  }
-  const mathResults = snapshot?.math_results || [];
-  const mathByKey = new Map();
-  for (const mr of mathResults) {
-    if (mr?.activity_id && mr?.tier) {
-      mathByKey.set(`${mr.activity_id}.${mr.tier}`.toLowerCase(), mr);
-    }
-  }
-  const allIssues = [...(snapshot?.hard_issues || []), ...(snapshot?.review?.issues || [])];
-  const hasIssueFor = (predicate) => allIssues.filter(predicate);
-  const rows = [];
-
-  for (const act of plan.activities || []) {
-    for (let tIdx = 0; tIdx < (act.tiers || []).length; tIdx += 1) {
-      const task = act.tiers[tIdx];
-      const key = `${act.id}.${task.tier}`.toLowerCase();
-      const [tCode, tLabel] = tierMeta[task.tier] || ["?", task.tier];
-      const ac = checkById.get(key) || null;
-      const mr = mathByKey.get(key) || null;
-      const relatedIssues = hasIssueFor((issue) => {
-        const fp = String(issue.field_path || "").toLowerCase();
-        const sameAct = !issue.activity_id || issue.activity_id === act.id;
-        return sameAct && (fp.includes(`tiers[${tIdx}]`) || fp.endsWith(`.${task.tier}`));
-      });
-      const codes = new Set(relatedIssues.map((i) => i.code));
-      const hasMustFix =
-        ac?.correct === false ||
-        mr?.status === "FAIL" ||
-        codes.has("ANSWER_INCORRECT") ||
-        codes.has("ARITHMETIC_ERROR") ||
-        codes.has("MATH_VERIFICATION_FAILED");
-      const hasShouldCheck =
-        mr?.status === "ERROR" ||
-        codes.has("MATH_TASK_SPEC_MISMATCH") ||
-        codes.has("ANSWER_LEAK_IN_STUDENT_TEXT") ||
-        codes.has("MATH_VERIFICATION_ERROR");
-      const hasUnsupported = mr?.status === "UNSUPPORTED" || codes.has("MATH_VERIFICATION_UNSUPPORTED");
-
-      let actionText = "Yên tâm dùng";
-      let actionTone = "ok";
-      if (hasMustFix) {
-        actionText = "Cần sửa";
-        actionTone = "fail";
-      } else if (hasShouldCheck) {
-        actionText = "Kiểm tra kỹ";
-        actionTone = "warn";
-      } else if (!ac && snapshot?.review) {
-        actionText = "Tự giải kiểm";
-        actionTone = "warn";
-      } else if (hasUnsupported) {
-        actionText = "Soát nhanh đáp án";
-        actionTone = "info";
-      }
-
-      rows.push({
-        id: `tier-${task.tier}-${act.id}`,
-        label: `Mức ${tCode} — ${tLabel}`,
-        excerpt: shortExcerpt(task.task),
-        answerStatus: ac ? (ac.correct ? "match" : "mismatch") : "unchecked",
-        sympyStatus: mr ? mr.status : null,
-        actionText,
-        actionTone,
-        targetTab: "worksheet",
-        targetAnchor: `tier-${task.tier}`,
-      });
-    }
-  }
-
-  for (let idx = 0; idx < (plan.exit_ticket || []).length; idx += 1) {
-    const item = plan.exit_ticket[idx];
-    const eid = item.id || `ET${idx + 1}`;
-    const ac = checkById.get(eid.toLowerCase()) || checkById.get(`et${idx + 1}`) || null;
-    const relatedIssues = hasIssueFor((issue) => {
-      const fp = String(issue.field_path || "").toLowerCase();
-      return fp.startsWith(`exit_ticket[${idx}]`) || fp.includes(eid.toLowerCase());
-    });
-    const codes = new Set(relatedIssues.map((i) => i.code));
-    const hasMustFix =
-      ac?.correct === false || codes.has("ANSWER_INCORRECT") || codes.has("ARITHMETIC_ERROR");
-    const hasQuick = codes.has("EXIT_TICKET_ANSWER_FORMAT");
-
-    let actionText = "Yên tâm dùng";
-    let actionTone = "ok";
-    if (hasMustFix) {
-      actionText = "Cần sửa";
-      actionTone = "fail";
-    } else if (!ac && snapshot?.review) {
-      actionText = "Tự giải kiểm";
-      actionTone = "warn";
-    } else if (hasQuick) {
-      actionText = "Soát định dạng";
-      actionTone = "info";
-    }
-
-    rows.push({
-      id: `exit-${eid}`,
-      label: `Câu cuối giờ ${eid}`,
-      excerpt: shortExcerpt(item.question),
-      answerStatus: ac ? (ac.correct ? "match" : "mismatch") : "unchecked",
-      sympyStatus: "NA",
-      actionText,
-      actionTone,
-      targetTab: "worksheet",
-      targetAnchor: `exit-${eid}`,
-    });
-  }
-
-  return rows;
-}
-
-function hasEnglishQuote(text) {
-  const quotes = String(text || "").match(/"([^"]+)"/g) || [];
-  return quotes.some((q) => {
-    const inner = q.slice(1, -1);
-    return !/[À-ỹ]/.test(inner) && (inner.match(/[A-Za-z]{2,}/g) || []).length >= 3;
-  });
-}
-
-function isMostlyEnglish(text) {
-  const value = String(text || "").trim();
-  if (!value) return false;
-  if (hasEnglishQuote(value)) return true;
-  if (/[À-ỹ]/.test(value)) return false;
-  const words = value.match(/[A-Za-z]{2,}/g) || [];
-  return words.length >= 4;
-}
-
-function buildTeacherCheckItems(plan, snapshot, auditIssues) {
-  if (!plan) return [];
-  const items = [];
-  const seenKeys = new Set();
-
-  const pushItem = (raw) => {
-    const rawFallback = raw.suggestion || raw.evidence || "";
-    const friendlyFallback =
-      rawFallback && !isMostlyEnglish(rawFallback)
-        ? rawFallback
-        : "Kiểm tra lại lời giải, phép so sánh hoặc kết luận ở mục này để khớp hoàn toàn với kết quả tính toán.";
-    const guide = ISSUE_TEACHER_GUIDE[raw.code] || {
-      title: "Mục này cần giáo viên xem lại",
-      action: friendlyFallback,
-      level: raw.severity === "critical" ? "must_fix" : raw.severity === "major" ? "should_check" : "quick_look",
-    };
-    const target = resolveCheckTarget(plan, raw);
-    const dedupeKey = `${raw.code}|${target.targetAnchor || target.location.replace(/ — .*$/, "")}`;
-    if (seenKeys.has(dedupeKey)) return;
-    seenKeys.add(dedupeKey);
-    items.push({
-      id: dedupeKey,
-      code: raw.code,
-      level: guide.level,
-      title: guide.title,
-      action: guide.action,
-      ...target,
-      jumpLabel: target.jumpLabel.replace(/^Mở /, "Sửa ngay ở ").replace("→", "↑"),
-    });
-  };
-
-  for (const issue of auditIssues || []) {
-    pushItem({
-      code: issue.code,
-      severity: issue.severity,
-      activity_id: issue.activity_id,
-      field_path: issue.field_path,
-      evidence: issue.evidence,
-      suggestion: issue.suggestion,
-    });
-  }
-
-  // Merge math_results if not already represented by an identical auditIssue
-  for (const mr of snapshot?.math_results || []) {
-    if (mr.status === "PASS") continue;
-    const code =
-      mr.status === "FAIL"
-        ? "MATH_VERIFICATION_FAILED"
-        : mr.status === "ERROR"
-          ? "MATH_VERIFICATION_ERROR"
-          : "MATH_VERIFICATION_UNSUPPORTED";
-    const target = resolveCheckTarget(plan, { code, activity_id: mr.activity_id, tier: mr.tier });
-    const existsForSameTier = items.some((it) => it.code === code && it.targetAnchor === target.targetAnchor);
-    if (!existsForSameTier) {
-      pushItem({ code, activity_id: mr.activity_id, tier: mr.tier });
-    }
-  }
-
-  // Merge answer_checks failures or missing checks
-  const answerChecks = snapshot?.review?.answer_checks || [];
-  const checkById = new Map();
-  for (const ac of answerChecks) {
-    if (ac?.id) checkById.set(String(ac.id).trim().toLowerCase(), ac);
-  }
-  for (const ac of answerChecks) {
-    if (ac?.correct === false) {
-      const idStr = String(ac.id || "");
-      const [partA, partB] = idStr.includes(".") ? idStr.split(".") : [null, null];
-      pushItem({
-        code: "ANSWER_INCORRECT",
-        activity_id: partA || null,
-        tier: partB || null,
-        questionId: idStr,
-      });
-    }
-  }
-  if (snapshot?.review) {
-    for (const act of plan.activities || []) {
-      for (const task of act.tiers || []) {
-        const key = `${act.id}.${task.tier}`.toLowerCase();
-        if (!checkById.has(key)) {
-          pushItem({ code: "ANSWER_NOT_CHECKED", activity_id: act.id, tier: task.tier, questionId: key });
-        }
-      }
-    }
-    for (let idx = 0; idx < (plan.exit_ticket || []).length; idx += 1) {
-      const eid = plan.exit_ticket[idx].id || `ET${idx + 1}`;
-      if (!checkById.has(eid.toLowerCase()) && !checkById.has(`et${idx + 1}`)) {
-        pushItem({ code: "ANSWER_NOT_CHECKED", questionId: eid });
-      }
-    }
-  }
-
-  items.sort((a, b) => (CHECK_LEVEL_META[a.level]?.rank ?? 9) - (CHECK_LEVEL_META[b.level]?.rank ?? 9));
-  return items;
-}
-
-function buildVerificationGates(plan, snapshot, questionRows, checkItems) {
-  const mustFixCore = checkItems.filter((it) =>
-    ["TIME_BUDGET_EXCEEDED", "UNCOVERED_OBJECTIVE", "MISSING_REQUIRED_TIER", "MISSING_DIFFERENTIATED_ACTIVITY", "CITATION_OUT_OF_SCOPE", "CITATION_NOT_FOUND"].includes(it.code),
-  );
-  const totalQ = questionRows.length;
-  const matchedQ = questionRows.filter((r) => r.answerStatus === "match").length;
-  const mismatchedQ = questionRows.filter((r) => r.answerStatus === "mismatch").length;
-
-  const mathItems = snapshot?.math_results || [];
-  const mathPass = mathItems.filter((m) => m.status === "PASS").length;
-  const mathFail = mathItems.filter((m) => m.status === "FAIL" || m.status === "ERROR").length;
-
-  const reviewAlerts = checkItems.filter((it) => it.level === "must_fix" || it.level === "should_check");
-
-  return [
-    {
-      label: "Khung giờ, mục tiêu & nguồn SGK",
-      status: mustFixCore.length === 0 ? "ok" : "fail",
-      detail: mustFixCore.length === 0 ? "Đạt yêu cầu" : `${mustFixCore.length} chỗ cần chỉnh`,
-    },
-    {
-      label: "Giải kiểm lại toàn bộ đáp án",
-      status: mismatchedQ > 0 ? "fail" : totalQ > 0 && matchedQ === totalQ ? "ok" : "warn",
-      detail: totalQ > 0 ? `${matchedQ}/${totalQ} câu khớp` : "Chưa có câu hỏi",
-    },
-    {
-      label: "Tính toán tự động (SymPy)",
-      status: mathFail > 0 ? "fail" : mathPass > 0 ? "ok" : "warn",
-      detail: mathItems.length > 0 ? `${mathPass}/${mathItems.length} tầng đạt` : "Chưa áp dụng",
-    },
-    {
-      label: "Cảnh báo cần giáo viên đối chiếu",
-      status: reviewAlerts.length === 0 ? "ok" : "warn",
-      detail: reviewAlerts.length === 0 ? "Không có" : `${reviewAlerts.length} chỗ cần xem kỹ`,
-    },
-  ];
-}
-
-function summarizeTeacherWarnings(warnings, reviewStatus) {
-  const list = Array.isArray(warnings) ? warnings : [];
-  const grouped = new Map();
-  const extras = [];
-
-  for (const raw of list) {
-    const text = String(raw || "").trim();
-    if (!text) continue;
-    const match = text.match(/^([A-Z][A-Z0-9_]+)\s*:\s*/);
-    if (match) {
-      const code = match[1];
-      if (!grouped.has(code)) {
-        grouped.set(
-          code,
-          WARNING_CODE_MESSAGES[code] ||
-            text.slice(match[0].length).trim() ||
-            text,
-        );
-      }
-      continue;
-    }
-    if (text.toLowerCase().includes("giáo án chưa qua đầy đủ kiểm định")) {
-      continue;
-    }
-    if (!extras.includes(text)) {
-      extras.push(text);
-    }
-  }
-
-  const result = [...grouped.values(), ...extras];
-  if (result.length === 0 && reviewStatus === "NEEDS_REVIEW") {
-    return ["Giáo án đã sẵn sàng nhưng vẫn cần giáo viên soát nhanh trước khi lên lớp."];
-  }
-  return result.slice(0, 4);
 }
 
 function Feedback({ message }) {
@@ -873,15 +264,14 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
   return (
     <details className="diagnostic-box">
       <summary>
-        <span>Chẩn đoán năng lực đầu giờ (Bloom)</span>
-        <small>Tùy chọn</small>
+        Khảo sát 5 phút đầu giờ
       </summary>
       <div className="diagnostic-body">
         <p className="muted-note">
-          Sinh 4 câu khảo sát 5 phút đầu giờ rồi nhập <strong>số lượng học sinh</strong> (không nhập tên, mã hay số điện thoại) để tự tính tỷ lệ 3 nhóm và lỗ hổng kiến thức.
+          Dùng khi chưa rõ sức học của lớp. Cho lớp làm 4 câu ngắn, nhập số em theo số câu đúng, trang sẽ tự chia 3 nhóm. Không nhập tên học sinh.
         </p>
         <button type="button" className="secondary-button" disabled={loadingQuiz} onClick={generateQuiz}>
-          {loadingQuiz ? "Đang sinh câu chẩn đoán…" : "Sinh bộ câu hỏi chẩn đoán 5 phút"}
+          {loadingQuiz ? "Đang soạn câu hỏi…" : "Soạn 4 câu khảo sát"}
         </button>
 
         {quiz?.questions?.length > 0 && (
@@ -913,12 +303,12 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
         )}
 
         <div className="diag-calibrate">
-          <span className="picker-label">Nhập số học sinh theo số câu đúng → Tự tính % A / B / C</span>
+          <span className="picker-label">Số em theo số câu làm đúng</span>
           <div className="three-fields">
             <NumberField
               id="diag-low"
               name="diag_low"
-              label="Mức A (đúng 0–1)"
+              label="Đúng 0–1 câu"
               unit="HS"
               min={0}
               max={100}
@@ -928,7 +318,7 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
             <NumberField
               id="diag-mid"
               name="diag_mid"
-              label="Mức B (đúng 2–3)"
+              label="Đúng 2–3 câu"
               unit="HS"
               min={0}
               max={100}
@@ -938,7 +328,7 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
             <NumberField
               id="diag-high"
               name="diag_high"
-              label="Mức C (đúng cả 4)"
+              label="Đúng cả 4"
               unit="HS"
               min={0}
               max={100}
@@ -958,7 +348,7 @@ function DiagnosticPanel({ selectedLessonId, currentLesson, profile, setProfile,
             </div>
           )}
           <button type="button" className="secondary-button diag-apply" disabled={calibrating} onClick={applyCalibration}>
-            {calibrating ? "Đang tính toán…" : "Áp dụng vào Hồ sơ lớp"}
+            {calibrating ? "Đang tính…" : "Chia nhóm theo kết quả này"}
           </button>
         </div>
         <Feedback message={resultNote} />
@@ -979,7 +369,6 @@ function Settings({
   setProfile,
   loading,
   generating,
-  traceSteps,
   onGenerate,
   message,
   clearMessage,
@@ -1001,13 +390,9 @@ function Settings({
       ) || null,
     [profile.support_pct, profile.standard_pct, profile.extension_pct],
   );
-  const advancedSummary = [
-    `${profile.class_size} HS`,
-    profile.equipment,
-    currentLesson?.objectives?.length ? `MT ${selectedObjectives.length}/${currentLesson.objectives.length}` : "",
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const [customDuration, setCustomDuration] = useState(false);
+  const showDurationInput = customDuration || !DURATION_PRESETS.includes(Number(profile.duration_min));
+  const groupSizes = studentsPerGroup(profile);
 
   function renderLessonOption(item) {
     return (
@@ -1024,10 +409,13 @@ function Settings({
     if (found) {
       setSelectedObjectives(found.objectives.map((o) => o.text));
     }
+    // What the class must review belongs to the lesson, and this field is in a closed box.
+    setProfile((previous) => ({ ...previous, learning_gap: "" }));
     clearMessage();
   }
 
   function applyDuration(minutes) {
+    setCustomDuration(false);
     setProfile((previous) => ({ ...previous, duration_min: minutes }));
     clearMessage();
   }
@@ -1056,15 +444,10 @@ function Settings({
 
   return (
     <section className="card settings" aria-labelledby="settings-title">
-      <div className="section-heading">
-        <span className="heading-icon" aria-hidden="true">≡</span>
-        <div>
-          <h2 id="settings-title">Thiết lập tiết học</h2>
-          <p>Chọn nhanh bài học và mức phân hóa, tinh chỉnh sâu khi cần.</p>
-        </div>
-      </div>
+      <h2 id="settings-title" className="sr-only">Thiết lập tiết học</h2>
       <form id="plan-form" onSubmit={onGenerate}>
-        <label htmlFor="lesson">Bài học / Ôn chương</label>
+        <h3 className="form-step"><span aria-hidden="true">1</span>Bài dạy</h3>
+        <label htmlFor="lesson" className="sr-only">Bài học hoặc ôn chương</label>
         {syllabus.length > 0 ? (
           <select id="lesson" className="lesson-select" value={selectedLessonId} onChange={handleLessonChange}>
             {vol1Lessons.length > 0 && (
@@ -1081,46 +464,50 @@ function Settings({
         ) : (
           <input id="lesson" className="lesson-select" value="Bài 16 · Hàm số bậc hai" readOnly />
         )}
-
-        <label htmlFor="duration" className="spaced-label">Thời lượng</label>
-        <div className="duration-row">
-          <div className="duration-presets" role="group" aria-label="Chọn nhanh thời lượng">
-            {DURATION_PRESETS.map((minutes) => (
+        <div className="duration-row" role="group" aria-label="Thời lượng tiết học">
+          {DURATION_PRESETS.map((minutes) => {
+            const active = !showDurationInput && Number(profile.duration_min) === minutes;
+            return (
               <button
                 key={minutes}
                 type="button"
-                className={`preset-pill${Number(profile.duration_min) === minutes ? " active" : ""}`}
-                aria-pressed={Number(profile.duration_min) === minutes}
+                className={`preset-pill${active ? " active" : ""}`}
+                aria-pressed={active}
                 onClick={() => applyDuration(minutes)}
               >
-                {minutes}p
+                {minutes} phút
               </button>
-            ))}
-          </div>
-          <div className="with-unit">
-            <input
-              id="duration"
-              name="duration_min"
-              type="number"
-              min={30}
-              max={120}
-              value={profile.duration_min}
-              onChange={change}
-              required
-            />
-            <span>phút</span>
-          </div>
+            );
+          })}
+          {showDurationInput ? (
+            <div className="with-unit">
+              <input
+                name="duration_min"
+                type="number"
+                min={30}
+                max={120}
+                value={profile.duration_min}
+                onChange={change}
+                aria-label="Số phút của tiết học"
+                autoFocus={customDuration}
+                required
+              />
+              <span>phút</span>
+            </div>
+          ) : (
+            <button type="button" className="preset-pill" onClick={() => setCustomDuration(true)}>Khác</button>
+          )}
         </div>
 
-        <label className="spaced-label">
-          Phân bố học sinh (A / B / C)
-          <small className={ratio !== 100 ? "invalid" : undefined}>
-            {activeDistPreset
-              ? activeDistPreset.ratio
-              : `Tùy chỉnh: ${profile.support_pct}/${profile.standard_pct}/${profile.extension_pct}%`}
-          </small>
-        </label>
-        <div className="preset-grid" role="group" aria-label="Chọn nhanh phân bố học sinh">
+        <h3 className="form-step"><span aria-hidden="true">2</span>Lớp của bạn</h3>
+        <div className="class-size-row">
+          <label htmlFor="size">Sĩ số</label>
+          <div className="with-unit">
+            <input id="size" name="class_size" type="number" min={1} max={100} value={profile.class_size} onChange={change} required />
+            <span>em</span>
+          </div>
+        </div>
+        <div className="preset-grid" role="group" aria-label="Sức học của lớp">
           {DISTRIBUTION_PRESETS.map((preset) => {
             const active = activeDistPreset?.id === preset.id;
             return (
@@ -1131,45 +518,46 @@ function Settings({
                 aria-pressed={active}
                 onClick={() => applyDistributionPreset(preset)}
               >
-                <strong>{preset.label}</strong>
-                <span>{preset.ratio}</span>
+                {preset.label}
               </button>
             );
           })}
         </div>
+        <div className="class-split">
+          <div className="distribution-bar" aria-hidden="true">
+            {groups.map(([id, key]) => <span key={id} hidden={Number(profile[key]) <= 0} style={{ flexGrow: Math.min(100, Math.max(0, Number(profile[key]))) }} />)}
+          </div>
+          <ul>
+            {groups.map(([id, key, label]) => (
+              <li key={id} className={`split-${id}`}><strong>{groupSizes[id]}</strong> {label}</li>
+            ))}
+          </ul>
+          <p>Mỗi nhóm có một phiếu bài tập riêng (nhóm 0% thì không có phiếu). Tỉ lệ này đổi cách chia nhóm và số em nhận từng phiếu, không đổi số câu hỏi.</p>
+        </div>
 
-        <label htmlFor="natural-request" className="spaced-label">Yêu cầu riêng / Lỗ hổng cần ôn <small>Không bắt buộc</small></label>
+        <h3 className="form-step"><span aria-hidden="true">3</span><label htmlFor="natural-request">Ghi chú thêm <small>không bắt buộc</small></label></h3>
         <textarea
           id="natural-request"
           rows={2}
           maxLength={600}
           value={naturalRequest}
           onChange={(event) => setNaturalRequest(event.target.value)}
-          placeholder="Ví dụ: Nhiều HS hay nhầm dấu đỉnh, tăng bài tập thực tế cho nhóm Tiêu chuẩn"
+          placeholder="Ví dụ: Nhiều em hay nhầm dấu ở tọa độ đỉnh, thêm bài thực tế"
         />
         <LiveMathPreview text={naturalRequest} />
 
         <button className="primary generate" type="submit" disabled={loading || generating}>
-          <span aria-hidden="true">✧</span>{generating ? "Đang tạo giáo án…" : "Tạo giáo án"}<span className="button-arrow" aria-hidden="true">→</span>
+          {generating ? "Đang tạo giáo án…" : "Tạo giáo án"}
         </button>
-        {traceSteps.length > 0 && (
-          <div className="trace-bar" aria-live="polite">
-            {traceSteps.map((step) => (
-              <span key={step.label} className={`trace-pill ${step.state}`}>{step.label}</span>
-            ))}
-          </div>
-        )}
+        {generating && <GenerationProgress />}
         <Feedback message={message} />
 
         <details className="diagnostic-box advanced-box">
-          <summary>
-            <span>Tùy chỉnh nâng cao</span>
-            <small>{advancedSummary}</small>
-          </summary>
+          <summary>Tùy chỉnh thêm</summary>
           <div className="diagnostic-body">
             {currentLesson && currentLesson.objectives?.length > 0 && (
               <div className="objectives-picker">
-                <span className="picker-label">Mục tiêu bài học ({selectedObjectives.length}/{currentLesson.objectives.length})</span>
+                <span className="picker-label">Mục tiêu muốn dạy ({selectedObjectives.length}/{currentLesson.objectives.length})</span>
                 {currentLesson.objectives.map((obj) => (
                   <label key={obj.id} className="objective-check">
                     <input
@@ -1182,20 +570,14 @@ function Settings({
                 ))}
               </div>
             )}
-            <div className="two-fields">
-              <NumberField id="size" name="class_size" label="Sĩ số" unit="HS" min={1} max={100} value={profile.class_size} onChange={change} />
-              <div>
-                <label htmlFor="equipment">Thiết bị</label>
-                <select name="equipment" id="equipment" value={profile.equipment} onChange={change}>
-                  {equipmentOptions.map((option) => <option key={option}>{option}</option>)}
-                </select>
-              </div>
+            <div>
+              <label htmlFor="equipment">Thiết bị</label>
+              <select name="equipment" id="equipment" value={profile.equipment} onChange={change}>
+                {equipmentOptions.map((option) => <option key={option}>{option}</option>)}
+              </select>
             </div>
             <fieldset className="distribution">
-              <legend>Chỉnh tay tỷ lệ A / B / C <output className={ratio !== 100 ? "invalid" : undefined}>{ratio}%</output></legend>
-              <div className="distribution-bar" aria-hidden="true">
-                {groups.map(([id, key]) => <span key={id} hidden={Number(profile[key]) <= 0} style={{ flexGrow: Math.min(100, Math.max(0, Number(profile[key]))) }} />)}
-              </div>
+              <legend>Tỉ lệ từng nhóm <output className={ratio !== 100 ? "invalid" : undefined}>{ratio}%</output></legend>
               <div className="three-fields">
                 {groups.map(([id, key, label]) => (
                   <NumberField key={id} id={id} name={key} label={label} unit="%" min={0} max={100} value={profile[key]} onChange={change} indicator />
@@ -1203,7 +585,7 @@ function Settings({
               </div>
             </fieldset>
             <div>
-              <label htmlFor="learning-gap">Kiến thức cần ôn <small>Tự điền từ Chẩn đoán</small></label>
+              <label htmlFor="learning-gap">Kiến thức cần ôn lại</label>
               <textarea
                 id="learning-gap"
                 name="learning_gap"
@@ -1363,25 +745,168 @@ function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen
   );
 }
 
-function ChatEditBar({ plan, onPlanUpdated }) {
+const WHOLE_PLAN = "whole-plan";
+const EXIT_TICKET = "exit-ticket";
+const EDIT_IDEAS = {
+  exit: ["Câu 1: đổi sang câu dễ hơn", "Viết lời giải thích rõ hơn cho đáp án", "Đổi số liệu cả 3 câu"],
+  activity: ["Viết sản phẩm chi tiết hơn", "Thêm một ví dụ thực tế", "Hướng dẫn giáo viên từng bước rõ hơn", "Rút ngắn 2 phút"],
+  tiers: ["Mức A: thêm một gợi ý", "Mức B: thêm một câu vận dụng", "Mức C: thêm bài toán thực tế", "Viết sản phẩm chi tiết hơn"],
+  whole: ["Thêm nhiều hoạt động nhóm", "Dùng ví dụ gần với đời sống", "Giải thích lí thuyết kĩ hơn"],
+};
+
+// "sửa các lỗi trên cho tôi đi" names no part and no change: it means everything the check has flagged.
+const FIX_ALL_WORDS = new Set((
+  "ban ai hay giup minh toi em thay co cho voi di nhe nha a oi lam on sua chua khac phuc giai lai dung het tat ca toan bo cac nhung moi "
+  + "may hai ba bon nam loi sai cau dap an diem phan vi tri tren nay do kia dang bi bao duoc ghi chu con luon ngay can phai va"
+).split(" "));
+
+function asksToFixAll(text) {
+  const words = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/đ/g, "d").match(/[a-z]+|\d+/g) || [];
+  return words.some((word) => /^(?:sua|chua|khac)$/.test(word))
+    && /\b(?:loi|sai|het|tat ca|toan bo|cho (?:nay|tren|do|dang|can))\b/.test(words.join(" "))
+    && words.every((word) => FIX_ALL_WORDS.has(word) || /^\d$/.test(word));
+}
+
+function fixAllLabel(spots) {
+  return spots.length > 1 ? `✧ Nhờ AI sửa hết ${spots.length} chỗ` : "✧ Nhờ AI sửa chỗ này";
+}
+
+function placeNames(spots) {
+  return spots.map((spot) => `“${spot.place}”`).join(", ");
+}
+
+// What the AI is told about one flagged place: exactly what the teacher reads there.
+function flaggedPlace(spot, isSecondTry) {
+  const found = spot.aiResult ? ` AI giải lại ra: ${spot.aiResult}.` : "";
+  return {
+    place: spot.id,
+    note: `${spot.place}: ${spot.reasons.join(" ")}${found}`.slice(0, 3000),
+    recheck_only: Boolean(spot.recheckOnly),
+    second_try: isSecondTry,
+  };
+}
+
+function ChatEditBar({ plan, onPlanUpdated, request, spots, versions, ignoredKeys }) {
   const [text, setText] = useState("");
-  const [targetActivityId, setTargetActivityId] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const [chosenTarget, setChosenTarget] = useState("");
+  const [submitting, setSubmitting] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const [pendingReplan, setPendingReplan] = useState(null);
+  const [undoId, setUndoId] = useState(null);
+  const inputRef = useRef(null);
+
+  // "hoạt động 3" in the text selects that activity until the teacher picks one.
+  const typedNumber = Number(/(?:hoạt động|hđ)\s*(?:số\s*)?(\d+)(?!\d|\s*phút)/i.exec(text.normalize("NFC"))?.[1]);
+  const hasExitTicket = plan.exit_ticket?.length > 0;
+  const isKnown = chosenTarget === WHOLE_PLAN || (chosenTarget === EXIT_TICKET && hasExitTicket)
+    || plan.activities.some((act) => act.id === chosenTarget);
+  const typedTarget = hasExitTicket && /cuối giờ|\bET\s?\d/i.test(text.normalize("NFC")) ? EXIT_TICKET : plan.activities[typedNumber - 1]?.id;
+  const target = isKnown ? chosenTarget : typedTarget || "";
+  const fixable = spots.filter((spot) => spot.canAskAi);
+  const targetActivity = plan.activities.find((act) => act.id === target);
+  const submitLabel = target === WHOLE_PLAN
+    ? "Soạn lại cả giáo án"
+    : target === EXIT_TICKET
+      ? "Sửa câu cuối giờ"
+      : targetActivity ? `Sửa hoạt động ${plan.activities.indexOf(targetActivity) + 1}` : "Nhờ AI sửa";
+  const ideas = target === WHOLE_PLAN ? EDIT_IDEAS.whole : target === EXIT_TICKET ? EDIT_IDEAS.exit : targetActivity?.tiers?.length > 0 ? EDIT_IDEAS.tiers : EDIT_IDEAS.activity;
+
+  useEffect(() => {
+    if (!request) return;
+    inputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (submitting) return;
+    setPendingReplan(null);
+    if (request.spots) {
+      // The notes already say what to change, so the teacher does not have to write anything.
+      fixSpots(request.spots);
+      return;
+    }
+    setChosenTarget(request.activityId);
+    setText(request.text);
+    setFeedback(null);
+    inputRef.current?.focus({ preventScroll: true });
+  }, [request]);
+
+  // An undo offer belongs to the plan the AI has just written.
+  useEffect(() => {
+    setUndoId((current) => (current && current.after === plan.id ? current : null));
+  }, [plan.id]);
+
+  function pick(id) {
+    setChosenTarget(id);
+    setPendingReplan(null);
+    setFeedback(null);
+  }
+
+  async function fixSpots(asked) {
+    const isAsked = (spot) => asked.some((item) => item.id === spot.id);
+    let [current, history, left, extra, problem] = [plan, versions, asked, [], ""];
+    setFeedback(null);
+    setUndoId(null);
+    try {
+      // What is still wrong after the first correction gets one more, so the teacher only has to click once.
+      for (let round = 0; round < 2; round += 1) {
+        const todo = round === 0 ? asked : left.filter((spot) => spot.level === "fix" && spot.canAskAi);
+        if (todo.length === 0) break;
+        setSubmitting(round === 0 ? "fix" : "fix-again");
+        const result = await api(`/api/plans/${current.id}/fix-flagged`, "POST", {
+          places: todo.map((spot) => flaggedPlace(spot, round > 0 && !asked.find((item) => item.id === spot.id).recheckOnly)),
+        });
+        if (!result.plan) {
+          problem = result.message;
+          break;
+        }
+        current = result.plan;
+        history = [result.snapshot, ...history];
+        const after = buildChecks(current, result.snapshot, history, ignoredKeys).spots;
+        left = after.filter(isAsked);
+        extra = after.filter((spot) => !isAsked(spot) && !spots.some((item) => item.id === spot.id));
+      }
+    } catch (error) {
+      problem = error.message;
+    }
+    setSubmitting(null);
+    if (current === plan) {
+      setFeedback({ text: problem, error: true });
+      return;
+    }
+    setText("");
+    setChosenTarget("");
+    setUndoId({ before: plan.id, after: current.id });
+    onPlanUpdated(current, (left[0] || asked[0]).id);
+    const done = asked.length - left.length;
+    const outcome = left.length === 0
+      ? `Đã xong ${asked.length > 1 ? `cả ${asked.length} chỗ` : placeNames(asked)}. AI kiểm tra lại không còn báo lỗi ở đó.`
+      : `${done > 0 ? `Đã xong ${done}/${asked.length} chỗ. ` : ""}${placeNames(left)} vẫn cần bạn xem: đọc ghi chú ở đó rồi bấm “Sửa”.`;
+    const isUnchecked = left.length > 0 && left.every((spot) => spot.recheckOnly) && !asked.every((spot) => spot.recheckOnly);
+    const news = extra.length > 0 ? ` Lần kiểm tra này báo thêm ${placeNames(extra)}.` : "";
+    setFeedback({
+      text: (isUnchecked
+        ? `Đã sửa ${asked.length > 1 ? `${asked.length} chỗ` : placeNames(asked)}, nhưng AI chưa giải lại được${asked.length > 1 ? ` ${placeNames(left)}` : ""} để kiểm tra, thường là vì hết lượt gọi. Bạn giải nhanh lại, hoặc bấm “Nhờ AI kiểm tra” sau.`
+        : outcome) + news,
+      error: left.length > 0,
+    });
+  }
 
   async function runEdit(confirmReplan = false) {
     const trimmed = (confirmReplan ? pendingReplan?.text : text)?.trim();
-    if (!trimmed || !plan) return;
-    setSubmitting(true);
+    if (!trimmed) return;
+    if (!confirmReplan && target !== WHOLE_PLAN && asksToFixAll(trimmed)) {
+      if (fixable.length > 0) fixSpots(fixable);
+      else setFeedback({ text: "Phần kiểm tra không báo chỗ nào AI sửa được. Bạn viết rõ muốn đổi gì.", error: true });
+      return;
+    }
+    setSubmitting(confirmReplan ? "whole" : "part");
     setFeedback(null);
+    setUndoId(null);
     try {
-      const payload = {
+      const whole = target === WHOLE_PLAN || confirmReplan;
+      const part = target === EXIT_TICKET ? { exit_ticket: true } : { activity_id: target || null };
+      const result = await api(`/api/plans/${plan.id}/chat-edit`, "POST", {
         text: trimmed,
-        ...(targetActivityId ? { activity_id: targetActivityId } : {}),
+        ...(whole ? { whole_plan: true } : part),
         confirm_replan: confirmReplan,
-      };
-      const result = await api(`/api/plans/${plan.id}/chat-edit`, "POST", payload);
+      });
       if (result.requires_confirmation) {
         setPendingReplan({ text: trimmed, message: result.message });
         return;
@@ -1389,31 +914,62 @@ function ChatEditBar({ plan, onPlanUpdated }) {
       setPendingReplan(null);
       if (result.plan) {
         setText("");
-        onPlanUpdated(result.plan, result.activity_id || null, result.message);
+        setChosenTarget("");
+        setUndoId({ before: plan.id, after: result.plan.id });
+        const changed = !whole && target === EXIT_TICKET ? `exit-${plan.exit_ticket[0].id}` : result.activity_id && `activity-${result.activity_id}`;
+        onPlanUpdated(result.plan, changed);
       }
       setFeedback({ text: result.message, error: result.action === "clarify" });
     } catch (error) {
       setFeedback({ text: error.message, error: true });
     } finally {
-      setSubmitting(false);
+      setSubmitting(null);
+    }
+  }
+
+  async function undo() {
+    setSubmitting("undo");
+    try {
+      const restored = await api(`/api/plans/${undoId.before}/rollback`, "POST");
+      setUndoId(null);
+      onPlanUpdated(restored.plan, null);
+      setFeedback({ text: "Đã quay lại bản trước khi sửa." });
+    } catch (error) {
+      setFeedback({ text: error.message, error: true });
+    } finally {
+      setSubmitting(null);
     }
   }
 
   return (
     <div className="chat-edit-box">
       <div className="chat-edit-head">
-        <strong>Chỉnh sửa nhanh qua câu lệnh</strong>
-        <select
-          aria-label="Phạm vi chỉnh sửa"
-          value={targetActivityId}
-          onChange={(e) => setTargetActivityId(e.target.value)}
-        >
-          <option value="">Tự động định tuyến (cục bộ / toàn cục)</option>
-          {plan.activities.map((act) => (
-            <option key={act.id} value={act.id}>Chỉ sửa: {act.phase}</option>
-          ))}
-        </select>
+        <strong>Nhờ AI sửa giáo án</strong>
+        <p>AI chỉ viết lại phần bạn chọn, các phần khác giữ nguyên.</p>
       </div>
+      {fixable.length > 0 && !submitting && (
+        <div className="fix-all">
+          <button type="button" className="primary" onClick={() => fixSpots(fixable)}>{fixAllLabel(fixable)}</button>
+          <span>{fixable.map((spot) => spot.place).join(", ")}</span>
+        </div>
+      )}
+      <div className="edit-target" role="group" aria-label="Sửa phần nào?">
+        <span>Sửa phần nào?</span>
+        {plan.activities.map((act, idx) => (
+          <button key={act.id} type="button" className="preset-pill" aria-pressed={target === act.id} disabled={Boolean(submitting)} onClick={() => pick(act.id)}>
+            {idx + 1}. {phaseDisplayTitle(act.phase)}{act.tiers?.length > 0 ? " và phiếu bài tập" : ""}
+          </button>
+        ))}
+        {hasExitTicket && (
+          <button type="button" className="preset-pill" aria-pressed={target === EXIT_TICKET} disabled={Boolean(submitting)} onClick={() => pick(EXIT_TICKET)}>
+            Câu kiểm tra cuối giờ
+          </button>
+        )}
+        <button type="button" className="preset-pill" aria-pressed={target === WHOLE_PLAN} disabled={Boolean(submitting)} onClick={() => pick(WHOLE_PLAN)}>
+          Cả giáo án
+        </button>
+      </div>
+      <label htmlFor="ai-edit-text">Đổi như thế nào?</label>
       <form
         className="question-form"
         onSubmit={(event) => {
@@ -1422,36 +978,52 @@ function ChatEditBar({ plan, onPlanUpdated }) {
         }}
       >
         <input
+          id="ai-edit-text"
+          ref={inputRef}
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder="Ví dụ: Thêm ví dụ trực quan cho nhóm Hỗ trợ ở phần luyện tập..."
+          placeholder="Viết như nói với đồng nghiệp, ví dụ: thêm một ví dụ thực tế"
           maxLength={600}
           required
         />
-        <button type="submit" className="primary" disabled={submitting}>
-          {submitting ? "Đang xử lý…" : "Áp dụng"}
+        <button type="submit" className="primary" disabled={Boolean(submitting)}>
+          {submitting && submitting !== "undo" ? "Đang sửa…" : submitLabel}
         </button>
       </form>
       <LiveMathPreview text={text} />
-      {pendingReplan && (
+      {target && !submitting && !text.trim() && (
+        <div className="suggestions edit-ideas" aria-label="Gợi ý">
+          {ideas.map((idea) => (
+            <button key={idea} type="button" onClick={() => { setText(idea); inputRef.current?.focus(); }}>{idea}</button>
+          ))}
+        </div>
+      )}
+      {submitting === "part" && <GenerationProgress stages={EDIT_STAGES} note={EDIT_NOTE} />}
+      {submitting === "whole" && <GenerationProgress />}
+      {submitting === "fix" && <GenerationProgress stages={FIX_STAGES} note={EDIT_NOTE} />}
+      {submitting === "fix-again" && <GenerationProgress stages={FIX_AGAIN_STAGES} note={EDIT_NOTE} />}
+      {pendingReplan && !submitting && (
         <div className="replan-confirm" role="alert">
           <p>{pendingReplan.message}</p>
           <div className="edit-actions">
-            <button type="button" className="primary" disabled={submitting} onClick={() => runEdit(true)}>
-              Xác nhận tái lập toàn cục
+            <button type="button" className="primary" onClick={() => runEdit(true)}>
+              Soạn lại cả giáo án
             </button>
-            <button type="button" className="secondary-button" disabled={submitting} onClick={() => setPendingReplan(null)}>
+            <button type="button" className="secondary-button" onClick={() => setPendingReplan(null)}>
               Hủy
             </button>
           </div>
         </div>
       )}
-      <Feedback message={feedback} />
+      <div className="edit-result">
+        <Feedback message={feedback} />
+        {undoId && !submitting && <button type="button" className="secondary-button" onClick={undo}>Hoàn tác</button>}
+      </div>
     </div>
   );
 }
 
-function ExportPreviewModal({ plan, initialEdition = "teacher", onClose }) {
+function ExportPreviewModal({ plan, badge, spotCount, initialEdition = "teacher", onClose }) {
   const [edition, setEdition] = useState(initialEdition);
   const [loading, setLoading] = useState(true);
   const isTeacher = edition === "teacher";
@@ -1490,11 +1062,7 @@ function ExportPreviewModal({ plan, initialEdition = "teacher", onClose }) {
               <span className="version">
                 {plan?.version ? `Phiên bản v${plan.version}` : "Giáo án mẫu"}
               </span>
-              {plan?.review_status && (
-                <span className={`status-badge status-${plan.review_status.toLowerCase()}`}>
-                  {statusLabels[plan.review_status] || plan.review_status}
-                </span>
-              )}
+              {badge && <span className={`status-badge status-${plan.review_status.toLowerCase()}`}>{badge}</span>}
             </div>
             <h3>
               Xem trước bản in &amp; Tải về — <MathText text={titleText} />
@@ -1549,9 +1117,9 @@ function ExportPreviewModal({ plan, initialEdition = "teacher", onClose }) {
           <p className="export-preview-note safe">
             Đang xem đúng Phiếu Học sinh — toàn bộ đáp án và đồ thị lời giải đã được ẩn tự động.
           </p>
-        ) : plan?.review_status === "NEEDS_REVIEW" ? (
+        ) : spotCount > 0 ? (
           <p className="export-preview-note warn">
-            Giáo án còn mục cần rà soát — hãy kiểm tra kỹ trong bản xem trước trước khi tải về.
+            Còn {spotCount} chỗ cần xem lại. Bạn nên đóng cửa sổ này và xem các chỗ đó trước khi tải về.
           </p>
         ) : null}
 
@@ -1574,45 +1142,152 @@ function ExportPreviewModal({ plan, initialEdition = "teacher", onClose }) {
   );
 }
 
-function Preview({ plan, snapshot, runLog, lineageCount, onSave, onChatUpdated, loadError, previewRef, onOpenSource }) {
+// Notices about the whole plan, as opposed to findings at one place.
+const PLAN_NOTICE_RE = /^(?:Bản khung offline|Đang dùng mục tiêu tạm)/;
+
+const IGNORED_STORAGE_KEY = "soan-toan-ignored-checks";
+function readIgnoredKeys() {
+  try {
+    const keys = JSON.parse(localStorage.getItem(IGNORED_STORAGE_KEY));
+    return Array.isArray(keys) ? keys : [];
+  } catch {
+    return [];
+  }
+}
+
+function spotSummary({ fixCount, lookCount }) {
+  const parts = [fixCount > 0 && `${fixCount} chỗ cần sửa`, lookCount > 0 && `${lookCount} chỗ nên xem lại`].filter(Boolean);
+  return `Có ${parts.join(" và ")}.`;
+}
+
+function checkSummary(checks) {
+  const { spots, confirmed, calculated, total, hasReview } = checks;
+  if (spots.length > 0) return `${spotSummary(checks)}${hasReview ? "" : " AI chưa giải lại đáp án của bản này."}`;
+  if (!hasReview) return "AI chưa kiểm tra bản này. Bạn tự giải lại các câu trong phiếu trước khi in.";
+  if (checks.ignored.length > 0) return "Không còn chỗ nào cần xem.";
+  if (confirmed < total) return "Không thấy chỗ nào sai.";
+  return calculated > 0
+    ? `Không thấy chỗ nào sai. AI đã giải lại cả ${total} câu và đều khớp đáp án.`
+    : `Không thấy chỗ nào sai. AI đã giải lại cả ${total} câu và đều khớp, nhưng máy chưa tính lại được câu nào. Bạn giải nhanh các câu có tính toán cho chắc.`;
+}
+
+function CheckResults({ checks, loading, telemetry, onJump, onRestore }) {
+  const { snapshot, runLog, versions } = telemetry;
+  const review = snapshot?.review;
+  const issues = [...(snapshot?.hard_issues || []), ...(review?.issues || [])];
+  const tone = !checks?.hasReview || checks.lookCount > 0 ? "look" : "ok";
+  return (
+    <section id="check-section" className="check-section" aria-labelledby="check-heading">
+      <h3 id="check-heading">Kết quả kiểm tra</h3>
+      {!checks ? (
+        <p className="muted-note">{loading ? "Đang tải kết quả kiểm tra…" : "Chưa có kết quả kiểm tra cho giáo án này."}</p>
+      ) : (
+        <>
+          <p className={`check-summary ${checks.fixCount > 0 ? "fix" : tone}`}>{checkSummary(checks)}</p>
+          {checks.spots.length > 0 && (
+            <ul className="check-list">
+              {checks.spots.map((spot) => (
+                <li key={spot.id} className={spot.level}>
+                  <div>
+                    <p><span className="check-tag">{spot.level === "fix" ? "Cần sửa" : "Nên xem lại"}</span> <strong>{spot.place}</strong></p>
+                    {spot.reasons.map((reason) => <p key={reason}><MathText text={reason} /></p>)}
+                  </div>
+                  <button type="button" onClick={() => onJump(spot.id)} aria-label={`Tới ${spot.place}`}>Tới chỗ này</button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {checks.ignored.length > 0 && (
+            <p className="muted-note">
+              Bạn đã chọn không sửa: {checks.ignored.map((spot) => spot.place).join(", ")}.{" "}
+              <button type="button" className="check-restore" onClick={() => onRestore(checks.ignored.map((spot) => spot.key))}>Hiện lại</button>
+            </p>
+          )}
+          {checks.passed.length > 0 && (
+            <details className="tech-details">
+              <summary>Đã kiểm tra và không thấy lỗi: {checks.passed.length} câu</summary>
+              <ul className="check-passed">
+                {checks.passed.map((item) => (
+                  <li key={item.anchor}>
+                    <button type="button" onClick={() => onJump(item.anchor)}>{item.place}</button>
+                    <span>{item.how}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          <details className="tech-details">
+            <summary>Nhận xét thêm và thông số kỹ thuật</summary>
+            <div className="tech-details-body">
+              {checks.notes.length > 0 && (
+                <ul className="check-notes">
+                  {checks.notes.map((note) => <li key={note.place + note.text}><strong>{note.place}:</strong> <MathText text={note.text} /></li>)}
+                </ul>
+              )}
+              {Object.keys(review?.perspective_notes || {}).length > 0 && (
+                <div className="perspective-grid">
+                  {Object.entries(review.perspective_notes).map(([roleKey, note]) => (
+                    <article key={roleKey} className="audit-card">
+                      <strong>{perspectiveLabels[roleKey] || roleKey}</strong>
+                      <p><MathText text={note} /></p>
+                    </article>
+                  ))}
+                </div>
+              )}
+              <p className="muted-note">
+                {[
+                  review && `Điểm AI chấm: ${Math.round(review.quality_score)}/100`,
+                  versions.length > 1 && `${versions.length} phiên bản`,
+                  runLog?.model && `Mô hình: ${runLog.model}`,
+                  runLog?.token_usage?.total_tokens && `${runLog.token_usage.total_tokens} token`,
+                  runLog?.latency_ms && `${(runLog.latency_ms / 1000).toFixed(1)} giây`,
+                ].filter(Boolean).join(" · ")}
+              </p>
+              {issues.length > 0 && (
+                <ul className="issue-list">
+                  {issues.map((issue, idx) => (
+                    <li key={`${issue.code}-${idx}`} className="issue-row">
+                      <div className="math-head">
+                        <span className={`severity-pill severity-${issue.severity}`}>{severityLabels[issue.severity] || issue.severity}</span>
+                        <strong>{issue.code}</strong>
+                        {issue.field_path && <small>{issue.field_path}</small>}
+                      </div>
+                      <p><MathText text={issue.evidence} /></p>
+                      {issue.suggestion && <p className="issue-suggest">Gợi ý: <MathText text={issue.suggestion} /></p>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </details>
+        </>
+      )}
+    </section>
+  );
+}
+
+function Preview({ plan, lesson, focusAnchor, generating, telemetry, onSave, onChatUpdated, loadError, previewRef, onOpenSource }) {
   const [exportPreviewEdition, setExportPreviewEdition] = useState(null);
   const [docEdition, setDocEdition] = useState("teacher");
   const [activeEditRequest, setActiveEditRequest] = useState(null);
-  const [auditOpen, setAuditOpen] = useState(false);
+  const [showSample, setShowSample] = useState(false);
+  const [aiRequest, setAiRequest] = useState(null);
 
   useEffect(() => {
     setDocEdition("teacher");
   }, [plan?.id]);
 
-  function handleJumpToCheck(target) {
+  function jumpToSpot(id) {
     setDocEdition("teacher");
-    const anchor =
-      target?.targetAnchor ||
-      (target?.targetActivityId ? `activity-${target.targetActivityId}` : null) ||
-      (target?.targetTab === "objectives"
-        ? "objectives-section"
-        : target?.targetTab === "worksheet"
-          ? "tier-support"
-          : null);
-    if (anchor) {
-      setActiveEditRequest({ anchor, nonce: Date.now() });
-    } else {
-      scrollToSection("docx-sec-activities");
-    }
+    setActiveEditRequest({ anchor: id, nonce: Date.now() });
   }
 
   function scrollToSection(id) {
     const root = previewRef?.current;
     if (!root) return;
-    if (id === "audit-panel-section") {
-      setAuditOpen(true);
-      window.setTimeout(() => {
-        previewRef?.current?.querySelector("#audit-panel-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }, 40);
-      return;
-    }
     const el = root.querySelector(`#${id}`);
     if (!el) return;
+    if (el.tagName === "DETAILS") el.open = true;
     if (id.startsWith("docx-sec-")) {
       const stage = root.querySelector(".docx-stage");
       if (stage) {
@@ -1659,147 +1334,130 @@ function Preview({ plan, snapshot, runLog, lineageCount, onSave, onChatUpdated, 
     };
   }, [planId]);
 
-  const auditIssues = useMemo(() => {
-    const combined = [...(snapshot?.hard_issues || []), ...(snapshot?.review?.issues || [])];
-    const seen = new Set();
-    const unique = [];
-    for (const issue of combined) {
-      const key = `${issue.code || ""}|${issue.activity_id || ""}|${issue.field_path || ""}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      unique.push(issue);
+  const isSample = plan?.id === "sample";
+  const isLoadingChecks = !isSample && telemetry.planId !== planId;
+  const { snapshot, versions } = telemetry;
+  const [ignoredKeys, setIgnoredKeys] = useState(readIgnoredKeys);
+  function updateIgnored(change) {
+    const next = change(ignoredKeys).slice(-200);
+    setIgnoredKeys(next);
+    try {
+      localStorage.setItem(IGNORED_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Private windows may refuse storage; the choice then lasts until the page is closed.
     }
-    return unique;
-  }, [snapshot]);
-
-  const teacherWarnings = useMemo(
-    () => summarizeTeacherWarnings(plan?.warnings, plan?.review_status),
-    [plan?.warnings, plan?.review_status],
+  }
+  const checks = useMemo(
+    () => (plan && !isSample && !isLoadingChecks && snapshot ? buildChecks(plan, snapshot, versions, ignoredKeys) : null),
+    [plan, isSample, isLoadingChecks, snapshot, versions, ignoredKeys],
   );
-
-  const hasAuditData = Boolean(
-    snapshot?.review || snapshot?.math_results?.length || auditIssues.length || runLog,
-  );
-
-  const questionCheckRows = useMemo(
-    () => (hasAuditData ? buildQuestionCheckRows(plan, snapshot) : []),
-    [plan, snapshot, hasAuditData],
-  );
-
-  const teacherCheckItems = useMemo(
-    () => (hasAuditData ? buildTeacherCheckItems(plan, snapshot, auditIssues) : []),
-    [plan, snapshot, auditIssues, hasAuditData],
-  );
-
-  const verificationGates = useMemo(
-    () => (hasAuditData ? buildVerificationGates(plan, snapshot, questionCheckRows, teacherCheckItems) : []),
-    [plan, snapshot, questionCheckRows, teacherCheckItems, hasAuditData],
-  );
-
-  const bannerLines = useMemo(() => {
-    if (teacherCheckItems.length > 0) {
-      return teacherCheckItems.slice(0, 3).map((item) => ({
-        location: item.location.replace(/ — .*$/, ""),
-        text: `${item.title} — ${item.action}`,
-      }));
-    }
-    return teacherWarnings.map((text) => ({ location: "", text }));
-  }, [teacherCheckItems, teacherWarnings]);
+  const spots = checks?.spots || [];
+  const fixable = spots.filter((spot) => spot.canAskAi);
+  const planNotices = (plan?.warnings || []).filter((text) => PLAN_NOTICE_RE.test(text));
 
   const isTeacherEdition = docEdition === "teacher";
-  const mustFixCount = teacherCheckItems.filter((it) => it.level === "must_fix").length;
-  const shouldCheckCount = teacherCheckItems.filter((it) => it.level === "should_check").length;
-  const quickLookCount = teacherCheckItems.filter((it) => it.level === "quick_look").length;
-  const alertCount = mustFixCount + shouldCheckCount;
-  const auditSummaryPill = !hasAuditData
-    ? { tone: "muted", text: "Chưa kiểm định" }
-    : mustFixCount > 0
-      ? { tone: "fail", text: `${mustFixCount} mục cần sửa` }
-      : shouldCheckCount > 0
-        ? { tone: "warn", text: `${shouldCheckCount} mục cần xem kỹ` }
-        : quickLookCount > 0
-          ? { tone: "info", text: `${quickLookCount} mục soát nhanh` }
-          : plan?.review_status === "DRAFT"
-            ? { tone: "muted", text: "Bản nháp" }
-            : { tone: "ok", text: "Đạt kiểm định ✓" };
+  const badge = isSample
+    ? "Bản mẫu"
+    : checks?.ignored.length > 0
+      ? "Đã xem các ghi chú"
+      : checks?.hasReview && plan.review_status === "NEEDS_REVIEW"
+      ? "Không thấy lỗi, nên đọc lại"
+      : statusLabels[plan?.review_status] || plan?.review_status;
+  const lessonPlace = lesson
+    ? `Tập ${lesson.volume} · Chương ${lesson.chapter}${lesson.lesson_id.endsWith("_REV") ? "" : ` · Bài ${lesson.lesson_order}`}`
+    : plan?.source;
+
+  if (isSample && !showSample) {
+    return (
+      <section className="card preview welcome-card" aria-labelledby="preview-title" ref={previewRef}>
+        <Parabola />
+        <div className="welcome-copy">
+          <h2 id="preview-title">{generating ? "Đang soạn giáo án của bạn" : "Soạn giáo án phân hóa Toán 10"}</h2>
+          {generating ? (
+            <p>Giáo án sẽ hiện ở đây khi soạn xong và đã qua bước kiểm tra đáp án.</p>
+          ) : (
+            <>
+              <ol>
+                <li>Chọn bài dạy và thời lượng ở cột bên trái.</li>
+                <li>Cho biết sĩ số và sức học của lớp.</li>
+                <li>Bấm <strong>Tạo giáo án</strong>. Bạn nhận được giáo án cho giáo viên và phiếu bài tập 3 mức cho học sinh.</li>
+              </ol>
+              <button type="button" className="secondary-button" onClick={() => setShowSample(true)}>Xem một bản mẫu</button>
+            </>
+          )}
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="card preview docx-preview-card" aria-labelledby="preview-title" ref={previewRef}>
       <header className="preview-header docx-header">
         <div className="preview-top">
-          <div className="badge-row">
-            <span className="version">{plan?.version ? `Phiên bản v${plan.version}` : plan ? "Giáo án mẫu" : "Toán 10"}</span>
-            {plan?.review_status && (
-              <span className={`status-badge status-${plan.review_status.toLowerCase()}`}>
-                {statusLabels[plan.review_status] || plan.review_status}
-              </span>
+          <div className="preview-heading">
+            <h2 id="preview-title">{plan?.title ? <MathText text={String(plan.title).normalize("NFC")} /> : "Giáo án"}</h2>
+            {plan && (
+              <p>
+                {lessonPlace} · {plan.profile.duration_min} phút · {plan.profile.class_size} học sinh
+                {isSample ? "" : ` · Phiên bản ${plan.version}`}
+              </p>
             )}
+            {!plan && <p>{loadError || "Đang tải…"}</p>}
           </div>
-          {plan && (
-            <div className="export-group">
-              <div className="mini-edition-switch" role="tablist" aria-label="Chọn bản xem trước DOCX">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isTeacherEdition}
-                  className={isTeacherEdition ? "active" : ""}
-                  onClick={() => setDocEdition("teacher")}
-                >
-                  Bản Giáo viên
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={!isTeacherEdition}
-                  className={!isTeacherEdition ? "active" : ""}
-                  onClick={() => setDocEdition("student")}
-                >
-                  Phiếu HS
-                </button>
-              </div>
-              <a className="download" href={exportUrl(plan.id, "docx", isTeacherEdition)}>
-                <span aria-hidden="true">↓</span> Tải DOCX
-              </a>
-              <button
-                type="button"
-                className="download primary-download"
-                onClick={() => setExportPreviewEdition(docEdition)}
-              >
-                <span aria-hidden="true">◫</span> Xem trước PDF &amp; Tải
-              </button>
-            </div>
+          {plan && !isLoadingChecks && spots.length === 0 && (
+            <span className={`status-badge status-${isSample ? "draft" : plan.review_status.toLowerCase()}`}>{badge}</span>
           )}
         </div>
-        <h2 id="preview-title">{plan?.title ? <MathText text={String(plan.title).normalize("NFC")} /> : "Xem trước giáo án"}</h2>
-        <p>{plan?.source || loadError || "Đang tải giáo án mẫu…"}</p>
         {plan && (
-          <div className="preview-meta" id="preview-meta">
-            <span><span aria-hidden="true">◷</span>{plan.profile.duration_min} phút{plan.buffer_min ? ` (gồm ${plan.buffer_min}p đệm)` : ""}</span>
-            <span><span aria-hidden="true">♙</span>{plan.profile.class_size} học sinh</span>
-            <span><span aria-hidden="true">▤</span>{plan.activities.length} hoạt động</span>
-            <span><span aria-hidden="true">◎</span>{allSources.length} nguồn SGK</span>
-          </div>
-        )}
-        {plan && bannerLines.length > 0 && (
-          <div className="warning-banner" role="alert">
-            <div className="warning-banner-head">
-              <strong>Lưu ý trước khi lên lớp:</strong>
+          <div className="export-group">
+            <div className="mini-edition-switch" role="tablist" aria-label="Chọn bản đang xem">
               <button
                 type="button"
-                className="warning-link"
-                onClick={() => scrollToSection("audit-panel-section")}
+                role="tab"
+                aria-selected={isTeacherEdition}
+                className={isTeacherEdition ? "active" : ""}
+                onClick={() => setDocEdition("teacher")}
               >
-                Xuống mục Kiểm định ↓
+                Giáo án
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!isTeacherEdition}
+                className={!isTeacherEdition ? "active" : ""}
+                onClick={() => setDocEdition("student")}
+              >
+                Phiếu học sinh
               </button>
             </div>
-            <ul>
-              {bannerLines.map((item, idx) => (
-                <li key={idx}>
-                  {item.location ? <><strong>{item.location}:</strong> </> : null}
-                  <MathText text={item.text} />
-                </li>
-              ))}
-            </ul>
+            <a className="download export-first" href={exportUrl(plan.id, "docx", isTeacherEdition)}>Tải Word</a>
+            <button
+              type="button"
+              className="download primary-download"
+              onClick={() => setExportPreviewEdition(docEdition)}
+            >
+              Xem bản in PDF
+            </button>
+          </div>
+        )}
+        {spots.length + planNotices.length > 0 && (
+          <div className="warning-banner" role="alert">
+            {planNotices.map((text) => <p key={text}>{text}</p>)}
+            {spots.length > 0 && (
+              <>
+                <strong>{spotSummary(checks)} Bấm vào để tới đúng chỗ:</strong>
+                <div className="spot-links">
+                  {spots.map((spot) => (
+                    <button key={spot.id} type="button" className={spot.level} onClick={() => jumpToSpot(spot.id)}>
+                      {spot.place}
+                    </button>
+                  ))}
+                  {fixable.length > 0 && (
+                    <button type="button" className="ask-ai" onClick={() => setAiRequest({ spots: fixable })}>{fixAllLabel(fixable)}</button>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
       </header>
@@ -1808,28 +1466,29 @@ function Preview({ plan, snapshot, runLog, lineageCount, onSave, onChatUpdated, 
         <nav className="docx-nav" aria-label="Chuyển nhanh trong giáo án">
           {isTeacherEdition && (
             <>
-              <button type="button" onClick={() => scrollToSection("docx-sec-objectives")}>I. Mục tiêu</button>
-              <button type="button" onClick={() => scrollToSection("docx-sec-activities")}>III. Tiến trình</button>
-              <button type="button" onClick={() => scrollToSection("docx-sec-worksheets")}>IV. Phiếu 3 mức</button>
-              <button type="button" onClick={() => scrollToSection("docx-sec-answers")}>V. Đáp án</button>
-              <button type="button" onClick={() => scrollToSection("docx-sec-bloom")}>VI. Bloom</button>
-              <button type="button" onClick={() => scrollToSection("docx-sec-pivot")}>VII. Live Pivot</button>
-              <button type="button" onClick={() => scrollToSection("docx-sec-sources")}>VIII. Nguồn SGK</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-objectives")}>Mục tiêu</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-activities")}>Tiến trình</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-worksheets")}>Phiếu bài tập</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-answers")}>Đáp án</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-pivot")}>Phương án ứng biến</button>
             </>
           )}
-          <button
-            type="button"
-            className={`docx-nav-audit${alertCount > 0 ? " has-alert" : ""}`}
-            onClick={() => scrollToSection("audit-panel-section")}
-          >
-            Kiểm định{alertCount > 0 ? ` (${alertCount})` : ""} ↓
-          </button>
+          {!isSample && (
+            <button
+              type="button"
+              className={`docx-nav-audit${spots.length > 0 ? " has-alert" : ""}`}
+              onClick={() => scrollToSection("check-section")}
+            >
+              Kết quả kiểm tra{spots.length > 0 ? ` (${spots.length})` : ""}
+            </button>
+          )}
         </nav>
       )}
 
       {plan && (
         <DocxEditorView
           plan={plan}
+          lesson={lesson}
           bloomInfo={bloomInfo}
           docEdition={docEdition}
           tierMeta={tierMeta}
@@ -1838,261 +1497,30 @@ function Preview({ plan, snapshot, runLog, lineageCount, onSave, onChatUpdated, 
           allSources={allSources}
           onSavePlan={(updated) => onSave(updated, null)}
           onOpenSource={onOpenSource}
+          onAskAi={(activityId, text) => setAiRequest({ activityId, text })}
+          onFixSpot={(spot) => setAiRequest({ spots: [spot] })}
+          checkSpots={spots}
+          onIgnoreSpot={(key) => updateIgnored((keys) => [...keys, key])}
+          focusAnchor={focusAnchor}
           activeEditRequest={activeEditRequest}
-          onClearEditRequest={() => setActiveEditRequest(null)}
         />
       )}
 
-      {plan && (
+      {plan && !isSample && (
         <div className="docx-chat-wrap">
-          <ChatEditBar plan={plan} onPlanUpdated={onChatUpdated} />
+          <ChatEditBar plan={plan} onPlanUpdated={onChatUpdated} request={aiRequest} spots={spots} versions={versions} ignoredKeys={ignoredKeys} />
         </div>
       )}
 
-      {plan && (
-        <section id="audit-panel-section" className="audit-below" aria-labelledby="audit-section-heading">
-          <details className="audit-collapse" open={auditOpen}>
-            <summary
-              className="audit-collapse-summary"
-              onClick={(event) => {
-                event.preventDefault();
-                setAuditOpen((prev) => !prev);
-              }}
-            >
-              <span className="audit-collapse-title" id="audit-section-heading">
-                Kiểm định &amp; gợi ý cần xem lại
-              </span>
-              <span className="audit-collapse-meta">
-                <span className={`audit-collapse-pill ${auditSummaryPill.tone}`}>
-                  {auditSummaryPill.text}
-                </span>
-                <span className="audit-collapse-toggle">
-                  {auditOpen ? "Thu gọn" : "Xem chi tiết"}
-                </span>
-              </span>
-            </summary>
-            <div className="audit-collapse-body">
-              <p className="muted-note audit-collapse-hint">
-                Nhấn “Sửa ngay” ở từng mục để tự động mở đúng phần cần sửa trên bản xem trước DOCX ở phía trên.
-              </p>
-              <div className="audit-panel">
-                {!hasAuditData ? (
-                  <p className="muted-note">
-                    Giáo án hiện tại chưa chạy qua quy trình kiểm định tự động (hoặc đang xem bản mẫu offline). Hãy bấm <strong>Tạo giáo án</strong> khi có kết nối AI để xem rõ chỗ nào cần kiểm tra lại trước khi lên lớp.
-                  </p>
-                ) : (
-                  (() => {
-                    const bannerTone =
-                  mustFixCount > 0
-                    ? "danger"
-                    : plan.review_status === "VERIFIED" && shouldCheckCount === 0
-                      ? "ok"
-                      : "warn";
-                let headline = "Giáo án đã qua kiểm tra tự động — bạn có thể xem trước bản in và tải về.";
-                if (plan.review_status === "DRAFT") {
-                  headline =
-                    "Bản nháp sau khi chỉnh sửa — Critic chưa đọc lại bản này; hãy xem nhanh các câu bài tập trước khi tải về.";
-                } else if (mustFixCount > 0) {
-                  headline = `Phát hiện ${mustFixCount} chỗ cần sửa trước khi dạy — bấm "Sửa ngay" để chỉnh trực tiếp ở trên.`;
-                } else if (shouldCheckCount > 0) {
-                  headline = `Chưa có lỗi chặn, nhưng có ${shouldCheckCount} chỗ nên kiểm tra kỹ trước khi in phát phiếu.`;
-                } else if (quickLookCount > 0) {
-                  headline = `Các câu định lượng đã khớp — còn ${quickLookCount} câu lý thuyết / lưu ý nhỏ nên soát nhanh.`;
-                }
-
-                return (
-                  <>
-                    <div className={`audit-summary-banner ${bannerTone}`}>
-                      <div className="audit-summary-head">
-                        <strong>{statusLabels[plan.review_status] || plan.review_status}</strong>
-                        <p>{headline}</p>
-                      </div>
-                      <div className="gate-pills">
-                        {verificationGates.map((gate) => (
-                          <div key={gate.label} className={`gate-pill gate-${gate.status}`}>
-                            <span aria-hidden="true">
-                              {gate.status === "ok" ? "✓" : gate.status === "fail" ? "✕" : "!"}
-                            </span>
-                            <div>
-                              <strong>{gate.label}</strong>
-                              <small>{gate.detail}</small>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="audit-section">
-                      <h3>Cần kiểm tra lại ở đâu?</h3>
-                      {teacherCheckItems.length === 0 ? (
-                        <div className="check-empty">
-                          Không phát hiện mục nào bất thường — bạn chỉ cần lướt nhanh giáo án trước khi in.
-                        </div>
-                      ) : (
-                        <ul className="check-card-list">
-                          {teacherCheckItems.map((item) => {
-                            const meta = CHECK_LEVEL_META[item.level] || CHECK_LEVEL_META.quick_look;
-                            return (
-                              <li key={item.id} className={`check-card ${meta.className}`}>
-                                <div className="check-card-top">
-                                  <span className={`check-level-badge ${meta.className}`}>{meta.label}</span>
-                                  <span className="check-location">{item.location}</span>
-                                </div>
-                                <strong className="check-title">{item.title}</strong>
-                                <p className="check-action">{item.action}</p>
-                                <div className="check-card-foot">
-                                  <button
-                                    type="button"
-                                    className="check-action-btn"
-                                    onClick={() => handleJumpToCheck(item)}
-                                  >
-                                    {item.jumpLabel}
-                                  </button>
-                                </div>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      )}
-                    </div>
-
-                    {questionCheckRows.length > 0 && (
-                      <div className="audit-section">
-                        <h3>Tình trạng kiểm tra từng câu bài tập</h3>
-                        <div className="table-scroll">
-                          <table className="bloom-table check-table">
-                            <thead>
-                              <tr>
-                                <th>Vị trí &amp; câu hỏi</th>
-                                <th>Giải kiểm lại đáp án</th>
-                                <th>Tính tự động (SymPy)</th>
-                                <th>Cần làm gì</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {questionCheckRows.map((row) => (
-                                <tr key={row.id}>
-                                  <td>
-                                    <strong>{row.label}</strong>
-                                    {row.excerpt && (
-                                      <div className="check-excerpt"><MathText text={row.excerpt} /></div>
-                                    )}
-                                  </td>
-                                  <td>
-                                    {row.answerStatus === "match" ? (
-                                      <span className="check-pill pass">Khớp đáp án ✓</span>
-                                    ) : row.answerStatus === "mismatch" ? (
-                                      <span className="check-pill fail">Có sai lệch ✕</span>
-                                    ) : (
-                                      <span className="check-pill warn">Chưa kiểm lại</span>
-                                    )}
-                                  </td>
-                                  <td>
-                                    {row.sympyStatus === "PASS" ? (
-                                      <span className="check-pill pass">Đúng ✓</span>
-                                    ) : row.sympyStatus === "FAIL" ? (
-                                      <span className="check-pill fail">Sai ✕</span>
-                                    ) : row.sympyStatus === "ERROR" ? (
-                                      <span className="check-pill warn">Không tính được</span>
-                                    ) : row.sympyStatus === "UNSUPPORTED" ? (
-                                      <span className="check-pill muted">Chưa hỗ trợ tự động</span>
-                                    ) : (
-                                      <span className="check-pill muted">—</span>
-                                    )}
-                                  </td>
-                                  <td>
-                                    <button
-                                      type="button"
-                                      className={`check-row-link tone-${row.actionTone}`}
-                                      onClick={() => handleJumpToCheck({ targetTab: row.targetTab, targetAnchor: row.targetAnchor })}
-                                    >
-                                      {row.actionText} ↑
-                                    </button>
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    )}
-
-                    {snapshot?.review?.perspective_notes && Object.keys(snapshot.review.perspective_notes).length > 0 && (
-                      <div className="audit-section">
-                        <h3>Nhận xét sư phạm theo 4 góc nhìn</h3>
-                        <div className="perspective-grid">
-                          {Object.entries(snapshot.review.perspective_notes).map(([roleKey, note]) => (
-                            <article key={roleKey} className="audit-card">
-                              <strong>{perspectiveLabels[roleKey] || roleKey}</strong>
-                              <p><MathText text={note} /></p>
-                            </article>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    <details className="tech-details">
-                      <summary>Thông số kỹ thuật (mã kiểm định, điểm Critic, tokens — dành cho kiểm thử)</summary>
-                      <div className="tech-details-body">
-                        <div className="audit-grid">
-                          <div className="audit-kpi">
-                            <small>Điểm Critic</small>
-                            <strong>{snapshot?.review ? `${Math.round(snapshot.review.quality_score)}/100` : "—"}</strong>
-                          </div>
-                          <div className="audit-kpi">
-                            <small>Lỗi chặn</small>
-                            <strong>{snapshot?.review ? snapshot.review.blocking_count : auditIssues.filter((i) => i.severity === "critical").length}</strong>
-                          </div>
-                          <div className="audit-kpi">
-                            <small>Phiên bản / Tokens</small>
-                            <strong>
-                              v{plan.version}
-                              {lineageCount > 1 ? ` (chuỗi ${lineageCount})` : ""}
-                              {runLog?.token_usage?.total_tokens ? ` · ${runLog.token_usage.total_tokens} tok` : ""}
-                            </strong>
-                          </div>
-                          <div className="audit-kpi">
-                            <small>Model / Thời gian</small>
-                            <strong>
-                              {runLog?.model || "—"}
-                              {runLog?.latency_ms ? ` · ${(runLog.latency_ms / 1000).toFixed(1)}s` : ""}
-                            </strong>
-                          </div>
-                        </div>
-
-                        {auditIssues.length > 0 && (
-                          <ul className="issue-list">
-                            {auditIssues.map((issue, idx) => (
-                              <li key={`${issue.code}-${idx}`} className="issue-row">
-                                <div className="math-head">
-                                  <span className={`severity-pill severity-${issue.severity}`}>
-                                    {severityLabels[issue.severity] || issue.severity}
-                                  </span>
-                                  <strong>{issue.code}</strong>
-                                  {issue.activity_id && <small>activity_id: {issue.activity_id}</small>}
-                                  {issue.field_path && <small>field: {issue.field_path}</small>}
-                                </div>
-                                <p><MathText text={issue.evidence} /></p>
-                                {issue.suggestion && <p className="issue-suggest">Gợi ý: <MathText text={issue.suggestion} /></p>}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    </details>
-                  </>
-                );
-              })()
-            )}
-              </div>
-            </div>
-          </details>
-        </section>
+      {plan && !isSample && (
+        <CheckResults checks={checks} loading={isLoadingChecks} telemetry={telemetry} onJump={jumpToSpot} onRestore={(shown) => updateIgnored((keys) => keys.filter((key) => !shown.includes(key)))} />
       )}
 
       {plan && exportPreviewEdition && (
         <ExportPreviewModal
           plan={plan}
+          badge={isLoadingChecks || spots.length > 0 ? null : badge}
+          spotCount={spots.length}
           initialEdition={exportPreviewEdition}
           onClose={() => setExportPreviewEdition(null)}
         />
@@ -2100,6 +1528,8 @@ function Preview({ plan, snapshot, runLog, lineageCount, onSave, onChatUpdated, 
     </section>
   );
 }
+
+const NO_TELEMETRY = { planId: null, snapshot: null, versions: [], runLog: null };
 
 export default function Workspace({
   visible,
@@ -2122,10 +1552,8 @@ export default function Workspace({
   const [edited, setEdited] = useState(null);
   const [selectedObjectives, setSelectedObjectives] = useState([]);
   const [naturalRequest, setNaturalRequest] = useState("");
-  const [traceSteps, setTraceSteps] = useState([]);
-  const [activeSnapshot, setActiveSnapshot] = useState(null);
-  const [activeRunLog, setActiveRunLog] = useState(null);
-  const [lineageCount, setLineageCount] = useState(0);
+  const [telemetry, setTelemetry] = useState(NO_TELEMETRY);
+  const wantedPlanId = useRef(null);
   const previewRef = useRef(null);
 
   useEffect(() => {
@@ -2136,25 +1564,22 @@ export default function Workspace({
   }, [syllabus, selectedLessonId]);
 
   async function refreshTelemetry(targetPlanId) {
+    wantedPlanId.current = targetPlanId;
     if (!targetPlanId || targetPlanId === "sample") {
-      setActiveSnapshot(null);
-      setActiveRunLog(null);
-      setLineageCount(0);
+      setTelemetry(NO_TELEMETRY);
       return null;
     }
-    let snapshot = null;
     const [versionsRes, logsRes] = await Promise.allSettled([
       api(`/api/plans/${encodeURIComponent(targetPlanId)}/versions`),
       api(`/api/sessions/run-logs?plan_id=${encodeURIComponent(targetPlanId)}`),
     ]);
-    if (versionsRes.status === "fulfilled" && Array.isArray(versionsRes.value)) {
-      const matched = versionsRes.value.find((snap) => snap?.plan?.id === targetPlanId) || versionsRes.value[0] || null;
-      setActiveSnapshot(matched);
-      setLineageCount(versionsRes.value.length);
-      snapshot = matched;
-    }
-    if (logsRes.status === "fulfilled" && Array.isArray(logsRes.value)) {
-      setActiveRunLog(logsRes.value[0] || null);
+    const versions = Array.isArray(versionsRes.value) ? versionsRes.value : [];
+    const snapshot = versions.find((item) => item?.plan?.id === targetPlanId) || null;
+    // Another plan may have been opened while this one was loading.
+    if (wantedPlanId.current === targetPlanId) {
+      setTelemetry({
+        planId: targetPlanId, snapshot, versions, runLog: (Array.isArray(logsRes.value) && logsRes.value[0]) || null,
+      });
     }
     return snapshot;
   }
@@ -2173,20 +1598,9 @@ export default function Workspace({
       setMessage({ text: "Tổng tỷ lệ ba nhóm học sinh phải bằng 100%.", error: true });
       return;
     }
-    const stages = ["Scoped RAG", "Curriculum", "Designer", "Validators & SymPy", "Critic & Patch"];
-    const makeSteps = (activeIdx) =>
-      // The server reports no progress, so highlight the expected step without ticking anything off.
-      stages.map((label, idx) => ({ label, state: idx === activeIdx ? "active" : "pending" }));
-
+    const startedAt = Date.now();
     setGenerating(true);
     setMessage(null);
-    let stageIdx = 0;
-    setTraceSteps(makeSteps(stageIdx));
-    const timer = window.setInterval(() => {
-      stageIdx = Math.min(stageIdx + 1, stages.length - 1);
-      setTraceSteps(makeSteps(stageIdx));
-    }, 2800);
-
     try {
       const payload = {
         ...profile,
@@ -2198,55 +1612,41 @@ export default function Workspace({
       setTab("activities");
       setPlan(saved);
       const snapshot = await refreshTelemetry(saved.id);
-      window.clearInterval(timer);
-      setTraceSteps([
-        // A Critic review only exists when the whole pipeline ran.
-        ...(snapshot?.review
-          ? stages.map((label) => ({ label: `${label} ✓`, state: "done" }))
-          : [{ label: "Chưa qua đủ các bước AI", state: "active" }]),
-        {
-          label: `v${saved.version} · ${statusLabels[saved.review_status] || saved.review_status}`,
-          state: saved.review_status === "NEEDS_REVIEW" ? "active" : "done",
-        },
-      ]);
-      setMessage({ text: `Đã tạo giáo án ${saved.lesson_id || ""} — phiên bản v${saved.version}.` });
+      const took = formatDuration(Math.round((Date.now() - startedAt) / 1000));
+      setMessage(snapshot?.review
+        ? { text: `Đã tạo xong giáo án sau ${took}.` }
+        // A review only exists when the whole pipeline ran.
+        : { text: `Đã tạo giáo án sau ${took}, nhưng AI chưa kiểm tra xong đáp án. Hãy soát kỹ hoặc tạo lại.`, error: true });
       onConnected();
       if (window.matchMedia("(max-width: 700px)").matches) {
         previewRef.current?.scrollIntoView({ block: "start" });
       }
     } catch (error) {
-      setTraceSteps([]);
       setMessage({ text: error.message, error: true });
     } finally {
-      window.clearInterval(timer);
       setGenerating(false);
     }
   }
 
-  function saveEdit(saved, activityId) {
-    setEdited({ planId: saved.id, activityId });
+  function saveEdit(saved, anchor) {
+    setEdited({ planId: saved.id, anchor });
     setPlan(saved);
     refreshTelemetry(saved.id);
     setMessage({ text: `Đã lưu phiên bản v${saved.version}.` });
   }
 
-  function handleChatUpdated(saved, activityId, infoMsg) {
-    setEdited({ planId: saved.id, activityId });
+  function handleChatUpdated(saved, anchor) {
+    setEdited({ planId: saved.id, anchor });
     setPlan(saved);
     refreshTelemetry(saved.id);
-    setMessage({ text: infoMsg || `Đã lưu phiên bản v${saved.version}.` });
+    setMessage(null);
   }
+
+  const planLesson = syllabus.find((item) => item.lesson_id === plan?.lesson_id) || null;
 
   return (
     <section id="workspace" className="view" aria-labelledby="workspace-title" hidden={!visible}>
-      <div className="hero">
-        <div className="hero-copy">
-          <span className="hero-context"><span aria-hidden="true" /> TOÁN 10 · TẬP 1 &amp; TẬP 2</span>
-          <h1 id="workspace-title">Soạn giáo án<br />phân hóa<span>.</span></h1>
-          <p>Hỗ trợ 16 bài chính &amp; 6 mục ôn chương Toán 10 KNTT với phiếu 3 mức và xuất DOCX tách bản.</p>
-        </div>
-        <Parabola />
-      </div>
+      <h1 id="workspace-title" className="sr-only">Soạn giáo án</h1>
       <div className="workspace">
         <Settings
           syllabus={syllabus}
@@ -2260,22 +1660,21 @@ export default function Workspace({
           setProfile={setProfile}
           loading={loading}
           generating={generating}
-          traceSteps={traceSteps}
           onGenerate={generate}
           message={message}
           clearMessage={() => setMessage(null)}
         />
         <Preview
           plan={plan}
-          snapshot={activeSnapshot}
-          runLog={activeRunLog}
-          lineageCount={lineageCount}
+          lesson={planLesson}
+          generating={generating}
+          telemetry={telemetry}
           tab={tab}
           setTab={setTab}
           onSave={saveEdit}
           onChatUpdated={handleChatUpdated}
           previewRef={previewRef}
-          openActivity={edited?.planId === plan?.id ? edited?.activityId : null}
+          focusAnchor={edited?.planId === plan?.id ? edited?.anchor : null}
           loadError={loadError}
           onOpenSource={onOpenSource}
         />

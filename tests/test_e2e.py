@@ -128,7 +128,8 @@ def test_qa_endpoint_answers_in_scope_and_abstains_out_of_scope():
         assert out_of_scope.status_code == 200
         out_body = out_of_scope.json()
         assert out_body["source"] is None
-        assert "chưa đủ" in out_body["text"].lower()
+        assert out_body["abstained"] is True
+        assert "nằm ngoài phần sgk" in out_body["text"].lower()
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +208,27 @@ def test_patch_activity_preserves_other_activities_and_supports_rollback():
         assert isinstance(student_md, str)
         assert is_hidden(v2["answer"], student_md)
         assert "Đáp án dành cho giáo viên" not in student_md
+
+
+def test_the_edit_form_can_rename_an_activity():
+    with TestClient(app) as client:
+        v1 = client.post("/api/plans", json=PROFILES["A"]).json()
+        before = v1["activities"][0]
+        # The same fields as the edit form on the web page.
+        edit = {
+            "title": "Ôn nhanh tọa độ điểm",
+            "minutes": before["minutes"],
+            "description": before["description"],
+            "teacher_action": "Giao việc cho từng bàn.",
+            "student_action": "Làm bài theo cặp.",
+            "expected_product": before["expected_product"],
+        }
+        response = client.patch(f"/api/plans/{v1['id']}/activities/{before['id']}", json=edit)
+        assert response.status_code == 200, response.text
+        after = response.json()["activities"][0]
+        assert {key: after[key] for key in edit} == edit
+        assert response.json()["activities"][1:] == v1["activities"][1:]
+        assert client.patch(f"/api/plans/{v1['id']}/activities/{before['id']}", json={"title": "  "}).status_code == 422
 
 
 def test_api_returns_404_for_missing_plan_and_422_for_empty_patch():

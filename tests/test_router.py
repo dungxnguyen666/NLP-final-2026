@@ -155,3 +155,21 @@ def test_router_matches_vietnamese_phase_stems_on_llm_generated_plans():
     practice_edit = router.route(RoutingRequest(mode="edit", text="Chỉnh phần luyện tập ngắn lại"), llm_plan)
     assert practice_edit.action == "edit_activity"
     assert practice_edit.activity_id == "act02_practice"
+
+@pytest.mark.parametrize("text,action,position", [
+    ("phần hoạt động 3 sản phẩm phải ghi chi tiết hơn", "edit_activity", 3),
+    ("phần 3. hoạt động 3 sản phẩm phải ghi chi tiết hơn", "edit_activity", 3),
+    ("HĐ2 thêm ví dụ thực tế", "edit_activity", 2),
+    ("Mức A: thêm một gợi ý", "edit_activity", 3),
+    ("Kéo dài hoạt động 3 phút", "clarify", None),
+    ("Sửa hoạt động 1 và hoạt động 3", "clarify", None),
+    ("Sửa hoạt động 9", "clarify", None),
+])
+def test_an_edit_finds_the_activity_by_its_number_in_the_plan(text, action, position):
+    from backend.schemas import LessonPlan
+    from tests.fixtures.mock_llm_client import FIXTURES_DIR
+
+    plan = LessonPlan.model_validate_json((FIXTURES_DIR / "mock_lesson_plan.json").read_text(encoding="utf-8"))
+    decision = RequestRouter().route(RoutingRequest(mode="edit", text=text), plan)
+    assert decision.action == action
+    assert decision.activity_id == (plan.activities[position - 1].id if position else None)
