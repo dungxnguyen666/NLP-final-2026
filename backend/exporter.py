@@ -630,10 +630,19 @@ _RICH_MATH_DELIM_RE = re.compile(
     r"(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$)"
 )
 _BARE_COMB_MATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])([CAP]_(\{[^{}]+\}|[0-9n])\^(\{[^{}]+\}|[0-9k])|P_(\{[^{}]+\}|[0-9]+|n))(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_])([CAP]_(\{[^{}]+\}|[0-9n])\^(\{[^{}]+\}|[0-9k])|P_(\{[^{}]+\}|[0-9]+|n)|[Δδ]_[A-Za-z]|C_R(?=\())(?![A-Za-z0-9_])"
 )
 # Models often forget the $ around math, so powers such as x^2 and commands such as \exists appear in plain text.
-_BARE_POWER_RE = re.compile(r"(?<=[A-Za-z0-9)])\^(?:\{([^{}]+)\}|([+-]?\d+|[nk](?![A-Za-z0-9])))")
+_BARE_POWER_RE = re.compile(r"(?<=[A-Za-z0-9)])\^(?:\{([^{}]+)\}|\(([^()\s]{1,8})\)|([+-]?\d+|[nk](?![A-Za-z0-9])))")
+# Notation typed without LaTeX, as in the syllabus: "Delta > 0", "|A cap B|", "sqrt(f(x))", "A_bar".
+_TYPED_MATH = (
+    (re.compile(r"<="), "≤"), (re.compile(r">="), "≥"), (re.compile(r"!="), "≠"),
+    (re.compile(r"(?<![\\A-Za-z])Delta(?![A-Za-z])"), "Δ"), (re.compile(r"(?<![\\A-Za-z])Omega(?![A-Za-z])"), "Ω"),
+    (re.compile(r"(?<![\\A-Za-z])delta(?=_[a-z]\b)"), "δ"), (re.compile(r"(?<![\\A-Za-z])sqrt(?=\()"), "√"),
+    (re.compile(r"(?<=\b[A-Z]) cap (?=[A-Z]\b)"), " ∩ "), (re.compile(r"(?<=\b[A-Z]) cup (?=[A-Z]\b)"), " ∪ "),
+    (re.compile(r"(?<=thuộc )\(in\)"), "(∈)"), (re.compile(r"(?<=tập con )\(subset\)"), "(⊂)"),
+    (re.compile(r"\b([A-Z])_bar\b"), lambda match: _normalize_latex_expr(rf"\overline{{{match[1]}}}")),
+)
 _BARE_COMMAND_RE = re.compile(r"\\[A-Za-z]{2,}")
 _LATEX_SYMBOL_MAP: tuple[tuple[str, str], ...] = (
     (r"\mathbb{R}", "ℝ"),
@@ -911,12 +920,14 @@ def _tokenize_rich_math(text: str | None) -> list[tuple[str, str]]:
         p = 0
         for bm in _BARE_POWER_RE.finditer(chunk):
             push("text", chunk[p : bm.start()])
-            push("sup", bm.group(1) or bm.group(2))
+            push("sup", bm.group(1) or bm.group(2) or bm.group(3))
             p = bm.end()
         push("text", chunk[p:])
 
     def emit_plain(chunk: str) -> None:
         chunk = chunk.replace("<=>", "⇔").replace("=>", "⇒").replace(r"\%", "%")
+        for pattern, symbol in _TYPED_MATH:
+            chunk = pattern.sub(symbol, chunk)
         if _BARE_COMMAND_RE.search(chunk):
             stripped = chunk.strip()
             start = chunk.index(stripped)
@@ -1500,7 +1511,7 @@ def _teacher_blocks(
             "- Giáo viên",
             f"SGK Toán 10 KNTT, kế hoạch bài dạy, {', '.join(equipment)}, phiếu học tập 3 mức{exit_ticket}.",
         ),
-        _labelled("- Học sinh", "SGK, vở ghi, dụng cụ học tập, máy tính cầm tay" + (f"; ôn trước: {gaps}." if gaps else ".")),
+        _labelled("- Học sinh", "SGK, vở ghi, dụng cụ học tập, máy tính cầm tay" + (f"; phần còn yếu cần ôn: {gaps}." if gaps else ".")),
         _labelled(
             "- Đặc điểm lớp học",
             f"{profile.class_size} học sinh, dạy phân hóa theo 3 mức: A – Hỗ trợ: {profile.support_pct}%; "

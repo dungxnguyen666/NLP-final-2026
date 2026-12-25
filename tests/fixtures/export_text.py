@@ -4,8 +4,8 @@ import re
 
 
 def shown(text: str) -> str:
-    """Text as extracted from DOCX/PDF, where x^2 is typeset as a superscript and so loses its caret."""
-    return text.replace("^", "")
+    """Text as extracted from DOCX/PDF, where x^2 is a superscript without its caret and <= is printed as ≤."""
+    return text.replace("^", "").replace("<=", "≤").replace(">=", "≥").replace("!=", "≠")
 
 
 def is_hidden(value: str, *texts: str) -> bool:

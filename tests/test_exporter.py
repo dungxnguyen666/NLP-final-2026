@@ -929,3 +929,19 @@ def test_reviewer_notes_in_english_are_counted_instead_of_printed():
     _, text, _ = _extract_docx_all_text(exporter.export_docx(plan, include_answers=True))
     assert "còn 2 góp ý chưa xử lý" in text
     assert "Support tier" not in text
+
+
+def test_typed_notation_of_the_syllabus_is_printed_as_math():
+    """Seen in the "Học sinh" line of a plan: "(-1)^(4-k)", "C_n^k" and "Delta" stood there as typed."""
+    import json
+    import re
+    from pathlib import Path
+
+    from backend.exporter import _tokenize_rich_math
+
+    entries = json.loads((Path(__file__).resolve().parents[1] / "data/syllabus_index.json").read_text(encoding="utf-8"))
+    for text in (t for entry in entries for t in [*entry["prerequisite_concepts"], *entry["common_misconceptions"]]):
+        printed = "".join(value for _, value in _tokenize_rich_math(text))
+        assert not re.search(r"[\^_\\\\]|<=|>=|!=|=>|Delta|Omega|sqrt| cap | cup |\(in\)|subset", printed), printed
+    assert _tokenize_rich_math("(-1)^(4-k)") == [("text", "(-1)"), ("sup", "4-k")]
+    assert _tokenize_rich_math("Delta_Q = Q3") == [("text", "Δ"), ("sub", "Q"), ("text", " = Q3")]
