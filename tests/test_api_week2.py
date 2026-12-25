@@ -654,3 +654,25 @@ def test_ai_edit_changes_minutes_only_when_the_teacher_asks(monkeypatch, text, m
         after = next(a for a in res.json()["plan"]["activities"] if a["id"] == "practice")
         assert after["description"] == "Mô tả mới có gợi ý."
         assert after["minutes"] == before["minutes"] + (2 if minutes_may_change else 0)
+
+
+def test_export_inline_query_toggles_content_disposition():
+    with TestClient(app) as client:
+        plan = client.post("/api/plans", json={**PROFILE_B, "lesson_id": "B16"}).json()
+        plan_id = plan["id"]
+
+        for include_answers in ("true", "false"):
+            inline_res = client.get(
+                f"/api/plans/{plan_id}/export?fmt=pdf&include_answers={include_answers}&inline=true"
+            )
+            assert inline_res.status_code == 200
+            assert inline_res.headers["content-type"].startswith("application/pdf")
+            assert inline_res.headers["content-disposition"].startswith("inline; filename=")
+            assert inline_res.content.startswith(b"%PDF-")
+
+            download_res = client.get(
+                f"/api/plans/{plan_id}/export?fmt=pdf&include_answers={include_answers}"
+            )
+            assert download_res.status_code == 200
+            assert download_res.headers["content-disposition"].startswith("attachment; filename=")
+            assert download_res.content.startswith(b"%PDF-")

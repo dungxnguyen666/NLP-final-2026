@@ -372,6 +372,7 @@ def test_truncated_answer_is_retried_with_a_request_to_be_shorter(monkeypatch):
     [
         # The model lost the backslash of the opening command (seen in a live run).
         (r'{"t": "Đỉnh $Ileft(-\\frac{b}{2a};c\\right)$"}', r"Đỉnh $I\left(-\frac{b}{2a};c\right)$"),
+        (r'{"t": "Giải $sqrt{2x^2-5x-9}=x-1$ và $frac{1}{2}$"}', r"Giải $\sqrt{2x^2-5x-9}=x-1$ và $\frac{1}{2}$"),
         # One backslash is a valid JSON escape, so the text would become "<form feed>rac".
         (r'{"t": "$\frac{1}{2} \times x \neq 0$"}', r"$\frac{1}{2} \times x \neq 0$"),
         (r'{"t": "$\left(1;2\right)$"}', r"$\left(1;2\right)$"),

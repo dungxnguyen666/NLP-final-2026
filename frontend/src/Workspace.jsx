@@ -124,6 +124,574 @@ const WARNING_CODE_MESSAGES = {
     "Có gợi ý hoặc đề bài ghi sẵn đáp án — hệ thống sẽ ẩn câu đó trong phiếu học sinh, bạn nên viết lại.",
 };
 
+const CHECK_LEVEL_META = {
+  must_fix: { label: "Cần sửa trước khi dạy", className: "must-fix", rank: 0 },
+  should_check: { label: "Nên kiểm tra kỹ", className: "should-check", rank: 1 },
+  quick_look: { label: "Soát nhanh", className: "quick-look", rank: 2 },
+};
+
+const ISSUE_TEACHER_GUIDE = {
+  ANSWER_INCORRECT: {
+    title: "Đáp án hiện tại có thể bị sai",
+    action: "Tự giải lại câu này và sửa lại đáp án trước khi dạy.",
+    level: "must_fix",
+  },
+  ARITHMETIC_ERROR: {
+    title: "Có phép tính bị tính sai trong đáp án",
+    action: "Tính lại từng bước số học trong lời giải rồi cập nhật lại kết quả.",
+    level: "must_fix",
+  },
+  MATH_VERIFICATION_FAILED: {
+    title: "Phép tính tự kiểm báo đáp số không khớp",
+    action: "Đối chiếu lại đề bài và từng bước tính trong đáp án.",
+    level: "must_fix",
+  },
+  MATH_VERIFICATION_ERROR: {
+    title: "Chưa tính kiểm được một biểu thức toán",
+    action: "Tự kiểm tra nhanh kết quả câu toán này bằng tay hoặc máy tính.",
+    level: "should_check",
+  },
+  MATH_TASK_SPEC_MISMATCH: {
+    title: "Đề bài và phép tính tự kiểm chưa khớp số",
+    action: "Đối chiếu lại số liệu trong đề bài và đáp án để chắc chắn không lệch dữ kiện.",
+    level: "should_check",
+  },
+  MATH_VERIFICATION_UNSUPPORTED: {
+    title: "Câu lý thuyết / bài tập mở chưa kiểm tự động được",
+    action: "Soát nhanh lại đề bài và đáp án trước khi in phiếu.",
+    level: "quick_look",
+  },
+  ANSWER_NOT_CHECKED: {
+    title: "Câu này chưa được giải kiểm lại",
+    action: "Giáo viên tự giải nhanh để xác nhận đáp án đúng.",
+    level: "should_check",
+  },
+  ANSWER_LEAK_IN_STUDENT_TEXT: {
+    title: "Đề bài hoặc gợi ý có thể làm lộ đáp án",
+    action: "Kiểm tra lại câu chữ phần học sinh xem có vô tình ghi sẵn kết quả không.",
+    level: "should_check",
+  },
+  TIME_BUDGET_EXCEEDED: {
+    title: "Tổng thời lượng vượt quá số phút tiết học",
+    action: "Rút ngắn thời gian ở một hoạt động để đủ thời gian dự phòng.",
+    level: "must_fix",
+  },
+  INSUFFICIENT_BUFFER: {
+    title: "Thời gian dự phòng hơi ít",
+    action: "Nên chừa thêm vài phút để chuyển ý và hỗ trợ học sinh.",
+    level: "quick_look",
+  },
+  UNCOVERED_OBJECTIVE: {
+    title: "Chưa đủ hoạt động phủ mục tiêu bài học",
+    action: "Kiểm tra lại xem mục tiêu này đã được dạy hoặc luyện tập chưa.",
+    level: "should_check",
+  },
+  UNKNOWN_OBJECTIVE_ID: {
+    title: "Liên kết mục tiêu bài học chưa đồng bộ",
+    action: "Xem lại bảng mục tiêu và gắn lại hoạt động phù hợp.",
+    level: "quick_look",
+  },
+  SCOPE_KEYWORD_WARNING: {
+    title: "Có thể chứa kiến thức vượt khung bài hiện tại",
+    action: "Đọc lại để chắc chắn không dùng khái niệm học sinh chưa học.",
+    level: "should_check",
+  },
+  STIGMATIZING_LABEL: {
+    title: "Cách gọi nhóm học sinh chưa phù hợp",
+    action: "Đổi sang nhãn trung tính: Hỗ trợ / Tiêu chuẩn / Mở rộng.",
+    level: "should_check",
+  },
+  CITATION_OUT_OF_SCOPE: {
+    title: "Trích dẫn SGK nằm ngoài phạm vi bài đã học",
+    action: "Kiểm tra lại nguồn SGK và thay bằng mục phù hợp với bài hiện tại.",
+    level: "should_check",
+  },
+  CITATION_NOT_FOUND: {
+    title: "Có mã nguồn SGK không tồn tại",
+    action: "Xóa hoặc kiểm tra lại trích dẫn trong danh mục nguồn SGK.",
+    level: "should_check",
+  },
+  CITATION_PAGE_MISMATCH: {
+    title: "Số trang sách giáo khoa ghi chưa khớp",
+    action: "Đối chiếu lại số trang in trên SGK trước khi dạy.",
+    level: "quick_look",
+  },
+  MISSING_CITATIONS: {
+    title: "Thiếu trích dẫn nguồn sách giáo khoa",
+    action: "Gắn bổ sung nguồn SGK để dễ đối chiếu khi giảng bài.",
+    level: "quick_look",
+  },
+  INVALID_CITATION: {
+    title: "Có trích dẫn nguồn SGK chưa hợp lệ",
+    action: "Mở tab Nguồn SGK để rà lại các mục trích dẫn.",
+    level: "should_check",
+  },
+  MISSING_REQUIRED_TIER: {
+    title: "Thiếu một mức trong phiếu học tập phân hóa",
+    action: "Kiểm tra phiếu 3 tầng đã có đủ các nhóm theo tỷ lệ lớp chưa.",
+    level: "must_fix",
+  },
+  MISSING_DIFFERENTIATED_ACTIVITY: {
+    title: "Thiếu hoạt động luyện tập phân hóa 3 tầng",
+    action: "Bổ sung phần nhiệm vụ phân hóa cho các nhóm học sinh.",
+    level: "must_fix",
+  },
+  EXIT_TICKET_ANSWER_FORMAT: {
+    title: "Cách ghi đáp án cuối giờ chưa đồng nhất",
+    action: "Soát lại chữ cái đáp án (nên ghi gọn dạng A, B, C hoặc D).",
+    level: "quick_look",
+  },
+  WORKFLOW_PATCH: {
+    title: "Bước tự sửa lỗi bị gián đoạn",
+    action: "Hệ thống đang giữ bản đã đánh giá tốt nhất; bạn rà lại trước khi in.",
+    level: "should_check",
+  },
+  WORKFLOW_REVIEW: {
+    title: "Bước rà soát tự động chưa chạy xong",
+    action: "Giáo án đã tạo xong nhưng bạn nên đọc kỹ toàn bộ trước khi dạy.",
+    level: "should_check",
+  },
+};
+
+const HAS_MATH_SYNTAX_RE = /\$|\\[a-zA-Z]+|\^|_|(?:sqrt|frac)\s*[\[{]/;
+const EXCERPT_MATH_SPAN_RE =
+  /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\s)\$/g;
+
+function LiveMathPreview({ label = "Xem trước công thức đã biên dịch", text, alwaysShow = false }) {
+  const clean = String(text || "").trim();
+  if (!clean) return null;
+  if (!alwaysShow && !HAS_MATH_SYNTAX_RE.test(clean)) return null;
+  return (
+    <div className="live-math-preview" aria-live="polite">
+      <small>{label}</small>
+      <div><MathText text={clean} /></div>
+    </div>
+  );
+}
+
+function shortExcerpt(text, maxLen = 72) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= maxLen) return clean;
+  let cut = maxLen - 1;
+  const re = new RegExp(EXCERPT_MATH_SPAN_RE.source, "g");
+  let match;
+  while ((match = re.exec(clean)) !== null) {
+    const start = match.index;
+    const end = match.index + match[0].length;
+    if (start < cut && end > cut) {
+      cut = end <= maxLen + 40 ? end : start;
+      break;
+    }
+    if (start >= cut) break;
+  }
+  const head = clean.slice(0, cut).trim();
+  return cut < clean.length ? `${head}…` : head;
+}
+
+function fieldPartLabel(pathStr) {
+  const p = String(pathStr || "").toLowerCase();
+  if (p.includes("verification")) return "Đề bài & đáp án";
+  if (p.includes("answer")) return "Đáp án";
+  if (p.includes("hint")) return "Gợi ý";
+  if (p.includes("expected_product")) return "Sản phẩm dự kiến";
+  if (p.includes("task")) return "Đề bài";
+  if (p.includes("minute")) return "Thời lượng";
+  if (p.includes("objective")) return "Mục tiêu";
+  return "";
+}
+
+function resolveCheckTarget(plan, { code, activity_id, field_path, tier, questionId } = {}) {
+  const activities = plan?.activities || [];
+  const exitItems = plan?.exit_ticket || [];
+  const rawPath = String(field_path || "").trim();
+  const part = fieldPartLabel(rawPath);
+
+  // Exit Ticket matching
+  let resolvedExitId = questionId && /^et/i.test(String(questionId)) ? String(questionId) : null;
+  if (!resolvedExitId) {
+    const etIdxMatch = rawPath.match(/^exit_ticket\[(\d+)\]/i);
+    if (etIdxMatch) {
+      const idx = Number(etIdxMatch[1]);
+      resolvedExitId = exitItems[idx]?.id || `ET${idx + 1}`;
+    } else if (/^exit_ticket/i.test(rawPath)) {
+      const etIdMatch = rawPath.match(/^exit_ticket\[([^\]]+)\]/i);
+      if (etIdMatch) resolvedExitId = etIdMatch[1];
+    }
+  }
+  if (!resolvedExitId && String(code || "").toUpperCase().startsWith("EXIT_TICKET")) {
+    return {
+      location: "Phiếu 3 tầng · Câu kiểm tra cuối giờ (Exit Ticket)",
+      targetTab: "worksheet",
+      targetActivityId: null,
+      targetAnchor: exitItems[0]?.id ? `exit-${exitItems[0].id}` : "exit-section",
+      jumpLabel: "Mở câu cuối giờ →",
+    };
+  }
+  if (resolvedExitId) {
+    const displayId = resolvedExitId.toUpperCase();
+    return {
+      location: `Phiếu 3 tầng · Câu kiểm tra cuối giờ ${displayId}${part ? ` — ${part}` : ""}`,
+      targetTab: "worksheet",
+      targetActivityId: null,
+      targetAnchor: `exit-${resolvedExitId}`,
+      jumpLabel: `Mở câu ${displayId} →`,
+    };
+  }
+
+  // Activity lookup
+  let actIndex = -1;
+  if (activity_id) {
+    actIndex = activities.findIndex((a) => a.id === activity_id);
+  }
+  if (actIndex === -1) {
+    const actMatch = rawPath.match(/^activities\[(\d+)\]/i);
+    if (actMatch) {
+      const idx = Number(actMatch[1]);
+      if (idx >= 0 && idx < activities.length) actIndex = idx;
+    }
+  }
+  const act = actIndex >= 0 ? activities[actIndex] : null;
+
+  // Tier lookup
+  let resolvedTier = tier || null;
+  if (!resolvedTier) {
+    const tierMatch = rawPath.match(/tiers\[(\d+)\]/i);
+    if (tierMatch && act?.tiers) {
+      const tIdx = Number(tierMatch[1]);
+      resolvedTier = act.tiers[tIdx]?.tier || null;
+    } else if (questionId && String(questionId).includes(".")) {
+      const maybeTier = String(questionId).split(".").pop();
+      if (tierMeta[maybeTier]) resolvedTier = maybeTier;
+    }
+  }
+  if (resolvedTier && tierMeta[resolvedTier]) {
+    const [tCode, tLabel] = tierMeta[resolvedTier];
+    return {
+      location: `Phiếu 3 tầng · Mức ${tCode} (${tLabel})${part ? ` — ${part}` : ""}`,
+      targetTab: "worksheet",
+      targetActivityId: null,
+      targetAnchor: `tier-${resolvedTier}`,
+      jumpLabel: `Mở Phiếu Mức ${tCode} →`,
+    };
+  }
+
+  // Plan-level targets
+  if (/pivot_rules/i.test(rawPath)) {
+    return {
+      location: "Mục tiêu & Điều phối · Phương án ứng biến (Live Pivot)",
+      targetTab: "objectives",
+      targetActivityId: null,
+      targetAnchor: "pivot-section",
+      jumpLabel: "Mở mục Điều phối →",
+    };
+  }
+  if (
+    /source_chunk_ids|^source$/i.test(rawPath) ||
+    ["CITATION_OUT_OF_SCOPE", "CITATION_NOT_FOUND", "CITATION_PAGE_MISMATCH", "MISSING_CITATIONS", "INVALID_CITATION"].includes(code)
+  ) {
+    return {
+      location: "Nguồn SGK · Danh mục trích dẫn",
+      targetTab: "sources",
+      targetActivityId: null,
+      targetAnchor: null,
+      jumpLabel: "Mở tab Nguồn SGK →",
+    };
+  }
+  if (
+    /^objectives$/i.test(rawPath) ||
+    ["UNCOVERED_OBJECTIVE", "UNKNOWN_OBJECTIVE_ID"].includes(code)
+  ) {
+    return {
+      location: "Mục tiêu & Điều phối · Mục tiêu bài học",
+      targetTab: "objectives",
+      targetActivityId: null,
+      targetAnchor: "objectives-section",
+      jumpLabel: "Mở mục Mục tiêu →",
+    };
+  }
+  if (["MISSING_REQUIRED_TIER", "MISSING_DIFFERENTIATED_ACTIVITY"].includes(code)) {
+    return {
+      location: "Phiếu 3 tầng · Bài tập phân hóa",
+      targetTab: "worksheet",
+      targetActivityId: null,
+      targetAnchor: null,
+      jumpLabel: "Mở Phiếu 3 tầng →",
+    };
+  }
+  if (act) {
+    const actNum = actIndex + 1;
+    return {
+      location: `Tiến trình · Hoạt động ${actNum}: ${act.title} (${act.minutes} phút)${part ? ` — ${part}` : ""}`,
+      targetTab: "activities",
+      targetActivityId: act.id,
+      targetAnchor: `activity-${act.id}`,
+      jumpLabel: `Mở Hoạt động ${actNum} →`,
+    };
+  }
+  if (code === "TIME_BUDGET_EXCEEDED" || code === "INSUFFICIENT_BUFFER") {
+    return {
+      location: "Tiến trình · Phân bổ thời lượng tiết học",
+      targetTab: "activities",
+      targetActivityId: null,
+      targetAnchor: null,
+      jumpLabel: "Mở tab Tiến trình →",
+    };
+  }
+  return {
+    location: "Toàn bộ giáo án",
+    targetTab: "activities",
+    targetActivityId: null,
+    targetAnchor: null,
+    jumpLabel: "Mở tab Tiến trình →",
+  };
+}
+
+function buildQuestionCheckRows(plan, snapshot) {
+  if (!plan) return [];
+  const answerChecks = snapshot?.review?.answer_checks || [];
+  const checkById = new Map();
+  for (const ac of answerChecks) {
+    if (ac?.id) checkById.set(String(ac.id).trim().toLowerCase(), ac);
+  }
+  const mathResults = snapshot?.math_results || [];
+  const mathByKey = new Map();
+  for (const mr of mathResults) {
+    if (mr?.activity_id && mr?.tier) {
+      mathByKey.set(`${mr.activity_id}.${mr.tier}`.toLowerCase(), mr);
+    }
+  }
+  const allIssues = [...(snapshot?.hard_issues || []), ...(snapshot?.review?.issues || [])];
+  const hasIssueFor = (predicate) => allIssues.filter(predicate);
+  const rows = [];
+
+  for (const act of plan.activities || []) {
+    for (let tIdx = 0; tIdx < (act.tiers || []).length; tIdx += 1) {
+      const task = act.tiers[tIdx];
+      const key = `${act.id}.${task.tier}`.toLowerCase();
+      const [tCode, tLabel] = tierMeta[task.tier] || ["?", task.tier];
+      const ac = checkById.get(key) || null;
+      const mr = mathByKey.get(key) || null;
+      const relatedIssues = hasIssueFor((issue) => {
+        const fp = String(issue.field_path || "").toLowerCase();
+        const sameAct = !issue.activity_id || issue.activity_id === act.id;
+        return sameAct && (fp.includes(`tiers[${tIdx}]`) || fp.endsWith(`.${task.tier}`));
+      });
+      const codes = new Set(relatedIssues.map((i) => i.code));
+      const hasMustFix =
+        ac?.correct === false ||
+        mr?.status === "FAIL" ||
+        codes.has("ANSWER_INCORRECT") ||
+        codes.has("ARITHMETIC_ERROR") ||
+        codes.has("MATH_VERIFICATION_FAILED");
+      const hasShouldCheck =
+        mr?.status === "ERROR" ||
+        codes.has("MATH_TASK_SPEC_MISMATCH") ||
+        codes.has("ANSWER_LEAK_IN_STUDENT_TEXT") ||
+        codes.has("MATH_VERIFICATION_ERROR");
+      const hasUnsupported = mr?.status === "UNSUPPORTED" || codes.has("MATH_VERIFICATION_UNSUPPORTED");
+
+      let actionText = "Yên tâm dùng";
+      let actionTone = "ok";
+      if (hasMustFix) {
+        actionText = "Cần sửa";
+        actionTone = "fail";
+      } else if (hasShouldCheck) {
+        actionText = "Kiểm tra kỹ";
+        actionTone = "warn";
+      } else if (!ac && snapshot?.review) {
+        actionText = "Tự giải kiểm";
+        actionTone = "warn";
+      } else if (hasUnsupported) {
+        actionText = "Soát nhanh đáp án";
+        actionTone = "info";
+      }
+
+      rows.push({
+        id: `tier-${task.tier}-${act.id}`,
+        label: `Mức ${tCode} — ${tLabel}`,
+        excerpt: shortExcerpt(task.task),
+        answerStatus: ac ? (ac.correct ? "match" : "mismatch") : "unchecked",
+        sympyStatus: mr ? mr.status : null,
+        actionText,
+        actionTone,
+        targetTab: "worksheet",
+        targetAnchor: `tier-${task.tier}`,
+      });
+    }
+  }
+
+  for (let idx = 0; idx < (plan.exit_ticket || []).length; idx += 1) {
+    const item = plan.exit_ticket[idx];
+    const eid = item.id || `ET${idx + 1}`;
+    const ac = checkById.get(eid.toLowerCase()) || checkById.get(`et${idx + 1}`) || null;
+    const relatedIssues = hasIssueFor((issue) => {
+      const fp = String(issue.field_path || "").toLowerCase();
+      return fp.startsWith(`exit_ticket[${idx}]`) || fp.includes(eid.toLowerCase());
+    });
+    const codes = new Set(relatedIssues.map((i) => i.code));
+    const hasMustFix =
+      ac?.correct === false || codes.has("ANSWER_INCORRECT") || codes.has("ARITHMETIC_ERROR");
+    const hasQuick = codes.has("EXIT_TICKET_ANSWER_FORMAT");
+
+    let actionText = "Yên tâm dùng";
+    let actionTone = "ok";
+    if (hasMustFix) {
+      actionText = "Cần sửa";
+      actionTone = "fail";
+    } else if (!ac && snapshot?.review) {
+      actionText = "Tự giải kiểm";
+      actionTone = "warn";
+    } else if (hasQuick) {
+      actionText = "Soát định dạng";
+      actionTone = "info";
+    }
+
+    rows.push({
+      id: `exit-${eid}`,
+      label: `Câu cuối giờ ${eid}`,
+      excerpt: shortExcerpt(item.question),
+      answerStatus: ac ? (ac.correct ? "match" : "mismatch") : "unchecked",
+      sympyStatus: "NA",
+      actionText,
+      actionTone,
+      targetTab: "worksheet",
+      targetAnchor: `exit-${eid}`,
+    });
+  }
+
+  return rows;
+}
+
+function buildTeacherCheckItems(plan, snapshot, auditIssues) {
+  if (!plan) return [];
+  const items = [];
+  const seenKeys = new Set();
+
+  const pushItem = (raw) => {
+    const guide = ISSUE_TEACHER_GUIDE[raw.code] || {
+      title: "Mục này cần giáo viên xem lại",
+      action: raw.suggestion || raw.evidence || "Mở đúng vị trí bên dưới để rà soát nội dung.",
+      level: raw.severity === "critical" ? "must_fix" : raw.severity === "major" ? "should_check" : "quick_look",
+    };
+    const target = resolveCheckTarget(plan, raw);
+    const dedupeKey = `${raw.code}|${target.location}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    items.push({
+      id: dedupeKey,
+      code: raw.code,
+      level: guide.level,
+      title: guide.title,
+      action: guide.action,
+      ...target,
+    });
+  };
+
+  for (const issue of auditIssues || []) {
+    pushItem({
+      code: issue.code,
+      severity: issue.severity,
+      activity_id: issue.activity_id,
+      field_path: issue.field_path,
+      evidence: issue.evidence,
+      suggestion: issue.suggestion,
+    });
+  }
+
+  // Merge math_results if not already represented by an identical auditIssue
+  for (const mr of snapshot?.math_results || []) {
+    if (mr.status === "PASS") continue;
+    const code =
+      mr.status === "FAIL"
+        ? "MATH_VERIFICATION_FAILED"
+        : mr.status === "ERROR"
+          ? "MATH_VERIFICATION_ERROR"
+          : "MATH_VERIFICATION_UNSUPPORTED";
+    const target = resolveCheckTarget(plan, { code, activity_id: mr.activity_id, tier: mr.tier });
+    const existsForSameTier = items.some((it) => it.code === code && it.targetAnchor === target.targetAnchor);
+    if (!existsForSameTier) {
+      pushItem({ code, activity_id: mr.activity_id, tier: mr.tier });
+    }
+  }
+
+  // Merge answer_checks failures or missing checks
+  const answerChecks = snapshot?.review?.answer_checks || [];
+  const checkById = new Map();
+  for (const ac of answerChecks) {
+    if (ac?.id) checkById.set(String(ac.id).trim().toLowerCase(), ac);
+  }
+  for (const ac of answerChecks) {
+    if (ac?.correct === false) {
+      const idStr = String(ac.id || "");
+      const [partA, partB] = idStr.includes(".") ? idStr.split(".") : [null, null];
+      pushItem({
+        code: "ANSWER_INCORRECT",
+        activity_id: partA || null,
+        tier: partB || null,
+        questionId: idStr,
+      });
+    }
+  }
+  if (snapshot?.review) {
+    for (const act of plan.activities || []) {
+      for (const task of act.tiers || []) {
+        const key = `${act.id}.${task.tier}`.toLowerCase();
+        if (!checkById.has(key)) {
+          pushItem({ code: "ANSWER_NOT_CHECKED", activity_id: act.id, tier: task.tier, questionId: key });
+        }
+      }
+    }
+    for (let idx = 0; idx < (plan.exit_ticket || []).length; idx += 1) {
+      const eid = plan.exit_ticket[idx].id || `ET${idx + 1}`;
+      if (!checkById.has(eid.toLowerCase()) && !checkById.has(`et${idx + 1}`)) {
+        pushItem({ code: "ANSWER_NOT_CHECKED", questionId: eid });
+      }
+    }
+  }
+
+  items.sort((a, b) => (CHECK_LEVEL_META[a.level]?.rank ?? 9) - (CHECK_LEVEL_META[b.level]?.rank ?? 9));
+  return items;
+}
+
+function buildVerificationGates(plan, snapshot, questionRows, checkItems) {
+  const mustFixCore = checkItems.filter((it) =>
+    ["TIME_BUDGET_EXCEEDED", "UNCOVERED_OBJECTIVE", "MISSING_REQUIRED_TIER", "MISSING_DIFFERENTIATED_ACTIVITY", "CITATION_OUT_OF_SCOPE", "CITATION_NOT_FOUND"].includes(it.code),
+  );
+  const totalQ = questionRows.length;
+  const matchedQ = questionRows.filter((r) => r.answerStatus === "match").length;
+  const mismatchedQ = questionRows.filter((r) => r.answerStatus === "mismatch").length;
+
+  const mathItems = snapshot?.math_results || [];
+  const mathPass = mathItems.filter((m) => m.status === "PASS").length;
+  const mathFail = mathItems.filter((m) => m.status === "FAIL" || m.status === "ERROR").length;
+
+  const reviewAlerts = checkItems.filter((it) => it.level === "must_fix" || it.level === "should_check");
+
+  return [
+    {
+      label: "Khung giờ, mục tiêu & nguồn SGK",
+      status: mustFixCore.length === 0 ? "ok" : "fail",
+      detail: mustFixCore.length === 0 ? "Đạt yêu cầu" : `${mustFixCore.length} chỗ cần chỉnh`,
+    },
+    {
+      label: "Giải kiểm lại toàn bộ đáp án",
+      status: mismatchedQ > 0 ? "fail" : totalQ > 0 && matchedQ === totalQ ? "ok" : "warn",
+      detail: totalQ > 0 ? `${matchedQ}/${totalQ} câu khớp` : "Chưa có câu hỏi",
+    },
+    {
+      label: "Tính toán tự động (SymPy)",
+      status: mathFail > 0 ? "fail" : mathPass > 0 ? "ok" : "warn",
+      detail: mathItems.length > 0 ? `${mathPass}/${mathItems.length} tầng đạt` : "Chưa áp dụng",
+    },
+    {
+      label: "Cảnh báo cần giáo viên đối chiếu",
+      status: reviewAlerts.length === 0 ? "ok" : "warn",
+      detail: reviewAlerts.length === 0 ? "Không có" : `${reviewAlerts.length} chỗ cần xem kỹ`,
+    },
+  ];
+}
+
 function summarizeTeacherWarnings(warnings, reviewStatus) {
   const list = Array.isArray(warnings) ? warnings : [];
   const grouped = new Map();
@@ -523,6 +1091,7 @@ function Settings({
           onChange={change}
           placeholder="Ví dụ: Đọc tọa độ điểm trên đồ thị, phân biệt quy tắc cộng/nhân"
         />
+        <LiveMathPreview text={profile.learning_gap} />
         <label htmlFor="natural-request" className="spaced-label">Yêu cầu tự nhiên <small>Không bắt buộc</small></label>
         <textarea
           id="natural-request"
@@ -532,6 +1101,7 @@ function Settings({
           onChange={(event) => setNaturalRequest(event.target.value)}
           placeholder="Ví dụ: Tập trung nhiều bài tập thực tế cho nhóm Tiêu chuẩn, thêm gợi ý trực quan cho nhóm Hỗ trợ"
         />
+        <LiveMathPreview text={naturalRequest} />
         <button className="primary generate" type="submit" disabled={loading || generating}>
           <span aria-hidden="true">✧</span>{generating ? "Đang tạo giáo án…" : "Tạo giáo án"}<span className="button-arrow" aria-hidden="true">→</span>
         </button>
@@ -548,7 +1118,7 @@ function Settings({
   );
 }
 
-function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen }) {
+function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen, jumpNonce }) {
   const [editing, setEditing] = useState(false);
   const [description, setDescription] = useState(activity.description || "");
   const [minutes, setMinutes] = useState(activity.minutes);
@@ -571,8 +1141,11 @@ function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen
     if (initiallyOpen && detailsRef.current) {
       detailsRef.current.open = true;
       detailsRef.current.querySelector("summary")?.focus({ preventScroll: true });
+      if (jumpNonce) {
+        detailsRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
     }
-  }, [initiallyOpen]);
+  }, [initiallyOpen, jumpNonce]);
 
   useEffect(() => {
     if (editing) textRef.current?.focus();
@@ -605,7 +1178,7 @@ function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen
   }
 
   return (
-    <details className="activity" ref={detailsRef}>
+    <details className="activity" ref={detailsRef} data-check-anchor={`activity-${activity.id}`}>
       <summary>
         <span className="step" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
         <span>
@@ -646,15 +1219,18 @@ function Activity({ activity, index, planId, onSave, onOpenSource, initiallyOpen
           <form className="edit-form" onSubmit={submit}>
             <label htmlFor={`edit-${activity.id}`}>Mô tả hoạt động</label>
             <textarea id={`edit-${activity.id}`} ref={textRef} value={description} onChange={(event) => setDescription(event.target.value)} maxLength={900} rows={3} required />
+            <LiveMathPreview text={description} alwaysShow />
             <div className="two-fields compact-top">
               <NumberField id={`min-${activity.id}`} name="minutes" label="Thời lượng" unit="phút" min={1} max={90} value={minutes} onChange={(e) => setMinutes(e.target.valueAsNumber || 1)} />
               <div>
                 <label htmlFor={`gv-${activity.id}`}>Hoạt động GV</label>
                 <input id={`gv-${activity.id}`} value={teacherAction} onChange={(e) => setTeacherAction(e.target.value)} placeholder="Hành động điều phối của giáo viên" />
+                <LiveMathPreview text={teacherAction} />
               </div>
             </div>
             <label htmlFor={`hs-${activity.id}`}>Hoạt động HS</label>
             <input id={`hs-${activity.id}`} value={studentAction} onChange={(e) => setStudentAction(e.target.value)} placeholder="Nhiệm vụ học sinh thực hiện" />
+            <LiveMathPreview text={studentAction} />
             <div className="edit-actions">
               <button type="submit" className="primary" disabled={saving}>Lưu phiên bản</button>
               <button type="button" className="secondary-button" disabled={saving} onClick={() => {
@@ -744,6 +1320,7 @@ function ChatEditBar({ plan, onPlanUpdated }) {
           {submitting ? "Đang xử lý…" : "Áp dụng"}
         </button>
       </form>
+      <LiveMathPreview text={text} />
       {pendingReplan && (
         <div className="replan-confirm" role="alert">
           <p>{pendingReplan.message}</p>
@@ -762,7 +1339,157 @@ function ChatEditBar({ plan, onPlanUpdated }) {
   );
 }
 
+function ExportPreviewModal({ plan, initialEdition = "teacher", onClose }) {
+  const [edition, setEdition] = useState(initialEdition);
+  const [loading, setLoading] = useState(true);
+  const isTeacher = edition === "teacher";
+  const previewSrc = exportUrl(plan.id, "pdf", isTeacher, true);
+
+  useEffect(() => {
+    setEdition(initialEdition);
+  }, [initialEdition, plan.id]);
+
+  useEffect(() => {
+    setLoading(true);
+  }, [plan.id, edition]);
+
+  useEffect(() => {
+    function onKey(event) {
+      if (event.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const titleText = plan?.title ? String(plan.title).normalize("NFC") : "Giáo án";
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Xem trước bản in ${titleText}`}
+      onClick={onClose}
+    >
+      <div className="modal-card export-preview-modal" onClick={(e) => e.stopPropagation()}>
+        <header className="modal-header export-preview-header">
+          <div>
+            <div className="badge-row">
+              <span className="version">
+                {plan?.version ? `Phiên bản v${plan.version}` : "Giáo án mẫu"}
+              </span>
+              {plan?.review_status && (
+                <span className={`status-badge status-${plan.review_status.toLowerCase()}`}>
+                  {statusLabels[plan.review_status] || plan.review_status}
+                </span>
+              )}
+            </div>
+            <h3>
+              Xem trước bản in &amp; Tải về — <MathText text={titleText} />
+            </h3>
+          </div>
+          <button type="button" className="secondary-button" onClick={onClose}>
+            Đóng ✕
+          </button>
+        </header>
+
+        <div className="export-preview-toolbar">
+          <div className="edition-switch" role="tablist" aria-label="Chọn phiên bản xem trước">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isTeacher}
+              className={`edition-tab${isTeacher ? " active" : ""}`}
+              onClick={() => setEdition("teacher")}
+            >
+              <strong>Bản Giáo viên</strong>
+              <small>có đáp án &amp; đồ thị</small>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!isTeacher}
+              className={`edition-tab${!isTeacher ? " active" : ""}`}
+              onClick={() => setEdition("student")}
+            >
+              <strong>Phiếu Học sinh</strong>
+              <small>không đáp án</small>
+            </button>
+          </div>
+
+          <div className="export-preview-actions">
+            <a className="download primary-download" href={exportUrl(plan.id, "docx", isTeacher)}>
+              <span aria-hidden="true">↓</span> {isTeacher ? "Tải DOCX Giáo viên" : "Tải DOCX Phiếu HS"}
+            </a>
+            <a className="download" href={exportUrl(plan.id, "pdf", isTeacher)}>
+              <span aria-hidden="true">↓</span> {isTeacher ? "Tải PDF GV" : "Tải PDF HS"}
+            </a>
+            <a className="download" href={exportUrl(plan.id, "md", isTeacher)}>
+              <span aria-hidden="true">↓</span> {isTeacher ? "Markdown" : "Markdown HS"}
+            </a>
+            <a className="download" href={previewSrc} target="_blank" rel="noreferrer">
+              Mở tab mới <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+        </div>
+
+        {!isTeacher ? (
+          <p className="export-preview-note safe">
+            Đang xem đúng Phiếu Học sinh — toàn bộ đáp án và đồ thị lời giải đã được ẩn tự động.
+          </p>
+        ) : plan?.review_status === "NEEDS_REVIEW" ? (
+          <p className="export-preview-note warn">
+            Giáo án còn mục cần rà soát — hãy kiểm tra kỹ trong bản xem trước trước khi tải về.
+          </p>
+        ) : null}
+
+        <div className="export-preview-body">
+          {loading && (
+            <div className="export-preview-loading" role="status" aria-live="polite">
+              Đang dựng bản xem trước PDF…
+            </div>
+          )}
+          <iframe
+            key={`${plan.id}-${edition}`}
+            className="export-preview-frame"
+            title={isTeacher ? `Xem trước PDF Bản Giáo viên — ${titleText}` : `Xem trước PDF Phiếu Học sinh — ${titleText}`}
+            src={previewSrc}
+            onLoad={() => setLoading(false)}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, onChatUpdated, openActivity, loadError, previewRef, onOpenSource }) {
+  const [exportPreviewEdition, setExportPreviewEdition] = useState(null);
+  const [jumpTarget, setJumpTarget] = useState(null);
+
+  useEffect(() => {
+    if (!jumpTarget?.anchor || tab !== jumpTarget.tab) return undefined;
+    const timer = window.setTimeout(() => {
+      const container = previewRef?.current || document;
+      const el = container.querySelector(`[data-check-anchor="${jumpTarget.anchor}"]`);
+      if (!el) return;
+      if (el.tagName === "DETAILS") el.open = true;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.add("check-highlight");
+      window.setTimeout(() => el.classList.remove("check-highlight"), 2200);
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [jumpTarget, tab, previewRef]);
+
+  function handleJumpToCheck(target) {
+    if (!target?.targetTab) return;
+    setTab(target.targetTab);
+    setJumpTarget({
+      tab: target.targetTab,
+      activityId: target.targetActivityId || null,
+      anchor: target.targetAnchor || null,
+      nonce: Date.now(),
+    });
+  }
   const structuredTiers = useMemo(() => {
     if (!plan) return [];
     const list = [];
@@ -835,6 +1562,35 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
     [plan?.warnings, plan?.review_status],
   );
 
+  const hasAuditData = Boolean(
+    snapshot?.review || snapshot?.math_results?.length || auditIssues.length || runLog,
+  );
+
+  const questionCheckRows = useMemo(
+    () => (hasAuditData ? buildQuestionCheckRows(plan, snapshot) : []),
+    [plan, snapshot, hasAuditData],
+  );
+
+  const teacherCheckItems = useMemo(
+    () => (hasAuditData ? buildTeacherCheckItems(plan, snapshot, auditIssues) : []),
+    [plan, snapshot, auditIssues, hasAuditData],
+  );
+
+  const verificationGates = useMemo(
+    () => (hasAuditData ? buildVerificationGates(plan, snapshot, questionCheckRows, teacherCheckItems) : []),
+    [plan, snapshot, questionCheckRows, teacherCheckItems, hasAuditData],
+  );
+
+  const bannerLines = useMemo(() => {
+    if (teacherCheckItems.length > 0) {
+      return teacherCheckItems.slice(0, 3).map((item) => ({
+        location: item.location.replace(/ — .*$/, ""),
+        text: `${item.title} — ${item.action}`,
+      }));
+    }
+    return teacherWarnings.map((text) => ({ location: "", text }));
+  }, [teacherCheckItems, teacherWarnings]);
+
   return (
     <section className="card preview" aria-labelledby="preview-title" ref={previewRef}>
       <header className="preview-header">
@@ -849,21 +1605,20 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
           </div>
           {plan && (
             <div className="export-group">
-              <a className="download primary-download" href={exportUrl(plan.id, "docx", true)}>
-                <span aria-hidden="true">↓</span> DOCX Giáo viên
-              </a>
-              <a className="download" href={exportUrl(plan.id, "docx", false)}>
-                <span aria-hidden="true">↓</span> Phiếu HS
-              </a>
-              <a className="download" href={exportUrl(plan.id, "pdf", true)}>
-                <span aria-hidden="true">↓</span> PDF GV
-              </a>
-              <a className="download" href={exportUrl(plan.id, "pdf", false)}>
-                <span aria-hidden="true">↓</span> PDF HS
-              </a>
-              <a className="download" href={exportUrl(plan.id, "md", true)}>
-                <span aria-hidden="true">↓</span> MD
-              </a>
+              <button
+                type="button"
+                className="download primary-download"
+                onClick={() => setExportPreviewEdition("teacher")}
+              >
+                <span aria-hidden="true">◫</span> Xem trước &amp; Tải
+              </button>
+              <button
+                type="button"
+                className="download"
+                onClick={() => setExportPreviewEdition("student")}
+              >
+                <span aria-hidden="true">▤</span> Xem Phiếu HS
+              </button>
             </div>
           )}
         </div>
@@ -893,19 +1648,31 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
             {lineageCount > 1 && <span className="telemetry-chip">Chuỗi: {lineageCount} phiên bản</span>}
           </div>
         )}
-        {plan && teacherWarnings.length > 0 && (
+        {plan && bannerLines.length > 0 && (
           <div className="warning-banner" role="alert">
             <div className="warning-banner-head">
               <strong>Lưu ý trước khi lên lớp:</strong>
               {tab !== "audit" && (
-                <button type="button" className="warning-link" onClick={() => setTab("audit")}>
-                  Xem chi tiết kiểm định →
+                <button
+                  type="button"
+                  className="warning-link"
+                  onClick={() => {
+                    setTab("audit");
+                    window.requestAnimationFrame(() => {
+                      previewRef?.current?.querySelector(".preview-nav")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    });
+                  }}
+                >
+                  Xem danh sách cần kiểm tra →
                 </button>
               )}
             </div>
             <ul>
-              {teacherWarnings.map((w, idx) => (
-                <li key={idx}><MathText text={w} /></li>
+              {bannerLines.map((item, idx) => (
+                <li key={idx}>
+                  {item.location ? <><strong>{item.location}:</strong> </> : null}
+                  <MathText text={item.text} />
+                </li>
               ))}
             </ul>
           </div>
@@ -929,7 +1696,8 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                 planId={plan.id}
                 onSave={onSave}
                 onOpenSource={onOpenSource}
-                initiallyOpen={openActivity === activity.id}
+                initiallyOpen={openActivity === activity.id || (jumpTarget?.tab === "activities" && jumpTarget?.activityId === activity.id)}
+                jumpNonce={jumpTarget?.activityId === activity.id ? jumpTarget.nonce : 0}
               />
             ))}
             <ChatEditBar plan={plan} onPlanUpdated={onChatUpdated} />
@@ -937,7 +1705,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
         )}
 
         {plan && tab === "objectives" && (
-          <div className="objectives-panel">
+          <div className="objectives-panel" data-check-anchor="objectives-section">
             <h3>Mục tiêu bài học</h3>
             <ul className="learning-content">
               {plan.objectives.map((item) => <li key={item}><MathText text={item} /></li>)}
@@ -998,12 +1766,12 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
             </div>
 
             {plan.pivot_rules?.length > 0 && (
-              <>
+              <div data-check-anchor="pivot-section">
                 <h3>Phương án điều phối linh hoạt (Live Pivot)</h3>
                 <ul className="learning-content">
                   {plan.pivot_rules.map((rule) => <li key={rule}><MathText text={rule} /></li>)}
                 </ul>
-              </>
+              </div>
             )}
           </div>
         )}
@@ -1017,7 +1785,11 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                   const bloomKey = resolveTaskBloom(task);
                   const bloomInfo = bloomMeta[bloomKey] || bloomMeta.understand;
                   return (
-                    <article key={`${activity.id}-${task.tier}-${idx}`} className={`tier-card tier-${task.tier}`}>
+                    <article
+                      key={`${activity.id}-${task.tier}-${idx}`}
+                      className={`tier-card tier-${task.tier}`}
+                      data-check-anchor={`tier-${task.tier}`}
+                    >
                       <header>
                         <div className="badge-row">
                           <span className="tier-badge">Mức {code} — {label}</span>
@@ -1048,13 +1820,14 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
             )}
 
             {plan.exit_ticket?.length > 0 && (
-              <div className="exit-ticket-box">
+              <div className="exit-ticket-box" data-check-anchor="exit-section">
                 <h3>Phiếu kiểm tra nhanh cuối giờ (Exit Ticket · 3–5 phút)</h3>
                 <div className="diag-quiz-list">
                   {plan.exit_ticket.map((item, idx) => {
                     const b = bloomMeta[item.bloom_level] || bloomMeta.understand;
+                    const eid = item.id || `ET${idx + 1}`;
                     return (
-                      <article key={item.id || idx} className="diag-question">
+                      <article key={eid} className="diag-question" data-check-anchor={`exit-${eid}`}>
                         <div className="diag-q-head">
                           <strong>{item.id || `ET${idx + 1}`}</strong>
                           <span className={`bloom-badge bloom-${item.bloom_level || "understand"}`}>{b.badge}</span>
@@ -1122,93 +1895,218 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
 
         {plan && tab === "audit" && (
           <div className="audit-panel">
-            {!snapshot?.review && (!snapshot?.math_results || snapshot.math_results.length === 0) && auditIssues.length === 0 && !runLog ? (
+            {!hasAuditData ? (
               <p className="muted-note">
-                Giáo án hiện tại chưa chạy qua quy trình kiểm định Multi-Agent (hoặc đang xem bản mẫu offline). Hãy bấm Tạo giáo án khi có kết nối LLM để xem chi tiết Critic 4 góc nhìn &amp; SymPy.
+                Giáo án hiện tại chưa chạy qua quy trình kiểm định tự động (hoặc đang xem bản mẫu offline). Hãy bấm <strong>Tạo giáo án</strong> khi có kết nối AI để xem rõ chỗ nào cần kiểm tra lại trước khi lên lớp.
               </p>
             ) : (
-              <>
-                <div className="audit-grid">
-                  <div className="audit-kpi">
-                    <small>Trạng thái</small>
-                    <strong>{statusLabels[plan.review_status] || plan.review_status}</strong>
-                  </div>
-                  <div className="audit-kpi">
-                    <small>Điểm Critic</small>
-                    <strong>{snapshot?.review ? `${Math.round(snapshot.review.quality_score)}/100` : "—"}</strong>
-                  </div>
-                  <div className="audit-kpi">
-                    <small>Lỗi chặn</small>
-                    <strong>{snapshot?.review ? snapshot.review.blocking_count : auditIssues.filter((i) => i.severity === "critical").length}</strong>
-                  </div>
-                  <div className="audit-kpi">
-                    <small>Phiên bản / Tokens</small>
-                    <strong>
-                      v{plan.version}
-                      {runLog?.token_usage?.total_tokens ? ` · ${runLog.token_usage.total_tokens} tok` : ""}
-                    </strong>
-                  </div>
-                </div>
+              (() => {
+                const mustFixCount = teacherCheckItems.filter((it) => it.level === "must_fix").length;
+                const shouldCheckCount = teacherCheckItems.filter((it) => it.level === "should_check").length;
+                const quickLookCount = teacherCheckItems.filter((it) => it.level === "quick_look").length;
+                const bannerTone = mustFixCount > 0 ? "danger" : plan.review_status === "VERIFIED" && shouldCheckCount === 0 ? "ok" : "warn";
+                let headline = "Giáo án đã qua kiểm tra tự động — bạn có thể xem trước bản in và tải về.";
+                if (mustFixCount > 0) {
+                  headline = `Phát hiện ${mustFixCount} chỗ cần sửa trước khi dạy — xem danh sách ngay bên dưới.`;
+                } else if (shouldCheckCount > 0) {
+                  headline = `Chưa có lỗi chặn, nhưng có ${shouldCheckCount} chỗ nên kiểm tra kỹ trước khi in phát phiếu.`;
+                } else if (quickLookCount > 0) {
+                  headline = `Các câu định lượng đã khớp — còn ${quickLookCount} câu lý thuyết / lưu ý nhỏ nên soát nhanh.`;
+                }
 
-                {snapshot?.review?.perspective_notes && Object.keys(snapshot.review.perspective_notes).length > 0 && (
-                  <div className="audit-section">
-                    <h3>Phản biện Critic (4 góc nhìn)</h3>
-                    <div className="perspective-grid">
-                      {Object.entries(snapshot.review.perspective_notes).map(([roleKey, note]) => (
-                        <article key={roleKey} className="audit-card">
-                          <strong>{perspectiveLabels[roleKey] || roleKey}</strong>
-                          <p><MathText text={note} /></p>
-                        </article>
-                      ))}
+                return (
+                  <>
+                    <div className={`audit-summary-banner ${bannerTone}`}>
+                      <div className="audit-summary-head">
+                        <strong>{statusLabels[plan.review_status] || plan.review_status}</strong>
+                        <p>{headline}</p>
+                      </div>
+                      <div className="gate-pills">
+                        {verificationGates.map((gate) => (
+                          <div key={gate.label} className={`gate-pill gate-${gate.status}`}>
+                            <span aria-hidden="true">
+                              {gate.status === "ok" ? "✓" : gate.status === "fail" ? "✕" : "!"}
+                            </span>
+                            <div>
+                              <strong>{gate.label}</strong>
+                              <small>{gate.detail}</small>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                )}
 
-                {snapshot?.math_results?.length > 0 && (
-                  <div className="audit-section">
-                    <h3>Kiểm chứng toán học bằng SymPy ({snapshot.math_results.length} mục)</h3>
-                    <ul className="math-list">
-                      {snapshot.math_results.map((item, idx) => (
-                        <li key={`${item.problem_type}-${idx}`} className="math-row">
-                          <div className="math-head">
-                            <span className={`math-badge math-${item.status.toLowerCase()}`}>
-                              {mathStatusLabels[item.status] || item.status}
-                            </span>
-                            <strong>{mathProblemTypeLabels[item.problem_type] || item.problem_type}</strong>
-                            {item.tier && <small>Mức {tierMeta[item.tier]?.[0] || item.tier}</small>}
-                          </div>
-                          {item.reason && <p><MathText text={item.reason} /></p>}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
+                    <div className="audit-section">
+                      <h3>Cần kiểm tra lại ở đâu?</h3>
+                      {teacherCheckItems.length === 0 ? (
+                        <div className="check-empty">
+                          Không phát hiện mục nào bất thường — bạn chỉ cần lướt nhanh giáo án trước khi in.
+                        </div>
+                      ) : (
+                        <ul className="check-card-list">
+                          {teacherCheckItems.map((item) => {
+                            const meta = CHECK_LEVEL_META[item.level] || CHECK_LEVEL_META.quick_look;
+                            return (
+                              <li key={item.id} className={`check-card ${meta.className}`}>
+                                <div className="check-card-top">
+                                  <span className={`check-level-badge ${meta.className}`}>{meta.label}</span>
+                                  <span className="check-location">{item.location}</span>
+                                </div>
+                                <strong className="check-title">{item.title}</strong>
+                                <p className="check-action">{item.action}</p>
+                                <div className="check-card-foot">
+                                  <button
+                                    type="button"
+                                    className="check-action-btn"
+                                    onClick={() => handleJumpToCheck(item)}
+                                  >
+                                    {item.jumpLabel}
+                                  </button>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
 
-                {auditIssues.length > 0 && (
-                  <div className="audit-section">
-                    <h3>Danh sách lỗi &amp; gợi ý sửa ({auditIssues.length})</h3>
-                    <ul className="issue-list">
-                      {auditIssues.map((issue, idx) => (
-                        <li key={`${issue.code}-${idx}`} className="issue-row">
-                          <div className="math-head">
-                            <span className={`severity-pill severity-${issue.severity}`}>
-                              {severityLabels[issue.severity] || issue.severity}
-                            </span>
-                            <strong>{issue.code}</strong>
-                            {issue.activity_id && <small>Hoạt động: {issue.activity_id}</small>}
+                    {questionCheckRows.length > 0 && (
+                      <div className="audit-section">
+                        <h3>Tình trạng kiểm tra từng câu bài tập</h3>
+                        <div className="table-scroll">
+                          <table className="bloom-table check-table">
+                            <thead>
+                              <tr>
+                                <th>Vị trí &amp; câu hỏi</th>
+                                <th>Giải kiểm lại đáp án</th>
+                                <th>Tính tự động (SymPy)</th>
+                                <th>Cần làm gì</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {questionCheckRows.map((row) => (
+                                <tr key={row.id}>
+                                  <td>
+                                    <strong>{row.label}</strong>
+                                    {row.excerpt && (
+                                      <div className="check-excerpt"><MathText text={row.excerpt} /></div>
+                                    )}
+                                  </td>
+                                  <td>
+                                    {row.answerStatus === "match" ? (
+                                      <span className="check-pill pass">Khớp đáp án ✓</span>
+                                    ) : row.answerStatus === "mismatch" ? (
+                                      <span className="check-pill fail">Có sai lệch ✕</span>
+                                    ) : (
+                                      <span className="check-pill warn">Chưa kiểm lại</span>
+                                    )}
+                                  </td>
+                                  <td>
+                                    {row.sympyStatus === "PASS" ? (
+                                      <span className="check-pill pass">Đúng ✓</span>
+                                    ) : row.sympyStatus === "FAIL" ? (
+                                      <span className="check-pill fail">Sai ✕</span>
+                                    ) : row.sympyStatus === "ERROR" ? (
+                                      <span className="check-pill warn">Không tính được</span>
+                                    ) : row.sympyStatus === "UNSUPPORTED" ? (
+                                      <span className="check-pill muted">Chưa hỗ trợ tự động</span>
+                                    ) : (
+                                      <span className="check-pill muted">—</span>
+                                    )}
+                                  </td>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      className={`check-row-link tone-${row.actionTone}`}
+                                      onClick={() => handleJumpToCheck({ targetTab: row.targetTab, targetAnchor: row.targetAnchor })}
+                                    >
+                                      {row.actionText} →
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {snapshot?.review?.perspective_notes && Object.keys(snapshot.review.perspective_notes).length > 0 && (
+                      <div className="audit-section">
+                        <h3>Nhận xét sư phạm theo 4 góc nhìn</h3>
+                        <div className="perspective-grid">
+                          {Object.entries(snapshot.review.perspective_notes).map(([roleKey, note]) => (
+                            <article key={roleKey} className="audit-card">
+                              <strong>{perspectiveLabels[roleKey] || roleKey}</strong>
+                              <p><MathText text={note} /></p>
+                            </article>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <details className="tech-details">
+                      <summary>Thông số kỹ thuật (mã kiểm định, điểm Critic, tokens — dành cho kiểm thử)</summary>
+                      <div className="tech-details-body">
+                        <div className="audit-grid">
+                          <div className="audit-kpi">
+                            <small>Điểm Critic</small>
+                            <strong>{snapshot?.review ? `${Math.round(snapshot.review.quality_score)}/100` : "—"}</strong>
                           </div>
-                          <p><MathText text={issue.evidence} /></p>
-                          {issue.suggestion && <p className="issue-suggest">Gợi ý: <MathText text={issue.suggestion} /></p>}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </>
+                          <div className="audit-kpi">
+                            <small>Lỗi chặn</small>
+                            <strong>{snapshot?.review ? snapshot.review.blocking_count : auditIssues.filter((i) => i.severity === "critical").length}</strong>
+                          </div>
+                          <div className="audit-kpi">
+                            <small>Phiên bản / Tokens</small>
+                            <strong>
+                              v{plan.version}
+                              {runLog?.token_usage?.total_tokens ? ` · ${runLog.token_usage.total_tokens} tok` : ""}
+                            </strong>
+                          </div>
+                          <div className="audit-kpi">
+                            <small>Model / Thời gian</small>
+                            <strong>
+                              {runLog?.model || "—"}
+                              {runLog?.latency_ms ? ` · ${(runLog.latency_ms / 1000).toFixed(1)}s` : ""}
+                            </strong>
+                          </div>
+                        </div>
+
+                        {auditIssues.length > 0 && (
+                          <ul className="issue-list">
+                            {auditIssues.map((issue, idx) => (
+                              <li key={`${issue.code}-${idx}`} className="issue-row">
+                                <div className="math-head">
+                                  <span className={`severity-pill severity-${issue.severity}`}>
+                                    {severityLabels[issue.severity] || issue.severity}
+                                  </span>
+                                  <strong>{issue.code}</strong>
+                                  {issue.activity_id && <small>activity_id: {issue.activity_id}</small>}
+                                  {issue.field_path && <small>field: {issue.field_path}</small>}
+                                </div>
+                                <p><MathText text={issue.evidence} /></p>
+                                {issue.suggestion && <p className="issue-suggest">Gợi ý: <MathText text={issue.suggestion} /></p>}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </details>
+                  </>
+                );
+              })()
             )}
           </div>
         )}
       </div>
+      {plan && exportPreviewEdition && (
+        <ExportPreviewModal
+          plan={plan}
+          initialEdition={exportPreviewEdition}
+          onClose={() => setExportPreviewEdition(null)}
+        />
+      )}
     </section>
   );
 }

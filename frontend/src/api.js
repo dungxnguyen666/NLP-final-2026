@@ -17,10 +17,11 @@ export async function api(path, method = "GET", body) {
   return response.json();
 }
 
-export function exportUrl(planId, fmt = "docx", includeAnswers = true) {
+export function exportUrl(planId, fmt = "docx", includeAnswers = true, inline = false) {
   const params = new URLSearchParams({
     fmt,
     include_answers: includeAnswers ? "true" : "false",
   });
+  if (inline) params.set("inline", "true");
   return `/api/plans/${encodeURIComponent(planId)}/export?${params.toString()}`;
 }

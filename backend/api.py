@@ -1150,6 +1150,7 @@ def download_export(
     request: Request,
     fmt: Literal["docx", "md", "pdf"] = Query(default="docx"),
     include_answers: bool = Query(default=False),
+    inline: bool = Query(default=False),
 ):
     """Export a validated LessonPlan as DOCX, PDF (Teacher/Student), or Markdown."""
     plan = get_plan(request.cookies.get("soan_toan_session", ""), plan_id)
@@ -1161,7 +1162,8 @@ def download_export(
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
     filename = build_export_filename(plan, fmt, include_answers=include_answers)
-    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    disposition = "inline" if inline else "attachment"
+    headers = {"Content-Disposition": f'{disposition}; filename="{filename}"'}
     if fmt == "md":
         assert isinstance(rendered, str)
         return PlainTextResponse(
