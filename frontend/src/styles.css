@@ -120,7 +120,36 @@ textarea { resize: vertical; min-height: 58px; }
 .distribution-bar span:nth-child(3), .three-fields > div:nth-child(3) i { background: #c5a263; }
 .three-fields label { display: flex; align-items: center; gap: 5px; font-size: 11px; }
 .three-fields i { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; }
-#equipment { margin-bottom: 14px; }
+#equipment { margin-bottom: 0; }
+.lesson-select { margin-bottom: 2px; }
+label small.invalid { color: #9b3e2c; font-weight: 700; }
+.duration-row { display: flex; align-items: stretch; gap: 8px; }
+.duration-presets { display: flex; gap: 6px; flex: 0 0 auto; }
+.duration-row .with-unit { flex: 1 1 auto; }
+.preset-pill {
+  min-width: 52px; padding: 0 12px; border: 1px solid #d5e0d2; border-radius: 8px;
+  background: #fafbf8; color: #2c4a38; font-size: 13px; font-weight: 720; cursor: pointer;
+}
+.preset-pill:hover { background: #eff5eb; }
+.preset-pill.active { background: #e5f2e3; border-color: var(--green); color: #1c5332; }
+.preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 4px; }
+.preset-card {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  padding: 9px 6px; border: 1px solid #d7e2d5; border-radius: 9px; background: #fafbf8;
+  color: #2c4a38; cursor: pointer; text-align: center;
+}
+.preset-card strong { font-size: 12px; font-weight: 740; line-height: 1.25; }
+.preset-card span { font-size: 11px; color: #5b6d60; font-weight: 600; }
+.preset-card:hover { background: #eff5eb; }
+.preset-card.active { background: #e7f3e6; border-color: var(--green); color: #1b5130; }
+.preset-card.active span { color: #2d6a48; }
+.diagnostic-box.advanced-box { margin: 14px 0 10px; }
+.advanced-box > summary small {
+  max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right;
+}
+.advanced-box .objectives-picker { margin: 10px 0 0; }
+.advanced-box .two-fields { margin: 2px 0 0; }
+.advanced-box .distribution { margin: 2px 0 0; }
 .primary { min-height: 40px; padding: 8px 14px; background: var(--green); border: 1px solid transparent; border-radius: 9px; color: white; font-size: 13px; font-weight: 720; }
 .primary:hover:not(:disabled) { background: var(--green-dark); }
 .generate { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; margin-top: 16px; position: relative; }
@@ -530,6 +559,7 @@ textarea { resize: vertical; min-height: 58px; }
   .topbar { min-height: 56px; }
   .breadcrumb { font-size: 12px; gap: 6px; }
   .two-fields, .three-fields { grid-template-columns: minmax(0, 1fr); }
+  .preset-grid { grid-template-columns: minmax(0, 1fr); }
   .gate-pills { grid-template-columns: minmax(0, 1fr); }
   .question-form { flex-direction: column; }
   .export-preview-modal { width: 100%; height: 92vh; max-height: 92vh; }
