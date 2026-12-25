@@ -33,6 +33,9 @@
 - Bậc Bloom của từng mục tiêu lấy từ bảng gán tay thay vì đoán theo từ khóa. Câu chẩn đoán đầu giờ không hợp lệ sẽ bị thay.
 - Trích dẫn trong Hỏi đáp phải có thật trong SGK, nếu không hệ thống hiện đoạn SGK gốc.
 - Công thức trong DOCX/PDF hiển thị đúng hơn (hệ phương trình, tổ hợp, lũy thừa viết thiếu `$`).
+- File PDF và DOCX bản giáo viên trình bày theo mẫu kế hoạch bài dạy của giáo viên: Times New Roman 13, quốc hiệu, chương/bài, mục I–IV. Mỗi hoạt động có đủ a) Mục tiêu, b) Nội dung, c) Sản phẩm, d) Tổ chức thực hiện (Chuyển giao, Thực hiện, Báo cáo, Kết luận). Phần riêng của nhóm nằm ở mục V–VIII: đáp án, thang Bloom, Live Pivot, nguồn SGK và tình trạng kiểm chứng.
+- PDF và DOCX dùng chung một bộ khối nội dung trong `backend/exporter.py`, nên sửa bố cục một chỗ là đổi cả hai. Máy không có Times New Roman tự dùng phông có sẵn trong Matplotlib.
+- PDF không còn mất hàng hoặc treo khi bảng, phiếu học tập dài hơn một trang.
 
 ### Giao diện
 

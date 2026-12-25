@@ -11,16 +11,19 @@ Design rules:
 
 from __future__ import annotations
 
-import base64
 import html
 import io
 import logging
 import os
 import re
 import unicodedata
+from collections import Counter
+from collections.abc import Collection
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Mapping, Sequence
 
 import matplotlib
 import pymupdf
@@ -30,26 +33,18 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Inches, Pt, RGBColor
+from matplotlib import font_manager
 
 from .bloom import (
     BLOOM_MOET_NOTE,
     build_bloom_matrix,
     build_bloom_rubric,
     format_bloom_badge,
+    format_moet_level,
     resolve_tier_bloom,
 )
 from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
 from .math_verifier import verify_plan_math
-from .omml import (
-    latex_to_omml_element,
-    prepare_latex_for_typeset,
-    replace_paren_sqrt_to_latex,
-)
-from .pdf_renderer import (
-    find_katex_dist_dir,
-    is_chromium_katex_available,
-    render_html_to_pdf_chromium,
-)
 from .plotter import render_plot
 from .quality_gate import math_coverage_note
 from .schemas import (
@@ -117,6 +112,7 @@ _PLOT_TYPE_LABELS: dict[str, str] = {
 
 _CHUNK_ID_PARSE_RE = re.compile(r"^T(?P<vol>[12])_(?P<lesson>B\d{2}|C\d{2})_(?P<kind>[A-Z]+\d{2})$")
 _TERSE_SOURCE_RE = re.compile(r"^(?:T[12]_)?(?:B\d{2}|C\d{2}(?:_REV)?)$", re.IGNORECASE)
+_VIETNAMESE_LETTER_RE = re.compile(r"[À-ỹ]")
 _WARNING_CODE_PREFIX_RE = re.compile(r"^([A-Z][A-Z0-9_]+)\s*:\s*")
 
 _EXPORT_WARNING_MESSAGES: dict[str, str] = {
@@ -229,6 +225,7 @@ def _summarize_export_warnings(warnings: Sequence[str] | None, review_status: st
     """Group and translate raw technical warning codes into concise teacher-facing Vietnamese."""
     raw_list = list(warnings or [])
     unsupported_count = 0
+    english_count = 0
     seen_codes: set[str] = set()
     summarized: list[str] = []
 
@@ -259,7 +256,15 @@ def _summarize_export_warnings(warnings: Sequence[str] | None, review_status: st
         if code in seen_codes:
             continue
         seen_codes.add(code)
+        if code not in _EXPORT_WARNING_MESSAGES and not _VIETNAMESE_LETTER_RE.search(detail):
+            english_count += 1  # reviewer notes that the model wrote in English
+            continue
         summarized.append(_EXPORT_WARNING_MESSAGES.get(code, detail or text))
+
+    if english_count > 0:
+        summarized.append(
+            f"Bước phản biện tự động còn {english_count} góp ý chưa xử lý; xem chi tiết ở phần cảnh báo trên trang web."
+        )
 
     if unsupported_count > 0:
         summarized.append(
@@ -278,7 +283,7 @@ def _is_meta_placeholder_answer(answer: str | None) -> bool:
         return False
     return any(
         marker in lowered
-        for marker in ("trường answer", "trong từng tier", "field answer", "see tier")
+        for marker in ("trường answer", "trong từng tier", "tier.answer", "field answer", "see tier")
     )
 
 
@@ -685,6 +690,17 @@ _LATEX_SYMBOL_MAP: tuple[tuple[str, str], ...] = (
     (r"\equiv", "≡"),
     (r"\alpha", "α"),
     (r"\beta", "β"),
+    (r"\gamma", "γ"),
+    (r"\delta", "δ"),
+    (r"\varepsilon", "ε"),
+    (r"\epsilon", "ε"),
+    (r"\lambda", "λ"),
+    (r"\mu", "μ"),
+    (r"\sigma", "σ"),
+    (r"\varphi", "φ"),
+    (r"\max", "max"),
+    (r"\min", "min"),
+    (r"\prod", "∏"),
     (r"\degree", "°"),
     (r"\circ", "∘"),
     (r"\div", "÷"),
@@ -693,9 +709,18 @@ _LATEX_SYMBOL_MAP: tuple[tuple[str, str], ...] = (
     (r"\to", "→"),
 )
 _LATEX_NOISE_RE = re.compile(r"\\(?:left|right|[Bb]igg?[lr]?)(?![A-Za-z])")
-_LATEX_SPACING_RE = re.compile(r"\\(?:quad|qquad|,|;|!)")
+_LATEX_SPACING_RE = re.compile(r"\\(?:quad|qquad|,|;|!|:| )")
+# A numerator or denominator that needs brackets once the fraction is written on one line.
+_COMPOUND_RE = re.compile(r"[+\-*/ ±·×]|\\(?:pm|mp|cdot|times|cup|cap|setminus)")
+_DEGREE_RE = re.compile(r"\^(?:\{\s*\\circ\s*\}|\\circ)")
+_TILDE_RE = re.compile(r"\\(?:tilde\s*|~)(?:\{([^{}])\}|([A-Za-z]))")
+_CHOOSE_RE = re.compile(r"\{\s*(\w+)\s*\\choose\s*(\w+)\s*\}")
+# Some models write the two characters "\n" instead of a line break; \neq, \neg and \nmid stay untouched.
+_LITERAL_NEWLINE_RE = re.compile(r"\\n(?=[A-ZĐÀ-Ỹ0-9(\-+•])")
 _BRACED_CMD_RE = re.compile(r"\\(?:text|mathrm|textbf|operatorname)\{([^{}]*)\}")
-_OVERLINE_RE = re.compile(r"\\(?:overline|bar)\{([^{}]*)\}")
+_OVERLINE_RE = re.compile(r"\\(?:overline|bar)(?:\{([^{}]*)\}|\s*([A-Za-z]))")
+_BARE_MATHBB_RE = re.compile(r"\\mathbb\s*([A-Z])")
+_RELATION_RE = re.compile(r"\s*([⇒⇔→∈∉⊂⊆⊃⊇∪∩≤≥≠≈≡])\s*")
 _CASES_RE = re.compile(r"\\begin\{(cases|aligned|array)\}(?:\{[^{}]*\})?([\s\S]*?)\\end\{\1\}")
 _BINOM_RE = re.compile(r"\\[dt]?binom\{([^{}]*)\}\{([^{}]*)\}")
 
@@ -743,9 +768,9 @@ def _replace_frac_and_sqrt(expr: str) -> str:
                         den, j3 = den_g
                         num_s = _replace_frac_and_sqrt(num).strip()
                         den_s = _replace_frac_and_sqrt(den).strip()
-                        if any(ch in num_s for ch in "+-*/ "):
+                        if _COMPOUND_RE.search(num_s):
                             num_s = f"({num_s})"
-                        if any(ch in den_s for ch in "+-*/ ()"):
+                        if _COMPOUND_RE.search(den_s) or "(" in den_s:
                             den_s = f"({den_s})"
                         out.append(f"{num_s}/{den_s}")
                         i = j3
@@ -758,6 +783,11 @@ def _replace_frac_and_sqrt(expr: str) -> str:
                         i = j2 + 1
                         matched_frac = True
                         break
+                elif j + 1 < n and expr[j].isdigit() and (den_g := _read_braced_group(expr, j + 1)) is not None:
+                    out.append(f"{expr[j]}/{den_g[0]}")
+                    i = den_g[1]
+                    matched_frac = True
+                    break
                 elif j + 1 < n and expr[j].isdigit() and expr[j + 1].isdigit():
                     out.append(f"{expr[j]}/{expr[j + 1]}")
                     i = j + 2
@@ -769,49 +799,51 @@ def _replace_frac_and_sqrt(expr: str) -> str:
             j = i + len(r"\sqrt")
             while j < n and expr[j].isspace():
                 j += 1
-            root_deg = ""
-            if j < n and expr[j] == "[":
-                end_b = expr.find("]", j + 1)
-                if end_b != -1:
-                    root_deg = expr[j + 1 : end_b].strip()
-                    j = end_b + 1
-                    while j < n and expr[j].isspace():
-                        j += 1
             grp = _read_braced_group(expr, j)
             if grp is not None:
                 inner, j2 = grp
                 inner_s = _replace_frac_and_sqrt(inner).strip()
-                prefix = "∛" if root_deg == "3" else (f"({root_deg})√" if root_deg else "√")
-                out.append(f"{prefix}{inner_s}" if len(inner_s) == 1 else f"{prefix}({inner_s})")
+                out.append(f"√{inner_s}" if len(inner_s) == 1 else f"√({inner_s})")
                 i = j2
+                continue
+            if j < n and expr[j].isalnum():
+                out.append(f"√{expr[j]}")
+                i = j + 1
                 continue
         out.append(expr[i])
         i += 1
     return "".join(out)
 
 
+def _overline(text: str) -> str:
+    """Draw P̄ with a macron and longer expressions with a line over every character."""
+    if len(text) <= 1:
+        return f"{text}\u0304" if text else ""
+    return re.sub(r"(?<![\^_])([^\^_{}\\])", "\\1\u0305", text)
+
+
 def _normalize_latex_expr(expr: str) -> str:
     cleaned = expr.strip()
-    cleaned = replace_paren_sqrt_to_latex(cleaned)
-    # Restore LaTeX commands whose leading backslash was dropped by an LLM (e.g. "$sqrt{x}$", "$frac{1}{2}$").
-    cleaned = re.sub(
-        r"(?<!\\)\b(sqrt(?=\s*[\[{])|(?:d|t)?frac(?=\s*\{)|(?:overline|bar|mathbb|binom)(?=\s*\{))",
-        r"\\\1",
-        cleaned,
-    )
     cleaned = re.sub(r"(?<!\\)\bDelta\b", "Δ", cleaned)
     cleaned = re.sub(r"(?<!\\)\bOmega\b", "Ω", cleaned)
     cleaned = cleaned.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
+    cleaned = _DEGREE_RE.sub("°", cleaned)
+    cleaned = re.sub(r"\s*\\setminus\s*(?=[A-Za-z])", r" \\setminus ", cleaned)
+    cleaned = _BARE_MATHBB_RE.sub(r"\\mathbb{\1}", cleaned)
+    cleaned = _TILDE_RE.sub(lambda m: f"{m.group(1) or m.group(2)}\u0303", cleaned)
+    cleaned = _CHOOSE_RE.sub(r"C_{\1}^{\2}", cleaned)
     cleaned = _CASES_RE.sub(_flatten_cases, cleaned)
     cleaned = _BINOM_RE.sub(r"C_{\1}^{\2}", cleaned)
     cleaned = _replace_frac_and_sqrt(cleaned)
     cleaned = _BRACED_CMD_RE.sub(r"\1", cleaned)
-    cleaned = _OVERLINE_RE.sub(lambda m: m.group(1) + "\u0304", cleaned)
     cleaned = _LATEX_NOISE_RE.sub("", cleaned)
     cleaned = _LATEX_SPACING_RE.sub(" ", cleaned)
     for src, target in _LATEX_SYMBOL_MAP:
         cleaned = re.sub(re.escape(src) + r"(?![A-Za-z])", lambda _m, t=target: t, cleaned)
-    cleaned = cleaned.replace(r"\%", "%").replace(r"\{", "{").replace(r"\}", "}")
+    cleaned = _RELATION_RE.sub(r" \1 ", cleaned)
+    cleaned = re.sub(r"(?<=\S)([±·×]) +(?=\S)", r"\1", cleaned)  # "a\\pm d" is a±d, not "a± d"
+    cleaned = _OVERLINE_RE.sub(lambda m: _overline((m.group(1) or m.group(2) or "").strip()), cleaned)
+    cleaned = cleaned.replace(r"\%", "%").replace(r"\+", "+").replace(r"\{", "{").replace(r"\}", "}")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
@@ -853,11 +885,18 @@ def _parse_scripts_to_segments(expr: str) -> list[tuple[str, str]]:
     return segs
 
 
+def _repair_control_characters(text: str) -> str:
+    """Restore commands such as \\frac whose backslash was read as a JSON escape, and drop what Word rejects."""
+    text = text.replace("\f", r"\f").replace("\b", r"\b")
+    text = re.sub(r"\t(?=imes|ext|ilde|frac|o\b)", r"\\t", text)
+    return re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", " ", text)
+
+
 def _tokenize_rich_math(text: str | None) -> list[tuple[str, str]]:
     """Convert delimited LaTeX and bare C_n^k/A_n^k/P_n into (kind, content) segments."""
     if not text:
         return []
-    raw = str(text)
+    raw = _LITERAL_NEWLINE_RE.sub("\n", _repair_control_characters(str(text)))
     segs: list[tuple[str, str]] = []
 
     def push(kind: str, val: str) -> None:
@@ -877,13 +916,7 @@ def _tokenize_rich_math(text: str | None) -> list[tuple[str, str]]:
         push("text", chunk[p:])
 
     def emit_plain(chunk: str) -> None:
-        if "sqrt" in chunk or "frac" in chunk:
-            chunk = replace_paren_sqrt_to_latex(chunk)
-            chunk = re.sub(
-                r"(?<!\\)\b(sqrt(?=\s*[\[{])|(?:d|t)?frac(?=\s*\{))",
-                r"\\\1",
-                chunk,
-            )
+        chunk = chunk.replace("<=>", "⇔").replace("=>", "⇒").replace(r"\%", "%")
         if _BARE_COMMAND_RE.search(chunk):
             stripped = chunk.strip()
             start = chunk.index(stripped)
@@ -915,261 +948,25 @@ def _tokenize_rich_math(text: str | None) -> list[tuple[str, str]]:
     return segs
 
 
-_BARE_COMPOUND_START_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?P<cmd>\\?sqrt(?:\s*\[[^\[\]]+\])?|\\?(?:d|t)?frac)\s*(?P<opener>[\(\{])"
-)
-
-
-def _read_paren_group(src: str, pos: int) -> tuple[str, int] | None:
-    if pos >= len(src) or src[pos] != "(":
-        return None
-    depth = 0
-    start = pos + 1
-    for i in range(pos, len(src)):
-        if src[i] == "(":
-            depth += 1
-        elif src[i] == ")":
-            depth -= 1
-            if depth == 0:
-                return src[start:i], i + 1
-    return None
-
-
-def _split_plain_with_bare_compound_math(chunk: str) -> list[tuple[str, str]]:
-    """Promote bare sqrt(...), sqrt{...}, and frac{...}{...} outside $...$ into inline_math."""
-    if not chunk or ("sqrt" not in chunk and "frac" not in chunk):
-        return [("text", chunk)] if chunk else []
-    parts: list[tuple[str, str]] = []
-    pos = 0
-    n = len(chunk)
-    while pos < n:
-        match = _BARE_COMPOUND_START_RE.search(chunk, pos)
-        if not match:
-            parts.append(("text", chunk[pos:]))
-            break
-        raw_cmd = match.group("cmd")
-        opener = match.group("opener")
-        opener_idx = match.end() - 1
-        norm_cmd = raw_cmd if raw_cmd.startswith("\\") else f"\\{raw_cmd}"
-
-        if "sqrt" in norm_cmd:
-            grp = (
-                _read_paren_group(chunk, opener_idx)
-                if opener == "("
-                else _read_braced_group(chunk, opener_idx)
-            )
-            if grp is None:
-                parts.append(("text", chunk[pos : match.end()]))
-                pos = match.end()
-                continue
-            inner, end_idx = grp
-            if match.start() > pos:
-                parts.append(("text", chunk[pos : match.start()]))
-            parts.append(("inline_math", f"{norm_cmd}{{{replace_paren_sqrt_to_latex(inner)}}}"))
-            pos = end_idx
-            continue
-
-        # frac / dfrac / tfrac requires two braced groups
-        if opener != "{":
-            parts.append(("text", chunk[pos : match.end()]))
-            pos = match.end()
-            continue
-        num_g = _read_braced_group(chunk, opener_idx)
-        if num_g is None:
-            parts.append(("text", chunk[pos : match.end()]))
-            pos = match.end()
-            continue
-        num, j2 = num_g
-        while j2 < n and chunk[j2].isspace():
-            j2 += 1
-        den_g = _read_braced_group(chunk, j2)
-        if den_g is None:
-            parts.append(("text", chunk[pos : match.end()]))
-            pos = match.end()
-            continue
-        den, end_idx = den_g
-        if match.start() > pos:
-            parts.append(("text", chunk[pos : match.start()]))
-        parts.append(
-            (
-                "inline_math",
-                f"{norm_cmd}{{{replace_paren_sqrt_to_latex(num)}}}{{{replace_paren_sqrt_to_latex(den)}}}",
-            )
-        )
-        pos = end_idx
-    return parts
-
-
-def _split_text_and_math(line: str) -> list[tuple[str, str]]:
-    """Split a single line into ('text', chunk), ('inline_math', tex), ('display_math', tex)."""
-    if not line:
-        return []
-    parts: list[tuple[str, str]] = []
-    last = 0
-    for m in _RICH_MATH_DELIM_RE.finditer(line):
-        if m.start() > last:
-            parts.extend(_split_plain_with_bare_compound_math(line[last : m.start()]))
-        token = m.group(0)
-        if (token.startswith("$$") and token.endswith("$$")) or (
-            token.startswith(r"\[") and token.endswith(r"\]")
-        ):
-            parts.append(("display_math", token[2:-2]))
-        elif token.startswith(r"\(") and token.endswith(r"\)"):
-            parts.append(("inline_math", token[2:-2]))
-        else:
-            parts.append(("inline_math", token[1:-1]))
-        last = m.end()
-    if last < len(line):
-        parts.extend(_split_plain_with_bare_compound_math(line[last:]))
-    return parts
-
-
-def _add_rich_text_fallback_runs(
-    paragraph,
-    text: str | None,
-    *,
-    bold: bool = False,
-    italic: bool = False,
-) -> None:
-    """Append python-docx runs with Unicode math symbols and superscript/subscript."""
+def _add_rich_runs(paragraph, text: str | None, *, bold: bool = False, italic: bool = False) -> None:
+    """Append python-docx runs with superscript/subscript, Unicode math symbols, and line breaks."""
     if not text:
         return
     for kind, content in _tokenize_rich_math(text):
-        run = paragraph.add_run(content)
-        if bold:
-            run.bold = True
-        if italic:
-            run.italic = True
-        if kind == "sup":
-            run.font.superscript = True
-        elif kind == "sub":
-            run.font.subscript = True
-
-
-def _add_rich_runs(paragraph, text: str | None, *, bold: bool = False, italic: bool = False) -> None:
-    """Append python-docx runs, compiling delimited LaTeX to native Word OMML (<m:oMath>)."""
-    if not text:
-        return
-    raw_lines = str(text).split("\n")
-    for line_idx, raw_line in enumerate(raw_lines):
-        if line_idx > 0:
-            paragraph.add_run().add_break()
-        parts = _split_text_and_math(raw_line)
-        non_empty_parts = [(k, v) for k, v in parts if v.strip()]
-        is_standalone_display = (
-            len(non_empty_parts) == 1 and non_empty_parts[0][0] == "display_math"
-        )
-        for kind, content in parts:
-            if kind == "text":
-                _add_rich_text_fallback_runs(paragraph, content, bold=bold, italic=italic)
+        for line_idx, line in enumerate(content.split("\n")):
+            if line_idx > 0:
+                paragraph.add_run().add_break()
+            if not line:
                 continue
-            omml_el = latex_to_omml_element(
-                content,
-                display=is_standalone_display,
-                bold=bold,
-                italic=italic,
-            )
-            if omml_el is not None:
-                paragraph._p.append(omml_el)
-            else:
-                _add_rich_text_fallback_runs(paragraph, f"${content}$", bold=bold, italic=italic)
-
-
-# ---------------------------------------------------------------------------
-# DOCX Styling Helpers & Exporter (P0 — Teacher Edition & Student Worksheet)
-# ---------------------------------------------------------------------------
-
-
-def _set_cell_shading(cell, fill_hex: str) -> None:
-    tc_pr = cell._tc.get_or_add_tcPr()
-    shd = OxmlElement("w:shd")
-    shd.set(qn("w:val"), "clear")
-    shd.set(qn("w:color"), "auto")
-    shd.set(qn("w:fill"), fill_hex)
-    tc_pr.append(shd)
-
-
-def _set_table_borders(table, color_hex: str = "B8C4D4") -> None:
-    tbl_pr = table._tbl.tblPr
-    borders = OxmlElement("w:tblBorders")
-    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
-        element = OxmlElement(f"w:{edge}")
-        element.set(qn("w:val"), "single")
-        element.set(qn("w:sz"), "4")
-        element.set(qn("w:space"), "0")
-        element.set(qn("w:color"), color_hex)
-        borders.append(element)
-    tbl_pr.append(borders)
-
-
-def _configure_document_styles(doc: Document) -> None:
-    for section in doc.sections:
-        section.top_margin = Cm(2.0)
-        section.bottom_margin = Cm(2.0)
-        section.left_margin = Cm(2.2)
-        section.right_margin = Cm(2.0)
-
-    normal = doc.styles["Normal"]
-    normal.font.name = "Times New Roman"
-    normal.font.size = Pt(12)
-    rpr = normal.element.get_or_add_rPr()
-    rfonts = rpr.find(qn("w:rFonts"))
-    if rfonts is None:
-        rfonts = OxmlElement("w:rFonts")
-        rpr.append(rfonts)
-    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
-        rfonts.set(qn(attr), "Times New Roman")
-
-    for style_name, size_pt, color_rgb in (
-        ("Heading 1", 16, RGBColor(0x1B, 0x36, 0x5D)),
-        ("Heading 2", 13.5, RGBColor(0x1F, 0x4E, 0x79)),
-        ("Heading 3", 12, RGBColor(0x2E, 0x5B, 0x88)),
-    ):
-        if style_name in doc.styles:
-            style = doc.styles[style_name]
-            style.font.name = "Times New Roman"
-            style.font.size = Pt(size_pt)
-            style.font.bold = True
-            style.font.color.rgb = color_rgb
-
-
-def _add_banner_box(doc: Document, title: str, lines: Sequence[str], *, fill_hex: str) -> None:
-    table = doc.add_table(rows=1, cols=1)
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    _set_table_borders(table, color_hex="D99B26" if fill_hex == "FFF4E5" else "7EA6D8")
-    cell = table.cell(0, 0)
-    _set_cell_shading(cell, fill_hex)
-    p = cell.paragraphs[0]
-    run = p.add_run(title)
-    run.bold = True
-    for line in lines:
-        lp = cell.add_paragraph()
-        _add_rich_runs(lp, f"• {line}")
-        lp.paragraph_format.space_before = Pt(2)
-        lp.paragraph_format.space_after = Pt(2)
-
-
-def _add_plot_images(
-    doc: Document,
-    plot_images: Sequence[Path | str | bytes | tuple[str, Path | str | bytes]] | None,
-) -> None:
-    if not plot_images:
-        return
-    doc.add_heading("Hình vẽ / Đồ thị minh họa", level=2)
-    for idx, item in enumerate(plot_images, start=1):
-        caption = f"Hình {idx}"
-        source: Path | str | bytes
-        if isinstance(item, tuple):
-            caption, source = item
-        else:
-            source = item
-        stream = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else str(source)
-        p_img = doc.add_paragraph()
-        p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        p_img.add_run().add_picture(stream, width=Inches(5.0))
-        p_cap = doc.add_paragraph()
-        p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _add_rich_runs(p_cap, caption, italic=True)
+            run = paragraph.add_run(line)
+            if bold:
+                run.bold = True
+            if italic:
+                run.italic = True
+            if kind == "sup":
+                run.font.superscript = True
+            elif kind == "sub":
+                run.font.subscript = True
 
 
 def _plot_dedup_key(spec: MathVerificationSpec) -> str:
@@ -1212,189 +1009,678 @@ def render_plan_plot_images(plan: LessonPlan) -> list[tuple[str, bytes]]:
     return rendered
 
 
-def _add_tier_worksheet_page(
-    doc: Document,
-    plan: LessonPlan,
-    tier: TierName,
-    items: Sequence[tuple[Activity, TierTask]],
-    *,
-    add_page_break_before: bool,
-    for_student: bool,
-    source_display: str | None = None,
-) -> None:
-    if add_page_break_before:
-        doc.add_page_break()
+# ---------------------------------------------------------------------------
+# Printed layout shared by DOCX and PDF (follows a teacher's KHBD sample, Công văn 5512)
+#
+# The lesson plan is first turned into plain blocks, then each format draws the same blocks.
+# Sections I–IV match the sample; answers, Bloom tables, live pivot and sources follow as extra sections.
+# ---------------------------------------------------------------------------
 
-    code, label = TIER_LABELS[tier]
-    header = doc.add_heading(f"PHIẾU HỌC TẬP — MỨC {code} ({label.upper()})", level=1)
-    header.alignment = WD_ALIGN_PARAGRAPH.CENTER
+_CHAPTER_TITLES: dict[str, str] = {
+    "I": "Mệnh đề và tập hợp",
+    "II": "Bất phương trình và hệ bất phương trình bậc nhất hai ẩn",
+    "V": "Các số đặc trưng của mẫu số liệu không ghép nhóm",
+    "VI": "Hàm số, đồ thị và ứng dụng",
+    "VIII": "Đại số tổ hợp",
+    "IX": "Tính xác suất theo định nghĩa cổ điển",
+}
+_BLOOM_STEPS: dict[str, str] = {"remember": "Bậc 1", "understand": "Bậc 2", "apply": "Bậc 3"}
+_PHASE_TITLES: tuple[tuple[str, str], ...] = (
+    ("khởi động", "Mở đầu (Khởi động)"),
+    ("hình thành kiến thức", "Hình thành kiến thức mới"),
+    ("luyện tập", "Luyện tập"),
+    ("vận dụng", "Vận dụng"),
+)
+_ROMAN = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
+_DOTS = "." * 112
 
-    clean_title = _clean_display_title(plan.title)
-    sub = doc.add_paragraph(f"Bài học: {clean_title} · {source_display or _resolve_source_display(plan)}")
-    sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+_STEP_NAMES = ("Chuyển giao", "Thực hiện", "Báo cáo, thảo luận", "Kết luận, nhận định")
+_STEP_DEFAULTS = (
+    "GV giao nhiệm vụ và nêu rõ thời gian thực hiện.",
+    "HS thực hiện nhiệm vụ; GV quan sát, hỗ trợ khi cần.",
+    "GV mời đại diện HS trình bày; các HS khác nhận xét, bổ sung.",
+    "GV nhận xét, đối chiếu với sản phẩm ở mục c) và chốt kiến thức.",
+)
+_TEACHER_STEP_RE = re.compile(
+    r"(?P<s1>đi quanh|quan sát|theo dõi|giám sát|di chuyển|đến nhóm|đi tới|hỗ trợ trực tiếp|hỗ trợ nhóm|gợi mở)"
+    r"|(?P<s2>\bgọi\b|\bmời\b|đại diện|báo cáo|trình bày|thu thập|thu phiếu|kiểm tra nhanh)"
+    r"|(?P<s3>\bchốt\b|kết luận|nhận xét|phản hồi|tổng kết|khái quát|chuẩn hóa|nhấn mạnh|giải thích|chữa bài)",
+    re.IGNORECASE,
+)
+_STUDENT_STEP_RE = re.compile(
+    r"(?P<s2>đại diện|báo cáo|trình bày|đối chiếu|nhận xét|chia sẻ|nộp (?:bài|phiếu|cho))"
+    r"|(?P<s3>\bchốt\b|rút ra kết luận|ghi nhận kết luận)",
+    re.IGNORECASE,
+)
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?;])\s+(?=[A-ZĐÀ-Ỹ])")
+_TEACHER_SUBJECT_RE = re.compile(r"(?:giáo viên|gv|học sinh|hs|cả lớp|toàn lớp|mỗi|các|sau|trước|trong|khi|đầu tiên|nếu)\b", re.IGNORECASE)
+_STUDENT_SUBJECT_RE = re.compile(
+    r"(?:học sinh|hs|cả lớp|toàn lớp|mỗi|các|từng|nhóm|đại diện|cá nhân|trong|sau|trước|khi|một|hai)\b", re.IGNORECASE
+)
 
-    if for_student:
-        info = doc.add_paragraph(
-            "Họ và tên học sinh: ....................................................   Lớp: ..............."
-        )
-        info.paragraph_format.space_after = Pt(8)
-
-    if plan.shared_core_task:
-        core_p = doc.add_paragraph()
-        core_run = core_p.add_run("Nhiệm vụ trọng tâm chung: ")
-        core_run.bold = True
-        _add_rich_runs(core_p, plan.shared_core_task)
-
-    for idx, (activity, task) in enumerate(items, start=1):
-        h3 = doc.add_heading("", level=3)
-        _add_rich_runs(h3, f"Nhiệm vụ {idx}: {activity.title}")
-
-        p_bloom = doc.add_paragraph()
-        p_bloom.add_run("Mức độ nhận thức (Thang đo Bloom): ").bold = True
-        p_bloom.add_run(format_bloom_badge(resolve_tier_bloom(task))).italic = True
-
-        if activity.shared_core and activity.shared_core != plan.shared_core_task:
-            p_sc = doc.add_paragraph()
-            r_sc = p_sc.add_run("Yêu cầu chung của lớp: ")
-            r_sc.bold = True
-            _add_rich_runs(p_sc, activity.shared_core)
-
-        p_task = doc.add_paragraph()
-        r_task = p_task.add_run("Đề bài: ")
-        r_task.bold = True
-        _add_rich_runs(p_task, task.task)
-
-        if task.hints:
-            p_h = doc.add_paragraph()
-            p_h.add_run("Gợi ý thực hiện:").bold = True
-            for hint in task.hints:
-                _add_rich_runs(doc.add_paragraph(style="List Bullet"), hint)
-
-        if for_student:
-            p_work = doc.add_paragraph()
-            p_work.add_run("Phần trình bày bài làm của học sinh:").bold = True
-            for _ in range(4):
-                doc.add_paragraph("....................................................................................................................................")
-        elif task.expected_product:
-            p_prod = doc.add_paragraph()
-            p_prod.add_run("Sản phẩm dự kiến: ").bold = True
-            _add_rich_runs(p_prod, task.expected_product)
+Run = tuple[str, str]  # (text, style) where style mixes "b" bold, "i" italic, "u" underline
 
 
-def _add_exit_ticket_docx_page(
-    doc: Document,
-    plan: LessonPlan,
-    *,
-    for_student: bool,
-    source_display: str | None = None,
-) -> None:
-    if not plan.exit_ticket:
-        return
-    doc.add_page_break()
-    header = doc.add_heading("PHIẾU KIỂM TRA NHANH CUỐI GIỜ (EXIT TICKET)", level=1)
-    header.alignment = WD_ALIGN_PARAGRAPH.CENTER
-
-    clean_title = _clean_display_title(plan.title)
-    sub = doc.add_paragraph(
-        f"Bài học: {clean_title} · {source_display or _resolve_source_display(plan)} · Thời gian: 3–5 phút"
-    )
-    sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
-
-    if for_student:
-        info = doc.add_paragraph(
-            "Họ và tên học sinh: ....................................................   Lớp: ..............."
-        )
-        info.paragraph_format.space_after = Pt(8)
-
-    for idx, item in enumerate(plan.exit_ticket, start=1):
-        p_q = doc.add_paragraph()
-        p_q.paragraph_format.space_before = Pt(6)
-        _add_rich_runs(
-            p_q,
-            f"{item.id or f'ET{idx}'} [{format_bloom_badge(item.bloom_level)}]: ",
-            bold=True,
-        )
-        _add_rich_runs(p_q, item.question)
-        for opt in item.options:
-            _add_rich_runs(doc.add_paragraph(style="List Bullet"), opt)
-        if for_student:
-            doc.add_paragraph("Câu trả lời / lựa chọn của em: ............................................................")
+@dataclass(frozen=True)
+class _Para:
+    runs: tuple[Run, ...]
+    indent: int = 0  # 0 = margin, 1 = "a) Mục tiêu", 2 = "- Chuyển giao"
+    heading: int = 0
+    center: bool = False
+    page_break: bool = False
+    keep_next: bool = False  # never leave this line alone at the bottom of a page
 
 
-def _add_bloom_matrix_and_rubric_docx(doc: Document, plan: LessonPlan) -> None:
-    matrix_rows = build_bloom_matrix(plan)
-    if matrix_rows:
-        doc.add_paragraph().add_run("4. Ma trận mục tiêu × Thang đo Bloom (2001):").bold = True
-        tbl = doc.add_table(rows=1, cols=5)
-        tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-        _set_table_borders(tbl)
-        headers = ("Mục tiêu", "Mức nhận thức", "Bậc Bloom", "Hoạt động / Tầng", "Tiêu chí đạt")
-        for col_idx, text in enumerate(headers):
-            cell = tbl.rows[0].cells[col_idx]
-            _set_cell_shading(cell, "D9E2F3")
-            cell.paragraphs[0].add_run(text).bold = True
-        for row in matrix_rows:
-            cells = tbl.add_row().cells
-            _add_rich_runs(cells[0].paragraphs[0], row["objective"])
-            cells[1].paragraphs[0].text = row["moet_level"]
-            cells[2].paragraphs[0].text = row["bloom_label"]
-            cells[3].paragraphs[0].text = row["activities_or_tiers"]
-            cells[4].paragraphs[0].text = row["assessment_criteria"]
-        doc.add_paragraph().add_run(BLOOM_MOET_NOTE).italic = True
+@dataclass(frozen=True)
+class _Letterhead:
+    left: tuple[_Para, ...]
+    right: tuple[_Para, ...]
 
 
-def _add_bloom_rubric_docx(doc: Document, plan: LessonPlan) -> None:
-    rubric_rows = build_bloom_rubric(plan)
-    if not rubric_rows:
-        return
-    doc.add_heading("Rubric đánh giá nhanh theo 3 mức", level=2)
-    tbl = doc.add_table(rows=1, cols=4)
-    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    _set_table_borders(tbl)
-    for col_idx, text in enumerate(("Mức độ", "Bậc Bloom", "Tiêu chí đánh giá", "Định hướng tiếp theo")):
-        cell = tbl.rows[0].cells[col_idx]
-        _set_cell_shading(cell, "D9E2F3")
-        cell.paragraphs[0].add_run(text).bold = True
-    for row in rubric_rows:
-        cells = tbl.add_row().cells
-        cells[0].paragraphs[0].add_run(row["level"]).bold = True
-        cells[1].paragraphs[0].text = row["bloom_range"]
-        cells[2].paragraphs[0].text = row["criteria"]
-        cells[3].paragraphs[0].text = row["next_step"]
+@dataclass(frozen=True)
+class _Table:
+    header: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...]
+    widths: tuple[int, ...]  # percent
 
 
-def _add_fallback_worksheet_pages(
-    doc: Document,
-    plan: LessonPlan,
-    *,
-    add_page_break_before: bool,
-    for_student: bool,
-) -> None:
-    if not plan.worksheet:
-        return
-    for idx, entry in enumerate(plan.worksheet):
-        if add_page_break_before or idx > 0:
-            doc.add_page_break()
-        if idx < len(TIER_ORDER):
-            code, label = TIER_LABELS[TIER_ORDER[idx]]
-            title = f"PHIẾU HỌC TẬP — MỨC {code} ({label.upper()})"
+@dataclass(frozen=True)
+class _Box:
+    """Bordered worksheet: a centred title cell above the questions."""
+
+    title: tuple[str, ...]
+    body: tuple[_Para, ...]
+    page_break: bool = False
+
+
+@dataclass(frozen=True)
+class _Picture:
+    caption: str
+    png: Path | str | bytes
+
+
+_Block = _Para | _Letterhead | _Table | _Box | _Picture
+
+
+def _text(text: str, style: str = "", **options: object) -> _Para:
+    return _Para(runs=((text, style),), **options)  # type: ignore[arg-type]
+
+
+def _heading(text: str, level: int = 1, *, page_break: bool = False) -> _Para:
+    return _Para(runs=((text, "b"),), heading=level, page_break=page_break, keep_next=True)
+
+
+def _labelled(label: str, text: str, *, indent: int = 1, style: str = "b") -> _Para:
+    return _Para(runs=((f"{label}: ", style), (text, "")), indent=indent)
+
+
+def _lines(text: str, *, indent: int = 0) -> list[_Para]:
+    """One paragraph per line, so that a long worksheet can continue on the next page."""
+    lines = [line.strip() for line in _LITERAL_NEWLINE_RE.sub("\n", text).split("\n") if line.strip()]
+    if any(line.count("$") % 2 or r"\[" in line for line in lines):
+        lines = [text]  # a formula spans several lines
+    return [_text(line, indent=indent) for line in lines]
+
+
+def _upper_title(title: str) -> str:
+    # Upper-casing a title that contains LaTeX would break its commands.
+    return title if re.search(r"[$\\]", title) else title.upper()
+
+
+def _lesson_heading(plan: LessonPlan) -> tuple[str | None, str]:
+    """Return the chapter line and the lesson line, e.g. ``CHƯƠNG VI. …`` and ``BÀI 16: …``."""
+    lesson_id = (plan.lesson_id or "").strip().upper()
+    entry = _cached_syllabus_lookup().get(lesson_id)
+    title = _upper_title(_clean_display_title(plan.title))
+    if entry is None:
+        return None, title
+    chapter = str(getattr(entry, "chapter", ""))
+    chapter_title = _CHAPTER_TITLES.get(chapter)
+    chapter_line = f"CHƯƠNG {chapter}. {chapter_title.upper()}" if chapter_title else f"CHƯƠNG {chapter}"
+    if lesson_id.endswith("_REV"):
+        return chapter_line, title
+    return chapter_line, f"BÀI {getattr(entry, 'lesson_order', '')}: {title}"
+
+
+def _period_text(plan: LessonPlan) -> str:
+    minutes = plan.profile.duration_min
+    return f"{minutes // 45:02d} tiết ({minutes} phút)" if minutes % 45 == 0 else f"{minutes} phút"
+
+
+def _objective_texts(plan: LessonPlan) -> dict[str, str]:
+    """Map objective IDs to text; teacher-written objectives get IDs that end with their position."""
+    lesson_id = (plan.lesson_id or "").strip().upper()
+    entry = _cached_syllabus_lookup().get(lesson_id)
+    texts = {objective.id: objective.text for objective in getattr(entry, "objectives", [])}
+    for idx, text in enumerate(plan.objectives, start=1):
+        texts[f"{lesson_id}_CUSTOM_{idx}"] = texts[f"{lesson_id}_OBJ_{idx}"] = text
+    return texts
+
+
+def _decapitalize(text: str) -> str:
+    return text[0].lower() + text[1:] if len(text) > 1 and text[0].isupper() and not text[1].isupper() else text
+
+
+def _with_subject(text: str, subject: str, has_subject: re.Pattern[str]) -> str:
+    """Start an instruction with "GV"/"HS" unless it already names who acts."""
+    text = re.sub(r"^(?:Giáo viên|GV)(?=\s)", "GV", text.strip())
+    if not text or has_subject.match(text) or not text[0].isalpha():
+        return text
+    return f"{subject} {_decapitalize(text)}"
+
+
+def _split_into_steps(text: str, pattern: re.Pattern[str], first_step: int) -> dict[int, str]:
+    """Share the sentences among the four 5512 steps without rewording, dropping or reordering any."""
+    sentences: list[str] = []
+    for part in _SENTENCE_END_RE.split(text.strip()):
+        if sentences and sentences[-1].count("$") % 2:
+            sentences[-1] += f" {part}"  # the split point was inside a formula
         else:
-            title = f"PHIẾU HỌC TẬP — PHẦN {idx + 1}"
+            sentences.append(part)
+    found: list[int | None] = []
+    for sentence in sentences:
+        match = pattern.search(sentence)
+        found.append(int(match.lastgroup[1]) if match and match.lastgroup else None)
+    found[0] = first_step
+    steps: dict[int, list[str]] = {}
+    current = first_step
+    for idx, sentence in enumerate(sentences):
+        step = found[idx]
+        later = [value for value in found[idx + 1 :] if value is not None]
+        if step is not None and step > current and all(value >= step for value in later):
+            current = step
+        steps.setdefault(current, []).append(sentence)
+    return {step: " ".join(parts) for step, parts in steps.items()}
 
-        header = doc.add_heading(title, level=1)
-        header.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        sub = doc.add_paragraph(f"Bài học: {plan.title} · {plan.source}")
-        sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-        if for_student:
-            doc.add_paragraph(
-                "Họ và tên học sinh: ....................................................   Lớp: ..............."
+def _teaching_steps(activity: Activity) -> list[tuple[str, str]]:
+    teacher = _split_into_steps(activity.teacher_action or activity.description or _STEP_DEFAULTS[0], _TEACHER_STEP_RE, 0)
+    student = _split_into_steps(activity.student_action or _STEP_DEFAULTS[1], _STUDENT_STEP_RE, 1)
+    steps: list[tuple[str, str]] = []
+    for step, name in enumerate(_STEP_NAMES):
+        parts = [
+            _with_subject(teacher.get(step, ""), "GV", _TEACHER_SUBJECT_RE),
+            _with_subject(student.get(step, ""), "HS", _STUDENT_SUBJECT_RE),
+        ]
+        if step == 1:
+            parts.reverse()
+        steps.append((name, " ".join(part for part in parts if part) or _STEP_DEFAULTS[step]))
+    return steps
+
+
+def _textbook_pages(
+    chunk_ids: Sequence[str], lookup: Mapping[str, TextbookChunk], pages: Mapping[str, int]
+) -> str:
+    """Return e.g. ``SGK Tập 1, trang 6, 7`` from verified pages only."""
+    by_volume: dict[int, set[int]] = {}
+    for cid in chunk_ids:
+        if cid in pages and cid in lookup:
+            by_volume.setdefault(lookup[cid].volume, set()).add(pages[cid])
+    return "; ".join(
+        f"SGK Tập {volume}, trang {', '.join(str(page) for page in sorted(found))}"
+        for volume, found in sorted(by_volume.items())
+    )
+
+
+def _tier_name(tier: TierName) -> str:
+    code, label = TIER_LABELS[tier]
+    return f"Mức {code} – {label}"
+
+
+def _knowledge_blocks(plan: LessonPlan) -> list[_Block]:
+    levels: dict[str, list[str]] = {}
+    for objective, row in zip(plan.objectives, build_bloom_matrix(plan)):
+        level = row["bloom_level"]
+        levels.setdefault(f"{format_moet_level(level)} ({_BLOOM_STEPS.get(level, 'Bậc 4+')})", []).append(objective)
+    blocks: list[_Block] = []
+    for name in sorted(levels, key=lambda value: value.split("Bậc ")[1]):
+        objectives = levels[name]
+        if len(objectives) == 1:
+            blocks.append(_labelled(f"- {name}", objectives[0]))
+            continue
+        blocks.append(_text(f"- {name}:", "b", indent=1, keep_next=True))
+        blocks.extend(_text(f"+ {objective}", indent=2) for objective in objectives)
+    return blocks
+
+
+def _activity_blocks(
+    plan: LessonPlan, number: int, activity: Activity, objectives: Mapping[str, str], textbook_pages: str
+) -> list[_Block]:
+    phase = next((title for key, title in _PHASE_TITLES if key in activity.phase.lower()), activity.phase)
+    goals = [objectives[oid].strip().rstrip(".;") for oid in activity.objective_ids if oid in objectives]
+    goal_text = "HS " + "; ".join(_decapitalize(goal) for goal in goals) + "." if goals else activity.description
+    blocks: list[_Block] = [
+        _heading(f"{number}. Hoạt động {number}: {phase} – {activity.minutes} phút", 2),
+        _text(f"Nội dung: {activity.title}", "bi", keep_next=True),
+        _labelled("a) Mục tiêu", goal_text or activity.title),
+        _Para(
+            runs=(
+                ("b) Nội dung: ", "b"),
+                (activity.description or activity.title, ""),
+                (f" ({textbook_pages})" if textbook_pages else "", "i"),
+            ),
+            indent=1,
+        ),
+    ]
+    if activity.shared_core:
+        blocks.append(_labelled("+ Nhiệm vụ chung cả lớp", activity.shared_core, indent=2, style="i"))
+    for task in activity.tiers:
+        level = format_moet_level(resolve_tier_bloom(task))
+        blocks.append(_labelled(f"+ {_tier_name(task.tier)} ({level})", task.task, indent=2, style="i"))
+    blocks.append(
+        _labelled("c) Sản phẩm", activity.expected_product or "Bài làm và câu trả lời của HS đúng trọng tâm hoạt động.")
+    )
+    blocks.append(_text("d) Tổ chức thực hiện:", "b", indent=1, keep_next=True))
+    blocks.extend(_labelled(f"- {name}", text, indent=2, style="i") for name, text in _teaching_steps(activity))
+    return blocks
+
+
+def _name_line(for_student: bool) -> str:
+    if for_student:
+        return "Họ và tên: ............................................  Lớp: ............  Nhóm: ............"
+    return "Nhóm: ......................"
+
+
+def _answer_lines(for_student: bool, count: int) -> list[_Para]:
+    return [_text(f"Trả lời: {_DOTS}"), *(_text(f"{_DOTS}................") for _ in range(count - 1 if for_student else 1))]
+
+
+def _worksheet_boxes(plan: LessonPlan, *, for_student: bool) -> list[_Box]:
+    """Build one bordered worksheet per tier (or per worksheet entry in plans without tiers)."""
+    lesson_line = [_clean_display_title(plan.title)] if for_student else []
+    boxes: list[_Box] = []
+
+    def add(title: str, minutes: int, body: list[_Para]) -> None:
+        time_text = f" (Thời gian: {minutes} phút)" if minutes else ""
+        boxes.append(
+            _Box(
+                title=(f"PHIẾU HỌC TẬP SỐ {len(boxes) + 1} – {title}{time_text}", *lesson_line, _name_line(for_student)),
+                body=tuple(body),
+                page_break=for_student and bool(boxes),
             )
-        _add_rich_runs(doc.add_paragraph(), entry)
-        if for_student:
-            doc.add_paragraph("Phần trình bày bài làm của học sinh:").runs[0].bold = True
-            for _ in range(4):
-                doc.add_paragraph("....................................................................................................................................")
+        )
+
+    grouped = _collect_tiered_tasks(plan)
+    if not _has_structured_tiers(grouped):
+        for idx, entry in enumerate(plan.worksheet):
+            code, label = TIER_LABELS[TIER_ORDER[idx]] if idx < len(TIER_ORDER) else ("", "")
+            title = f"MỨC {code} ({label.upper()})" if code else f"PHẦN {idx + 1}"
+            add(title, 0, [*_lines(entry), *_answer_lines(for_student, 12)])
+        return boxes
+
+    for tier in TIER_ORDER:
+        items = grouped[tier]
+        if not items:
+            continue
+        code, label = TIER_LABELS[tier]
+        body: list[_Para] = []
+        if plan.shared_core_task:
+            body.append(_labelled("Nhiệm vụ chung cả lớp", plan.shared_core_task, indent=0))
+        for idx, (activity, task) in enumerate(items, start=1):
+            level = format_moet_level(resolve_tier_bloom(task))
+            prefix = f"Nhiệm vụ {idx}" if len(items) > 1 else "Nhiệm vụ"
+            body.append(_text(f"{prefix} ({level}): {activity.title}", "b"))
+            body.extend(_lines(task.task))
+            if task.hints:
+                body.append(_text("Gợi ý:", "i"))
+                body.extend(_text(f"+ {hint}", indent=1) for hint in task.hints)
+            body.extend(_answer_lines(for_student, 12 if len(items) == 1 else 6))
+        add(f"MỨC {code} ({label.upper()})", sum(activity.minutes for activity, _ in items), body)
+    return boxes
+
+
+def _exit_ticket_box(plan: LessonPlan, *, for_student: bool) -> _Box:
+    body: list[_Para] = []
+    for idx, item in enumerate(plan.exit_ticket, start=1):
+        body.append(_labelled(f"Câu {idx} ({format_moet_level(item.bloom_level)})", item.question, indent=0))
+        body.extend(_text(option, indent=1) for option in item.options)
+        body.append(_text(f"Trả lời: {_DOTS}"))
+    lesson_line = [_clean_display_title(plan.title)] if for_student else []
+    return _Box(
+        title=("PHIẾU KIỂM TRA NHANH CUỐI GIỜ (EXIT TICKET)", "(Thời gian: 3–5 phút)", *lesson_line, _name_line(for_student)),
+        body=tuple(body),
+        page_break=for_student,
+    )
+
+
+def _student_blocks(plan: LessonPlan) -> list[_Block]:
+    """Worksheets and exit ticket only: this edition never carries answers or teacher notes."""
+    blocks: list[_Block] = list(_worksheet_boxes(plan, for_student=True))
+    if plan.exit_ticket:
+        blocks.append(_exit_ticket_box(plan, for_student=True))
+    return blocks
+
+
+def _answer_key_blocks(plan: LessonPlan, plots: Sequence[tuple[str, Path | str | bytes]]) -> list[_Block]:
+    grouped = _collect_tiered_tasks(plan)
+    has_tiers = _has_structured_tiers(grouped)
+    parts: list[tuple[str, list[_Block]]] = []
+    if plan.answer and not (has_tiers and _is_meta_placeholder_answer(plan.answer)):
+        parts.append(("Đáp án trọng tâm chung", [_text(plan.answer, indent=1)]))
+    sheet = 0
+    for tier in TIER_ORDER:
+        items = grouped[tier]
+        if not items:
+            continue
+        sheet += 1
+        answers: list[_Block] = []
+        for activity, task in items:
+            if len(items) > 1:
+                answers.append(_text(f"- {activity.title}:", "i", indent=1))
+            answers.append(_text(task.answer, indent=1))
+            if task.expected_product:
+                answers.append(_labelled("Sản phẩm cần đạt", task.expected_product, style="i"))
+        parts.append((f"Đáp án phiếu học tập số {sheet} ({_tier_name(tier)})", answers))
+    if plan.exit_ticket:
+        parts.append(
+            (
+                "Đáp án phiếu kiểm tra nhanh (Exit Ticket)",
+                [
+                    _labelled(f"Câu {idx} ({format_moet_level(item.bloom_level)})", item.answer)
+                    for idx, item in enumerate(plan.exit_ticket, start=1)
+                ],
+            )
+        )
+    if plots:
+        parts.append(("Hình vẽ / Đồ thị minh họa", [_Picture(caption, png) for caption, png in plots]))
+    return [
+        block
+        for idx, (title, content) in enumerate(parts, start=1)
+        for block in (_heading(f"{idx}. {title}", 2), *content)
+    ]
+
+
+def _bloom_blocks(plan: LessonPlan) -> list[_Block]:
+    matrix = tuple(
+        (row["objective"], row["bloom_label"], row["activities_or_tiers"], row["assessment_criteria"])
+        for row in build_bloom_matrix(plan)
+    )
+    rubric = tuple(
+        (row["level"], row["bloom_range"], row["criteria"], row["next_step"]) for row in build_bloom_rubric(plan)
+    )
+    return [
+        _heading("1. Ma trận mục tiêu × Thang đo Bloom (2001)", 2),
+        _Table(("Mục tiêu", "Mức nhận thức", "Hoạt động / Mức phân hóa", "Tiêu chí đạt"), matrix, (36, 18, 24, 22)),
+        _text(BLOOM_MOET_NOTE, "i"),
+        _heading("2. Rubric đánh giá nhanh theo 3 mức", 2),
+        _Table(("Mức độ", "Bậc Bloom", "Tiêu chí đánh giá", "Định hướng tiếp theo"), rubric, (20, 18, 36, 26)),
+    ]
+
+
+def _teacher_blocks(
+    plan: LessonPlan,
+    lookup: Mapping[str, TextbookChunk],
+    plots: Sequence[tuple[str, Path | str | bytes]],
+) -> list[_Block]:
+    title = _clean_display_title(plan.title)
+    topic = _decapitalize(title)
+    chapter_line, lesson_line = _lesson_heading(plan)
+    source_ids = _collect_source_chunk_ids(plan)
+    pages = _resolve_citation_page_map(plan, lookup) if source_ids else {}
+    profile = plan.profile
+    status = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
+
+    blocks: list[_Block] = [
+        _Letterhead(
+            left=(
+                _text("TRƯỜNG THPT ..............................", "b"),
+                _text("TỔ: TOÁN - TIN", "b"),
+                _text("Họ và tên giáo viên: ........................", "i"),
+            ),
+            right=(
+                _text("CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", "b", center=True),
+                _text("Độc lập - Tự do - Hạnh phúc", "bu", center=True),
+            ),
+        ),
+        _text("KẾ HOẠCH BÀI DẠY", "b", center=True),
+        *([_text(chapter_line, "b", center=True)] if chapter_line else []),
+        _text(lesson_line, "b", center=True),
+        _text(
+            "Môn học/Hoạt động giáo dục: Toán học; Lớp: 10 (Bộ sách Kết nối tri thức với cuộc sống)", "i", center=True
+        ),
+        _text(f"Thời gian thực hiện: {_period_text(plan)}", "i", center=True),
+    ]
+
+    extras: list[tuple[str, list[_Block]]] = [
+        ("ĐÁP ÁN DÀNH CHO GIÁO VIÊN", _answer_key_blocks(plan, plots)),
+        ("KIỂM TRA, ĐÁNH GIÁ THEO THANG ĐO BLOOM", _bloom_blocks(plan)),
+    ]
+    if plan.pivot_rules:
+        extras.append(
+            (
+                "PHƯƠNG ÁN ĐIỀU CHỈNH KHI LÊN LỚP (LIVE PIVOT)",
+                [_text(f"- {rule}", indent=1) for rule in plan.pivot_rules],
+            )
+        )
+    sources: list[_Block] = [
+        _heading("1. Danh mục nguồn trích dẫn SGK", 2),
+        _text(f"Bài học: {title} · {_resolve_source_display(plan, lookup)} · Phiên bản giáo án v{plan.version}"),
+    ]
+    if source_ids:
+        rows = tuple(_describe_source_chunk(cid, lookup, pages) for cid in source_ids)
+        sources.append(_Table(("Mã nguồn", "Vị trí học liệu", "Trang in SGK"), rows, (25, 55, 20)))
+    sources.append(_heading(f"2. Tình trạng kiểm chứng: {status}", 2))
+    sources.extend(_text(f"- {line}", indent=1) for line in _status_banner_lines(plan))
+    extras.append(("NGUỒN SGK VÀ TÌNH TRẠNG KIỂM CHỨNG", sources))
+
+    if plan.review_status != "VERIFIED" or plan.warnings:
+        section = _ROMAN[4 + len(extras) - 1]
+        blocks.append(_text(f"Tình trạng bản soạn: {status} (xem mục {section})", "i", center=True))
+
+    # I. Objectives
+    blocks += [
+        _heading("I. MỤC TIÊU"),
+        _heading("1. Về kiến thức (Tích hợp thang đo nhận thức Bloom):", 2),
+        *_knowledge_blocks(plan),
+        _heading("2. Về năng lực:", 2),
+        _labelled(
+            "- Năng lực tư duy và lập luận toán học",
+            f"So sánh, phân tích và giải thích được từng bước làm trong các nhiệm vụ về {topic}.",
+        ),
+        _labelled(
+            "- Năng lực giao tiếp toán học",
+            "Sử dụng đúng thuật ngữ, kí hiệu toán học khi trình bày lời giải, thảo luận nhóm và báo cáo kết quả.",
+        ),
+        _labelled(
+            "- Năng lực giải quyết vấn đề toán học",
+            "Lựa chọn được cách giải phù hợp cho nhiệm vụ của mức mình được giao và kiểm tra lại kết quả.",
+        ),
+        _heading("3. Về phẩm chất:", 2),
+        _labelled("- Chăm chỉ", "Tự giác, tích cực hoàn thành phiếu học tập."),
+        _labelled("- Trách nhiệm", "Hợp tác, chia sẻ công việc trong nhóm và báo cáo trung thực kết quả."),
+    ]
+
+    # II. Equipment and materials; the class profile is an addition to the sample
+    equipment = [_decapitalize(item) for item in profile.effective_equipment or ["Bảng lớp"]]
+    exit_ticket = ", phiếu kiểm tra nhanh" if plan.exit_ticket else ""
+    gaps = "; ".join(_decapitalize(gap) for gap in profile.effective_learning_gaps or [])
+    blocks += [
+        _heading("II. THIẾT BỊ DẠY HỌC VÀ HỌC LIỆU"),
+        _labelled(
+            "- Giáo viên",
+            f"SGK Toán 10 KNTT, kế hoạch bài dạy, {', '.join(equipment)}, phiếu học tập 3 mức{exit_ticket}.",
+        ),
+        _labelled("- Học sinh", "SGK, vở ghi, dụng cụ học tập, máy tính cầm tay" + (f"; ôn trước: {gaps}." if gaps else ".")),
+        _labelled(
+            "- Đặc điểm lớp học",
+            f"{profile.class_size} học sinh, dạy phân hóa theo 3 mức: A – Hỗ trợ: {profile.support_pct}%; "
+            f"B – Tiêu chuẩn: {profile.standard_pct}%; C – Mở rộng: {profile.extension_pct}%.",
+        ),
+    ]
+
+    # III. Activities, each with a) – d)
+    objectives = _objective_texts(plan)
+    blocks.append(_heading("III. TIẾN TRÌNH DẠY HỌC"))
+    for number, activity in enumerate(plan.activities, start=1):
+        textbook_pages = _textbook_pages(activity.source_chunk_ids, lookup, pages)
+        blocks += _activity_blocks(plan, number, activity, objectives, textbook_pages)
+    total = sum(activity.minutes for activity in plan.activities)
+    blocks.append(
+        _text(
+            f"Phân bổ thời gian: {total} phút hoạt động + {plan.buffer_min} phút dự phòng"
+            f" / {profile.duration_min} phút của tiết học.",
+            "i",
+        )
+    )
+
+    # IV. Worksheets
+    worksheets = _worksheet_boxes(plan, for_student=False)
+    if worksheets or plan.exit_ticket:
+        blocks.append(_heading("IV. HỒ SƠ DẠY HỌC (PHIẾU HỌC TẬP)"))
+        blocks += worksheets
+        if plan.exit_ticket:
+            blocks.append(_exit_ticket_box(plan, for_student=False))
+
+    # Extra sections beyond the sample; the answer key starts on its own page
+    for idx, (section_title, content) in enumerate(extras):
+        blocks.append(_heading(f"{_ROMAN[4 + idx]}. {section_title}", page_break=idx == 0))
+        blocks += content
+    return blocks
+
+
+def _plan_blocks(
+    plan: LessonPlan,
+    *,
+    include_answers: bool,
+    lookup: Mapping[str, TextbookChunk],
+    plots: Sequence[tuple[str, Path | str | bytes]],
+) -> list[_Block]:
+    if include_answers:
+        return _teacher_blocks(plan, lookup, plots)
+    return [*_student_blocks(plan), *(_Picture(caption, png) for caption, png in plots)]
+
+
+# ---------------------------------------------------------------------------
+# DOCX Exporter (P0 — Teacher Edition & Student Worksheet)
+# ---------------------------------------------------------------------------
+
+_PAGE_MARGINS_CM = {"top_margin": 2.0, "bottom_margin": 2.0, "left_margin": 2.3, "right_margin": 2.0}
+_TEXT_WIDTH_CM = 21.0 - 2.3 - 2.0
+_INDENT_CM = 0.5
+
+
+def _set_table_borders(table) -> None:
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        element = OxmlElement(f"w:{edge}")
+        for name, value in (("val", "single"), ("sz", "4"), ("space", "0"), ("color", "000000")):
+            element.set(qn(f"w:{name}"), value)
+        borders.append(element)
+    table._tbl.tblPr.append(borders)
+
+
+def _configure_document_styles(doc: Document) -> None:
+    for section in doc.sections:
+        section.page_width, section.page_height = Cm(21.0), Cm(29.7)
+        for name, value in _PAGE_MARGINS_CM.items():
+            setattr(section, name, Cm(value))
+    for style_name in ("Normal", "Heading 1", "Heading 2"):
+        style = doc.styles[style_name]
+        style.font.size = Pt(13)
+        style.font.color.rgb = RGBColor(0, 0, 0)
+        # Drop the template's theme fonts, which Word prefers over an explicit font name.
+        rpr = style.element.get_or_add_rPr()
+        for old in rpr.findall(qn("w:rFonts")):
+            rpr.remove(old)
+        rfonts = OxmlElement("w:rFonts")
+        for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
+            rfonts.set(qn(f"w:{attr}"), "Times New Roman")
+        rpr.insert(0, rfonts)
+        style.paragraph_format.space_before = Pt(6 if style_name == "Heading 1" else 0)
+        style.paragraph_format.space_after = Pt(4)
+        style.paragraph_format.line_spacing = 1.1
+        style.font.bold = style_name != "Normal"
+
+
+def _fill_docx_paragraph(paragraph, para: _Para) -> None:
+    for text, style in para.runs:
+        first_new = len(paragraph.runs)
+        _add_rich_runs(paragraph, text, bold="b" in style, italic="i" in style)
+        if "u" in style:
+            for run in paragraph.runs[first_new:]:
+                run.underline = True
+    if para.center:
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    if para.indent:
+        paragraph.paragraph_format.left_indent = Cm(_INDENT_CM * para.indent)
+    if para.page_break:
+        paragraph.paragraph_format.page_break_before = True
+    if para.keep_next:
+        paragraph.paragraph_format.keep_with_next = True
+
+
+def _fill_docx_cell(cell, paras: Sequence[_Para], *, spacing_pt: float = 2) -> None:
+    for idx, para in enumerate(paras):
+        paragraph = cell.paragraphs[0] if idx == 0 else cell.add_paragraph()
+        _fill_docx_paragraph(paragraph, para)
+        paragraph.paragraph_format.space_after = Pt(spacing_pt)
+
+
+def _add_docx_table(doc: Document, widths: Sequence[float], rows: int, *, borders: bool = True):
+    table = doc.add_table(rows=rows, cols=len(widths))
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    if borders:
+        _set_table_borders(table)
+    for column, percent in zip(table.columns, widths):
+        for cell in column.cells:
+            cell.width = Cm(_TEXT_WIDTH_CM * percent / 100)
+    return table
+
+
+def _set_docx_row_flag(row, name: str) -> None:
+    row._tr.get_or_add_trPr().append(OxmlElement(f"w:{name}"))
+
+
+def _add_docx_gap(doc: Document) -> None:
+    """Separate tables, which Word would otherwise join into one."""
+    gap = doc.add_paragraph()
+    gap.paragraph_format.space_after = Pt(0)
+    gap.paragraph_format.line_spacing = Pt(8)
+
+
+def _draw_docx_block(doc: Document, block: _Block) -> None:
+    if isinstance(block, _Para):
+        style = f"Heading {block.heading}" if block.heading else None
+        _fill_docx_paragraph(doc.add_paragraph(style=style), block)
+    elif isinstance(block, _Letterhead):
+        table = _add_docx_table(doc, (44, 56), 1, borders=False)
+        _fill_docx_cell(table.cell(0, 0), block.left)
+        _fill_docx_cell(table.cell(0, 1), block.right)
+        for paragraph in table.cell(0, 1).paragraphs[:1]:
+            for run in paragraph.runs:
+                run.font.size = Pt(12)
+        _add_docx_gap(doc)
+    elif isinstance(block, _Table):
+        table = _add_docx_table(doc, block.widths, len(block.rows) + 1)
+        for cell, text in zip(table.rows[0].cells, block.header):
+            _fill_docx_cell(cell, (_text(text, "b", center=True),))
+        for row in table.rows:
+            _set_docx_row_flag(row, "cantSplit")
+        _set_docx_row_flag(table.rows[0], "tblHeader")
+        for row, values in zip(table.rows[1:], block.rows):
+            for cell, text in zip(row.cells, values):
+                _fill_docx_cell(cell, (_text(text),))
+        for run in (run for row in table.rows for cell in row.cells for p in cell.paragraphs for run in p.runs):
+            run.font.size = Pt(12)
+        _add_docx_gap(doc)
+    elif isinstance(block, _Box):
+        table = _add_docx_table(doc, (100,), 2)
+        title = [
+            _text(line, "b", center=True, page_break=block.page_break and idx == 0, keep_next=True)
+            for idx, line in enumerate(block.title)
+        ]
+        _fill_docx_cell(table.cell(0, 0), title)
+        _fill_docx_cell(table.cell(1, 0), block.body, spacing_pt=4)
+        _set_docx_row_flag(table.rows[1], "cantSplit")
+        _add_docx_gap(doc)
+    else:
+        source = io.BytesIO(block.png) if isinstance(block.png, (bytes, bytearray)) else str(block.png)
+        picture = doc.add_paragraph()
+        picture.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        picture.paragraph_format.keep_with_next = True
+        picture.add_run().add_picture(source, width=Inches(4.6))
+        _fill_docx_paragraph(doc.add_paragraph(), _text(block.caption, "i", center=True))
 
 
 def export_docx(
@@ -1408,278 +1694,79 @@ def export_docx(
     """Export ``LessonPlan`` to a DOCX byte buffer (Teacher Edition or Student Worksheet)."""
     if not include_answers:
         plan = student_safe_plan(plan)
+    plots = _resolve_plot_entries(
+        plan, include_answers=include_answers, plot_images=plot_images, auto_render_plots=auto_render_plots
+    )
     doc = Document()
     _configure_document_styles(doc)
-
     lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
-    grouped_tiers = _collect_tiered_tasks(plan)
-    has_tiers = _has_structured_tiers(grouped_tiers)
-
-    if plot_images is not None:
-        resolved_plots = plot_images
-    elif include_answers and auto_render_plots:
-        resolved_plots = render_plan_plot_images(plan)
-    else:
-        resolved_plots = None
-
-    if not include_answers:
-        # Student Worksheet Edition: ONLY differentiated worksheets (zero teacher answers/notes)
-        if has_tiers:
-            first_page = True
-            for tier in TIER_ORDER:
-                items = grouped_tiers[tier]
-                if not items:
-                    continue
-                _add_tier_worksheet_page(
-                    doc,
-                    plan,
-                    tier,
-                    items,
-                    add_page_break_before=not first_page,
-                    for_student=True,
-                )
-                first_page = False
-        else:
-            _add_fallback_worksheet_pages(
-                doc,
-                plan,
-                add_page_break_before=False,
-                for_student=True,
-            )
-        if plan.exit_ticket:
-            _add_exit_ticket_docx_page(doc, plan, for_student=True)
-        _add_plot_images(doc, resolved_plots)
-        buffer = io.BytesIO()
-        doc.save(buffer)
-        return buffer.getvalue()
-
-    # Teacher Edition (MOET Công văn 5512/BGDĐT-GDTrH):
-    # Header + Review Banner + I. Mục tiêu + II. Thiết bị/Hồ sơ + III. Tiến trình + IV. Live Pivot + Plots + 3-Tier Worksheets + Answer Key + Citations
-    clean_title = _clean_display_title(plan.title)
-    source_display = _resolve_source_display(plan, lookup)
-
-    title_h = doc.add_heading(f"KẾ HOẠCH BÀI DẠY: {clean_title.upper()}", level=1)
-    title_h.alignment = WD_ALIGN_PARAGRAPH.CENTER
-
-    subj_p = doc.add_paragraph("Môn học: Toán học · Lớp: 10 · Bộ sách: Kết nối tri thức với cuộc sống")
-    subj_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-
-    meta_p = doc.add_paragraph(
-        f"{source_display}  |  Thời lượng: {plan.profile.duration_min} phút  |  Phiên bản v{plan.version}"
-    )
-    meta_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-
-    status_label = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
-    is_clean = plan.review_status == "VERIFIED" and not plan.warnings
-    _add_banner_box(
-        doc,
-        f"TRẠNG THÁI KIỂM CHỨNG: {status_label}",
-        _status_banner_lines(plan),
-        fill_hex="EDF4FC" if is_clean else "FFF4E5",
-    )
-
-    # I. Objectives (5512: Kiến thức / Năng lực / Phẩm chất)
-    doc.add_heading("I. MỤC TIÊU", level=2)
-    doc.add_paragraph().add_run("1. Về kiến thức:").bold = True
-    for objective in plan.objectives:
-        _add_rich_runs(doc.add_paragraph(style="List Bullet"), objective)
-    if plan.shared_core_task:
-        p_sc = doc.add_paragraph()
-        p_sc.add_run("Nhiệm vụ trọng tâm chung (Shared Core): ").bold = True
-        _add_rich_runs(p_sc, plan.shared_core_task)
-
-    doc.add_paragraph().add_run("2. Về năng lực:").bold = True
-    doc.add_paragraph(
-        "Năng lực toán học: tư duy và lập luận toán học, mô hình hóa toán học, giải quyết vấn đề và giao tiếp toán học theo mức phân hóa.",
-        style="List Bullet",
-    )
-    doc.add_paragraph(
-        "Năng lực chung: tự chủ và tự học, giao tiếp và hợp tác nhóm theo nhiệm vụ phiếu học tập.",
-        style="List Bullet",
-    )
-
-    doc.add_paragraph().add_run("3. Về phẩm chất:").bold = True
-    doc.add_paragraph(
-        "Chăm chỉ (tự giác thực hiện nhiệm vụ), trung thực (kiểm tra và báo cáo đúng kết quả), trách nhiệm (hợp tác tích cực trong nhóm).",
-        style="List Bullet",
-    )
-    _add_bloom_matrix_and_rubric_docx(doc, plan)
-
-    # II. Equipment, materials & class profile
-    doc.add_heading("II. THIẾT BỊ DẠY HỌC, HỌC LIỆU VÀ HỒ SƠ LỚP HỌC", level=2)
-    equipment_txt = ", ".join(plan.profile.effective_equipment) if plan.profile.effective_equipment else "Bảng lớp"
-    profile_rows = [
-        ("Đối với Giáo viên", f"KHBD, SGK Toán 10 KNTT, {equipment_txt}, phiếu học tập 3 mức A/B/C."),
-        ("Đối với Học sinh", "SGK Toán 10 KNTT, vở ghi, dụng cụ học tập, máy tính cầm tay."),
-        ("Thời lượng tiết học", f"{plan.profile.duration_min} phút (đệm {plan.buffer_min} phút)"),
-        ("Sĩ số lớp", f"{plan.profile.class_size} học sinh"),
-        (
-            "Phân hóa 3 nhóm",
-            f"A — Hỗ trợ: {plan.profile.support_pct}% | B — Tiêu chuẩn: {plan.profile.standard_pct}% | C — Mở rộng: {plan.profile.extension_pct}%",
-        ),
-        (
-            "Lỗ hổng kiến thức cần ôn",
-            ", ".join(plan.profile.effective_learning_gaps) if plan.profile.effective_learning_gaps else "Không có",
-        ),
-    ]
-    prof_table = doc.add_table(rows=len(profile_rows), cols=2)
-    prof_table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    _set_table_borders(prof_table)
-    for row_idx, (k, v) in enumerate(profile_rows):
-        left_cell, right_cell = prof_table.rows[row_idx].cells
-        _set_cell_shading(left_cell, "F2F6FA")
-        left_cell.paragraphs[0].add_run(k).bold = True
-        right_cell.paragraphs[0].text = v
-
-    # III. Progress table (5512 4-step cues) starts cleanly on a new page with its header
-    doc.add_page_break()
-    doc.add_heading("III. TIẾN TRÌNH DẠY HỌC", level=2)
-    prog_table = doc.add_table(rows=1, cols=4)
-    prog_table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    _set_table_borders(prog_table)
-    headers = (
-        "Hoạt động & Thời gian",
-        "Hoạt động của Giáo viên (Chuyển giao & Kết luận)",
-        "Hoạt động của Học sinh (Thực hiện & Báo cáo)",
-        "Sản phẩm dự kiến",
-    )
-    for col_idx, text in enumerate(headers):
-        cell = prog_table.rows[0].cells[col_idx]
-        _set_cell_shading(cell, "D9E2F3")
-        run = cell.paragraphs[0].add_run(text)
-        run.bold = True
-
-    total_minutes = 0
-    for act in plan.activities:
-        total_minutes += act.minutes
-        row_cells = prog_table.add_row().cells
-        # Col 0: Phase, title, minutes, objectives/sources
-        c0 = row_cells[0].paragraphs[0]
-        c0.add_run(f"{act.phase}\n").bold = True
-        _add_rich_runs(c0, f"{act.title}\n({act.minutes} phút)")
-        if act.objective_ids:
-            row_cells[0].add_paragraph(f"Mục tiêu: {', '.join(act.objective_ids)}")
-        if act.source_chunk_ids:
-            row_cells[0].add_paragraph(f"Nguồn: {', '.join(act.source_chunk_ids)}")
-
-        # Col 1: Teacher action (fallback to description)
-        _add_rich_runs(row_cells[1].paragraphs[0], act.teacher_action or act.description or "—")
-        if act.teacher_action and act.description and act.description not in act.teacher_action:
-            _add_rich_runs(row_cells[1].add_paragraph(), f"Mô tả chung: {act.description}")
-
-        # Col 2: Student action
-        _add_rich_runs(
-            row_cells[2].paragraphs[0],
-            act.student_action or "Thực hiện nhiệm vụ theo hướng dẫn của giáo viên.",
-        )
-
-        # Col 3: Expected product
-        _add_rich_runs(
-            row_cells[3].paragraphs[0],
-            act.expected_product or "Hoàn thành bài làm / câu trả lời đúng trọng tâm.",
-        )
-
-    p_sum = doc.add_paragraph(
-        f"Tổng thời lượng hoạt động: {total_minutes} phút + Đệm: {plan.buffer_min} phút "
-        f"/ Ngân sách tiết học: {plan.profile.duration_min} phút."
-    )
-    if p_sum.runs:
-        p_sum.runs[0].italic = True
-
-    # Live Pivot rules
-    if plan.pivot_rules:
-        doc.add_heading("IV. PHƯƠNG ÁN ĐIỀU PHỐI LINH HOẠT (LIVE PIVOT)", level=2)
-        for rule in plan.pivot_rules:
-            _add_rich_runs(doc.add_paragraph(style="List Bullet"), rule)
-
-    _add_bloom_rubric_docx(doc, plan)
-
-    # Plot images on a fresh page so heading is never orphaned
-    if resolved_plots:
-        doc.add_page_break()
-        _add_plot_images(doc, resolved_plots)
-
-    # Differentiated 3-tier worksheets (each tier on its own page via page break)
-    if has_tiers:
-        for tier in TIER_ORDER:
-            items = grouped_tiers[tier]
-            if not items:
-                continue
-            _add_tier_worksheet_page(
-                doc,
-                plan,
-                tier,
-                items,
-                add_page_break_before=True,
-                for_student=False,
-                source_display=source_display,
-            )
-    else:
-        _add_fallback_worksheet_pages(
-            doc,
-            plan,
-            add_page_break_before=True,
-            for_student=False,
-        )
-
-    if plan.exit_ticket:
-        _add_exit_ticket_docx_page(doc, plan, for_student=False, source_display=source_display)
-
-    # Separate Teacher Answer Key page
-    doc.add_page_break()
-    ans_h = doc.add_heading("ĐÁP ÁN DÀNH CHO GIÁO VIÊN", level=1)
-    ans_h.alignment = WD_ALIGN_PARAGRAPH.CENTER
-
-    if plan.answer and not (has_tiers and _is_meta_placeholder_answer(plan.answer)):
-        doc.add_heading("Đáp án trọng tâm chung", level=2)
-        _add_rich_runs(doc.add_paragraph(), plan.answer)
-
-    if has_tiers:
-        for tier in TIER_ORDER:
-            items = grouped_tiers[tier]
-            if not items:
-                continue
-            code, label = TIER_LABELS[tier]
-            doc.add_heading(f"Đáp án mức {code} — {label}", level=2)
-            for idx, (act, task) in enumerate(items, start=1):
-                p_ans = doc.add_paragraph()
-                _add_rich_runs(p_ans, f"{idx}. [{act.title}] ", bold=True)
-                _add_rich_runs(p_ans, task.answer)
-
-    if plan.exit_ticket:
-        doc.add_heading("Đáp án Phiếu kiểm tra nhanh (Exit Ticket)", level=2)
-        for idx, item in enumerate(plan.exit_ticket, start=1):
-            p_et = doc.add_paragraph()
-            _add_rich_runs(p_et, f"{item.id or f'ET{idx}'} [{format_bloom_badge(item.bloom_level)}]: ", bold=True)
-            _add_rich_runs(p_et, item.answer)
-
-    # Source citations table (mapped from metadata)
-    source_ids = _collect_source_chunk_ids(plan)
-    if source_ids:
-        citation_pages = _resolve_citation_page_map(plan, lookup)
-        doc.add_heading("Danh mục nguồn trích dẫn SGK", level=2)
-        src_table = doc.add_table(rows=1, cols=3)
-        src_table.alignment = WD_TABLE_ALIGNMENT.CENTER
-        _set_table_borders(src_table)
-        for col_idx, text in enumerate(("Mã nguồn (chunk_id)", "Vị trí học liệu", "Trang in SGK")):
-            cell = src_table.rows[0].cells[col_idx]
-            _set_cell_shading(cell, "D9E2F3")
-            cell.paragraphs[0].add_run(text).bold = True
-        for cid in source_ids:
-            cid_txt, loc_txt, page_txt = _describe_source_chunk(cid, lookup, citation_pages)
-            row_cells = src_table.add_row().cells
-            row_cells[0].paragraphs[0].text = cid_txt
-            row_cells[1].paragraphs[0].text = loc_txt
-            row_cells[2].paragraphs[0].text = page_txt
-
+    for block in _plan_blocks(plan, include_answers=include_answers, lookup=lookup, plots=plots):
+        _draw_docx_block(doc, block)
     buffer = io.BytesIO()
     doc.save(buffer)
     return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------
-# PDF Exporter (P1 — PyMuPDF Story with bundled DejaVuSans Vietnamese + Math)
+# PDF Exporter (P1 — PyMuPDF Story, Times New Roman or a free serif font with Vietnamese)
 # ---------------------------------------------------------------------------
+
+_PDF_FACES = {"regular": ("normal", "normal"), "bold": ("bold", "normal"), "italic": ("normal", "italic"), "bolditalic": ("bold", "italic")}
+_PDF_FAMILIES = (("Times New Roman", 13.0), ("Liberation Serif", 13.0), ("DejaVu Serif", 11.0))
+_PDF_MARGINS = (65, 57, -57, -57)
+_MAX_LAYOUT_PASSES = 60
+_ROW_PADDING = 9.0  # cell padding, paragraph margin and border of one table row, in points
+_TOO_TALL_MESSAGE = "Có nội dung trong bảng dài hơn một trang nên không xuất được PDF. Hãy rút ngắn nội dung đó hoặc xuất DOCX."
+
+_CMAP_ENTRY_RE = re.compile(r"^<([0-9A-Fa-f]{4})> (?:<([0-9A-Fa-f]{4})> )?<([0-9A-Fa-f]{4,})>$", re.MULTILINE)
+_CMAP_TEMPLATE = """/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo <</Registry(Adobe)/Ordering(UCS)/Supplement 0>> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+%TABLE%
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+"""
+
+_Break = tuple[int, int]  # (block number, table row); row 0 is the start of the block
+_Placed = tuple[int, int, bool]  # (block number, table row, must stay with the text below)
+
+
+@lru_cache(maxsize=1)
+def _pdf_fonts() -> tuple[dict[str, str], float]:
+    """Return font files and text size. DejaVu Serif ships with Matplotlib, so the last choice always exists."""
+    for family, size in _PDF_FAMILIES:
+        try:
+            files = {
+                face: font_manager.findfont(
+                    font_manager.FontProperties(family=family, weight=weight, style=style),
+                    fallback_to_default=False,
+                    rebuild_if_missing=False,
+                )
+                for face, (weight, style) in _PDF_FACES.items()
+            }
+        except ValueError:
+            continue
+        return files, size
+    raise RuntimeError("Matplotlib is missing its bundled DejaVu Serif font.")
+
+
+@lru_cache(maxsize=4096)
+def _needs_symbol_font(char: str) -> bool:
+    """Tell whether the text font lacks this character (Times New Roman has no ∀, ∃, ∈, ⇒, …)."""
+    return ord(char) > 0x7F and not _pdf_text_font().has_glyph(ord(char))
+
+
+@lru_cache(maxsize=1)
+def _pdf_text_font() -> pymupdf.Font:
+    return pymupdf.Font(fontfile=_pdf_fonts()[0]["regular"])
 
 
 def _html_esc(text: str | None) -> str:
@@ -1689,37 +1776,12 @@ def _html_esc(text: str | None) -> str:
 def _html_rich(text: str | None) -> str:
     parts: list[str] = []
     for kind, content in _tokenize_rich_math(text):
-        escaped = _html_esc(content)
-        if kind == "sup":
-            parts.append(f"<sup>{escaped}</sup>")
-        elif kind == "sub":
-            parts.append(f"<sub>{escaped}</sub>")
-        else:
-            parts.append(escaped)
+        escaped = "".join(
+            f'<span class="sym">{_html_esc("".join(chars))}</span>' if symbol else _html_esc("".join(chars))
+            for symbol, chars in groupby(content, key=_needs_symbol_font)
+        )
+        parts.append(f"<{kind}>{escaped}</{kind}>" if kind in ("sup", "sub") else escaped)
     return "".join(parts)
-
-
-def _html_katex_rich(text: str | None) -> str:
-    """Render delimited LaTeX as KaTeX spans with pre-rendered Unicode/sup/sub fallback."""
-    if not text:
-        return ""
-    line_outputs: list[str] = []
-    for raw_line in str(text).split("\n"):
-        pieces: list[str] = []
-        for kind, content in _split_text_and_math(raw_line):
-            if kind == "text":
-                pieces.append(_html_rich(content))
-                continue
-            tex = prepare_latex_for_typeset(content)
-            fallback = _html_rich(f"${content}$")
-            display_flag = "1" if kind == "display_math" else "0"
-            cls = "katex-math katex-display-math" if kind == "display_math" else "katex-math"
-            pieces.append(
-                f'<span class="{cls}" data-tex="{html.escape(tex, quote=True)}" '
-                f'data-display="{display_flag}">{fallback}</span>'
-            )
-        line_outputs.append("".join(pieces))
-    return "<br/>".join(line_outputs)
 
 
 def _resolve_plot_entries(
@@ -1728,471 +1790,299 @@ def _resolve_plot_entries(
     include_answers: bool,
     plot_images: Sequence[Path | str | bytes | tuple[str, Path | str | bytes]] | None,
     auto_render_plots: bool,
-) -> list[tuple[str, bytes]]:
+) -> list[tuple[str, Path | str | bytes]]:
     if plot_images is not None:
-        resolved: list[tuple[str, bytes]] = []
-        for idx, item in enumerate(plot_images, start=1):
-            caption = f"Hình {idx}"
-            src: Path | str | bytes
-            if isinstance(item, tuple):
-                caption, src = item
-            else:
-                src = item
-            raw = bytes(src) if isinstance(src, (bytes, bytearray)) else Path(src).read_bytes()
-            resolved.append((caption, raw))
-        return resolved
+        return [
+            (item[0], item[1]) if isinstance(item, tuple) else (f"Hình {idx}", item)
+            for idx, item in enumerate(plot_images, start=1)
+        ]
     if include_answers and auto_render_plots:
-        return render_plan_plot_images(plan)
+        return list(render_plan_plot_images(plan))
     return []
 
 
-def _build_pdf_tier_section(
-    plan: LessonPlan,
-    tier: TierName,
-    items: Sequence[tuple[Activity, TierTask]],
-    *,
-    page_break: bool,
-    for_student: bool,
-    source_display: str | None = None,
-    rich_fn: Callable[[str | None], str] = _html_rich,
-) -> str:
-    code, label = TIER_LABELS[tier]
-    cls = ' class="pb"' if page_break else ""
-    clean_title = _clean_display_title(plan.title)
-    parts: list[str] = [
-        f"<div{cls}>",
-        f'<h1 class="center">PHIẾU HỌC TẬP — MỨC {_html_esc(code)} ({_html_esc(label.upper())})</h1>',
-        f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display or _resolve_source_display(plan))}</p>',
-    ]
-    if for_student:
-        parts.append(
-            '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
+def _html_para(para: _Para, element_id: str) -> str:
+    """Draw a paragraph; the ID lets ``_layout_pdf`` see on which page it landed."""
+    inner = ""
+    for text, style in para.runs:
+        piece = _html_rich(text)
+        for tag in style:
+            piece = f"<{tag}>{piece}</{tag}>"
+        inner += piece
+    classes = [f"i{para.indent}"]
+    if para.center:
+        classes.append("center")
+    if para.heading == 1:
+        classes.append("section")
+    if para.page_break:
+        classes.append("pb")
+    return f'<p id="{element_id}" class="{" ".join(classes)}">{inner}</p>'
+
+
+def _html_block(block: _Block, index: int, breaks: Collection[_Break]) -> str:
+    """Draw one block. IDs read ``b<block>-<row>``; "-keep" marks lines that must stay with the text below."""
+    body, keep = f"b{index}-0", f"b{index}-0-keep"
+    new_page = (index, 0) in breaks
+    if isinstance(block, _Para):
+        return _html_para(replace(block, page_break=block.page_break or new_page), keep if block.keep_next else body)
+    if isinstance(block, _Letterhead):
+        left, right = ("".join(_html_para(para, body) for para in side) for side in (block.left, block.right))
+        return f'<table class="letterhead"><tr><td width="44%">{left}</td><td width="56%">{right}</td></tr></table>'
+    if isinstance(block, _Picture):
+        picture = f'<p id="{body}" class="center"><img src="plot_{index}.png" width="340"/></p>'
+        return picture + _html_para(_text(block.caption, "i", center=True), body)
+    # A block that crosses pages is drawn as one piece per page, so that each piece has all its borders.
+    if isinstance(block, _Box):
+        title = "".join(_html_para(_text(line, "b", center=True), keep) for line in block.title)
+        pieces = [f'<div class="title">{title}</div>']
+        for number, para in enumerate(block.body, start=1):
+            if (index, number) in breaks:
+                pieces.append("")
+            pieces[-1] += _html_para(para, f"b{index}-{number}")
+        return "".join(
+            f'<div class="box{" pb" if number or new_page or block.page_break else ""}">{piece}</div>'
+            for number, piece in enumerate(pieces)
         )
-    if plan.shared_core_task:
-        parts.append(f'<p><b>Nhiệm vụ trọng tâm chung:</b> {rich_fn(plan.shared_core_task)}</p>')
 
-    for idx, (activity, task) in enumerate(items, start=1):
-        parts.append(f"<h3>Nhiệm vụ {idx}: {rich_fn(activity.title)}</h3>")
-        parts.append(
-            f'<p><b>Mức độ nhận thức (Thang đo Bloom):</b> <i>{_html_esc(format_bloom_badge(resolve_tier_bloom(task)))}</i></p>'
-        )
-        if activity.shared_core and activity.shared_core != plan.shared_core_task:
-            parts.append(f'<p><b>Yêu cầu chung của lớp:</b> {rich_fn(activity.shared_core)}</p>')
-        parts.append(f'<p><b>Đề bài:</b> {rich_fn(task.task)}</p>')
-        if task.hints:
-            parts.append("<p><b>Gợi ý thực hiện:</b></p><ul>")
-            parts.extend(f"<li>{rich_fn(hint)}</li>" for hint in task.hints)
-            parts.append("</ul>")
-        if for_student:
-            parts.append("<p><b>Phần trình bày bài làm của học sinh:</b></p>")
-            parts.extend(
-                '<p class="write-line">....................................................................................................................................</p>'
-                for _ in range(4)
-            )
-        elif task.expected_product:
-            parts.append(f'<p><b>Sản phẩm dự kiến:</b> {rich_fn(task.expected_product)}</p>')
-
-    parts.append("</div>")
-    return "\n".join(parts)
+    head = "".join(
+        f'<th width="{width}%">{_html_para(_text(text, center=True), keep)}</th>'
+        for text, width in zip(block.header, block.widths)
+    )
+    pieces = [f"<tr>{head}</tr>"]
+    for number, row in enumerate(block.rows, start=1):
+        if (index, number) in breaks:
+            pieces.append(f"<tr>{head}</tr>")
+        pieces[-1] += f"<tr>{''.join(f'<td>{_html_para(_text(text), f"b{index}-{number}")}</td>' for text in row)}</tr>"
+    return "".join(
+        f'<div class="pb"><table>{piece}</table></div>' if number or new_page else f"<table>{piece}</table>"
+        for number, piece in enumerate(pieces)
+    )
 
 
-def _build_pdf_exit_ticket_section(
-    plan: LessonPlan,
-    *,
-    for_student: bool,
-    source_display: str | None = None,
-    rich_fn: Callable[[str | None], str] = _html_rich,
-) -> str:
-    if not plan.exit_ticket:
-        return ""
-    clean_title = _clean_display_title(plan.title)
-    parts: list[str] = [
-        '<div class="pb">',
-        '<h1 class="center">PHIẾU KIỂM TRA NHANH CUỐI GIỜ (EXIT TICKET)</h1>',
-        f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display or _resolve_source_display(plan))} · Thời gian: 3–5 phút</p>',
-    ]
-    if for_student:
-        parts.append(
-            '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
-        )
-    for idx, item in enumerate(plan.exit_ticket, start=1):
-        parts.append(
-            f'<p><b>{_html_esc(item.id or f"ET{idx}")} [{_html_esc(format_bloom_badge(item.bloom_level))}]:</b> {rich_fn(item.question)}</p>'
-        )
-        if item.options:
-            parts.append("<ul>")
-            parts.extend(f"<li>{rich_fn(opt)}</li>" for opt in item.options)
-            parts.append("</ul>")
-        if for_student:
-            parts.append(
-                '<p class="write-line">Câu trả lời / lựa chọn của em: ............................................................</p>'
-            )
-    parts.append("</div>")
-    return "\n".join(parts)
+def _build_pdf_html(blocks: Sequence[_Block], breaks: Collection[_Break]) -> str:
+    size = _pdf_fonts()[1]
+    faces = "\n".join(
+        f"@font-face {{ font-family: 'Serif VN'; src: url('{face}.ttf'); font-weight: {weight}; font-style: {style}; }}"
+        for face, (weight, style) in _PDF_FACES.items()
+    )
+    css = f"""
+{faces}
+@font-face {{ font-family: 'Math'; src: url('STIXGeneral.ttf'); font-weight: normal; }}
+@font-face {{ font-family: 'Math'; src: url('STIXGeneralBol.ttf'); font-weight: bold; }}
+body {{ font-family: 'Serif VN', serif; font-size: {size}pt; line-height: 1.25; color: #000000; margin: 0; }}
+p {{ margin: 0 0 4pt 0; }}
+sup, sub {{ font-size: 70%; }}
+.sym {{ font-family: 'Math'; }}
+.i1 {{ margin-left: 14pt; }}
+.i2 {{ margin-left: 28pt; }}
+.center {{ text-align: center; }}
+.section {{ margin-top: 6pt; }}
+.pb {{ page-break-before: always; }}
+table {{ width: 100%; border-collapse: collapse; margin: 3pt 0 8pt 0; }}
+th, td {{ border: 0.5pt solid #000000; padding: 3pt 5pt; text-align: left; vertical-align: top; font-size: {size - 1}pt; }}
+th {{ text-align: center; font-weight: bold; }}
+.box {{ border: 0.5pt solid #000000; margin: 3pt 0 8pt 0; padding: 3pt 6pt 0 6pt; }}
+.box p {{ margin-bottom: 3pt; }}
+.title {{ border-bottom: 0.5pt solid #000000; margin: 0 -6pt 3pt -6pt; }}
+.letterhead td {{ border: none; padding: 0; }}
+"""
+    body = "".join(_html_block(block, idx, breaks) for idx, block in enumerate(blocks))
+    return f"<!doctype html><html><head><meta charset='utf-8'><style>{css}</style></head><body>{body}</body></html>"
 
 
-def _build_pdf_html(
-    plan: LessonPlan,
-    *,
-    include_answers: bool,
-    lookup: Mapping[str, TextbookChunk],
-    plot_entries: Sequence[tuple[str, bytes]],
-    use_katex: bool = False,
-    katex_dist_dir: Path | None = None,
-) -> str:
-    katex_mode = bool(use_katex and katex_dist_dir is not None)
-    rich_fn: Callable[[str | None], str] = _html_katex_rich if katex_mode else _html_rich
+@dataclass
+class _Layout:
+    """What MuPDF did with one version of the document."""
 
-    grouped_tiers = _collect_tiered_tasks(plan)
-    has_tiers = _has_structured_tiers(grouped_tiers)
+    pdf: bytes = b""
+    pages: list[list[_Placed]] = field(default_factory=list)
+    finished: Counter[_Break] = field(default_factory=Counter)  # paragraphs that end above the page edge
+    heights: dict[_Break, float] = field(default_factory=dict)
+    complete: bool = False
 
-    clean_title = _clean_display_title(plan.title)
-    source_display = _resolve_source_display(plan, lookup)
 
-    body_parts: list[str] = []
-    if not include_answers:
-        # Strict Student Worksheet PDF: ONLY differentiated tasks & hints (0% answers / 0% solution plots)
-        if has_tiers:
-            first = True
-            for tier in TIER_ORDER:
-                items = grouped_tiers[tier]
-                if not items:
-                    continue
-                body_parts.append(
-                    _build_pdf_tier_section(
-                        plan,
-                        tier,
-                        items,
-                        page_break=not first,
-                        for_student=True,
-                        source_display=source_display,
-                        rich_fn=rich_fn,
-                    )
-                )
-                first = False
-        else:
-            for idx, entry in enumerate(plan.worksheet):
-                cls = ' class="pb"' if idx > 0 else ""
-                if idx < len(TIER_ORDER):
-                    code, label = TIER_LABELS[TIER_ORDER[idx]]
-                    heading = f"PHIẾU HỌC TẬP — MỨC {code} ({label.upper()})"
-                else:
-                    heading = f"PHIẾU HỌC TẬP — PHẦN {idx + 1}"
-                body_parts.append(f"<div{cls}>")
-                body_parts.append(f'<h1 class="center">{_html_esc(heading)}</h1>')
-                body_parts.append(f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display)}</p>')
-                body_parts.append(
-                    '<p class="student-line">Họ và tên học sinh: .................................................... &nbsp;&nbsp; Lớp: ...............</p>'
-                )
-                body_parts.append(f"<p>{rich_fn(entry)}</p>")
-                body_parts.append("<p><b>Phần trình bày bài làm của học sinh:</b></p>")
-                body_parts.extend(
-                    '<p class="write-line">....................................................................................................................................</p>'
-                    for _ in range(4)
-                )
-                body_parts.append("</div>")
-        if plan.exit_ticket:
-            body_parts.append(
-                _build_pdf_exit_ticket_section(
-                    plan,
-                    for_student=True,
-                    source_display=source_display,
-                    rich_fn=rich_fn,
-                )
-            )
+def _paragraph_counts(block: _Block) -> list[int]:
+    """Count the non-empty paragraphs of a block, one number for its start and one for each table row."""
+    if isinstance(block, _Para):
+        rows = [[_plain(block)]]
+    elif isinstance(block, _Box):
+        rows = [list(block.title), *([_plain(para)] for para in block.body)]
+    elif isinstance(block, _Table):
+        rows = [list(block.header), *(list(row) for row in block.rows)]
     else:
-        status_label = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
-        is_clean = plan.review_status == "VERIFIED" and not plan.warnings
-        banner_cls = "banner ok" if is_clean else "banner warn"
-        banner_lines = _status_banner_lines(plan)
+        return []
+    return [sum(1 for text in row if text.strip()) for row in rows]
 
-        body_parts.append(f'<h1 class="center">KẾ HOẠCH BÀI DẠY: {_html_esc(clean_title.upper())}</h1>')
-        body_parts.append(
-            '<p class="center muted">Môn học: Toán học · Lớp: 10 · Bộ sách: Kết nối tri thức với cuộc sống</p>'
-        )
-        body_parts.append(
-            f'<p class="center muted">{_html_esc(source_display)} &nbsp;|&nbsp; Thời lượng: {plan.profile.duration_min} phút &nbsp;|&nbsp; Phiên bản v{plan.version}</p>'
-        )
-        body_parts.append(f'<div class="{banner_cls}"><b>TRẠNG THÁI KIỂM CHỨNG: {_html_esc(status_label)}</b><ul>')
-        body_parts.extend(f"<li>{rich_fn(line)}</li>" for line in banner_lines)
-        body_parts.append("</ul></div>")
 
-        # I. Objectives (MOET Công văn 5512)
-        body_parts.append("<h2>I. MỤC TIÊU</h2>")
-        body_parts.append("<p><b>1. Về kiến thức:</b></p><ul>")
-        body_parts.extend(f"<li>{rich_fn(obj)}</li>" for obj in plan.objectives)
-        body_parts.append("</ul>")
-        if plan.shared_core_task:
-            body_parts.append(f'<p><b>Nhiệm vụ trọng tâm chung (Shared Core):</b> {rich_fn(plan.shared_core_task)}</p>')
-        body_parts.append("<p><b>2. Về năng lực:</b></p><ul>")
-        body_parts.append(
-            "<li>Năng lực toán học: tư duy và lập luận toán học, mô hình hóa toán học, giải quyết vấn đề và giao tiếp toán học theo mức phân hóa.</li>"
-        )
-        body_parts.append(
-            "<li>Năng lực chung: tự chủ và tự học, giao tiếp và hợp tác nhóm theo nhiệm vụ phiếu học tập.</li>"
-        )
-        body_parts.append("</ul>")
-        body_parts.append(
-            "<p><b>3. Về phẩm chất:</b> Chăm chỉ (tự giác làm bài), trung thực (báo cáo đúng kết quả), trách nhiệm (hợp tác tích cực trong nhóm).</p>"
-        )
+def _plain(para: _Para) -> str:
+    return "".join(text for text, _ in para.runs)
 
-        matrix_rows = build_bloom_matrix(plan)
-        if matrix_rows:
-            body_parts.append("<p><b>4. Ma trận mục tiêu × Thang đo Bloom (2001):</b></p>")
-            body_parts.append(
-                "<table><thead><tr><th>Mục tiêu</th><th>Mức nhận thức</th><th>Bậc Bloom</th><th>Hoạt động / Tầng</th><th>Tiêu chí đạt</th></tr></thead><tbody>"
-            )
-            for row in matrix_rows:
-                body_parts.append(
-                    f"<tr><td>{rich_fn(row['objective'])}</td><td>{_html_esc(row['moet_level'])}</td>"
-                    f"<td>{_html_esc(row['bloom_label'])}</td><td>{_html_esc(row['activities_or_tiers'])}</td>"
-                    f"<td>{_html_esc(row['assessment_criteria'])}</td></tr>"
-                )
-            body_parts.append(f"</tbody></table><p><i>{_html_esc(BLOOM_MOET_NOTE)}</i></p>")
 
-        # II. Equipment, materials & class profile
-        body_parts.append("<h2>II. THIẾT BỊ DẠY HỌC, HỌC LIỆU VÀ HỒ SƠ LỚP HỌC</h2>")
-        equipment_txt = ", ".join(plan.profile.effective_equipment) if plan.profile.effective_equipment else "Bảng lớp"
-        profile_rows = [
-            ("Đối với Giáo viên", f"KHBD, SGK Toán 10 KNTT, {equipment_txt}, phiếu học tập 3 mức A/B/C."),
-            ("Đối với Học sinh", "SGK Toán 10 KNTT, vở ghi, dụng cụ học tập, máy tính cầm tay."),
-            ("Thời lượng tiết học", f"{plan.profile.duration_min} phút (đệm {plan.buffer_min} phút)"),
-            ("Sĩ số lớp", f"{plan.profile.class_size} học sinh"),
-            (
-                "Phân hóa 3 nhóm",
-                f"A — Hỗ trợ: {plan.profile.support_pct}% | B — Tiêu chuẩn: {plan.profile.standard_pct}% | C — Mở rộng: {plan.profile.extension_pct}%",
-            ),
-            (
-                "Lỗ hổng kiến thức cần ôn",
-                ", ".join(plan.profile.effective_learning_gaps) if plan.profile.effective_learning_gaps else "Không có",
-            ),
-        ]
-        body_parts.append("<table><tbody>")
-        for k, v in profile_rows:
-            body_parts.append(f"<tr><th>{_html_esc(k)}</th><td>{_html_esc(v)}</td></tr>")
-        body_parts.append("</tbody></table>")
+def _find_page_break(blocks: Sequence[_Block], layout: _Layout, breaks: Collection[_Break]) -> _Break | None:
+    """Return the first place that needs an explicit page break, or None when the layout is good.
 
-        # III. 4-column Progress table (5512 4-step cues) on a fresh page with its header
-        body_parts.append('<div class="pb">')
-        body_parts.append("<h2>III. TIẾN TRÌNH DẠY HỌC</h2>")
-        body_parts.append(
-            "<table><thead><tr><th>Hoạt động &amp; Thời gian</th><th>Hoạt động của Giáo viên (Chuyển giao &amp; Kết luận)</th><th>Hoạt động của Học sinh (Thực hiện &amp; Báo cáo)</th><th>Sản phẩm dự kiến</th></tr></thead><tbody>"
-        )
-        total_minutes = 0
-        for act in plan.activities:
-            total_minutes += act.minutes
-            if act.title and act.title.strip().lower() != (act.phase or "").strip().lower():
-                time_txt = f"{act.phase}\n{act.title}\n({act.minutes} phút)"
-            else:
-                time_txt = f"{act.phase}\n({act.minutes} phút)"
-            gv_txt = act.teacher_action or act.description
-            gv_html = rich_fn(gv_txt)
-            if act.teacher_action and act.description and act.description not in act.teacher_action:
-                gv_html += f"<br/><b>Mô tả chung:</b> {rich_fn(act.description)}"
-            hs_txt = act.student_action or "Thực hiện nhiệm vụ học tập theo hướng dẫn của giáo viên."
-            sp_txt = act.expected_product or "Hoàn thành phiếu học tập và thống nhất kết quả."
-            body_parts.append(
-                f"<tr><td><b>{rich_fn(time_txt)}</b></td><td>{gv_html}</td><td>{rich_fn(hs_txt)}</td><td>{rich_fn(sp_txt)}</td></tr>"
-            )
-        body_parts.append("</tbody></table>")
-        body_parts.append(
-            f'<p class="muted"><i>Tổng thời lượng hoạt động: {total_minutes} phút + Đệm: {plan.buffer_min} phút / Ngân sách tiết học: {plan.profile.duration_min} phút.</i></p>'
-        )
+    MuPDF may leave a heading alone at the bottom of a page, and it sometimes puts text below the page edge, where
+    nobody can see it. Every paragraph is therefore checked, and whatever is cut off starts a new page instead.
+    """
 
-        # IV. Live Pivot rules
-        if plan.pivot_rules:
-            body_parts.append("<h2>IV. PHƯƠNG ÁN ĐIỀU PHỐI LINH HOẠT (LIVE PIVOT)</h2><ul>")
-            body_parts.extend(f"<li>{rich_fn(rule)}</li>" for rule in plan.pivot_rules)
-            body_parts.append("</ul>")
+    def start_of(index: int) -> _Break:
+        while index > 0 and isinstance(previous := blocks[index - 1], _Para) and previous.keep_next:
+            index -= 1
+        return index, 0
 
-        rubric_rows = build_bloom_rubric(plan)
-        if rubric_rows:
-            body_parts.append("<h2>Rubric đánh giá nhanh theo 3 mức</h2>")
-            body_parts.append(
-                "<table><thead><tr><th>Mức độ</th><th>Bậc Bloom</th><th>Tiêu chí đánh giá</th><th>Định hướng tiếp theo</th></tr></thead><tbody>"
-            )
-            for row in rubric_rows:
-                body_parts.append(
-                    f"<tr><td><b>{_html_esc(row['level'])}</b></td><td>{_html_esc(row['bloom_range'])}</td>"
-                    f"<td>{_html_esc(row['criteria'])}</td><td>{_html_esc(row['next_step'])}</td></tr>"
-                )
-            body_parts.append("</tbody></table>")
-        body_parts.append("</div>")
+    def split_at(index: int, row: int) -> _Break:
+        block, start = blocks[index], start_of(index)
+        # A worksheet first tries to stay whole by starting on a new page.
+        whole = isinstance(block, _Box) and not block.page_break and start not in breaks and start != (0, 0)
+        return start if row < 2 or whole else (index, row)
 
-        # Embedded plots on a dedicated page so heading is never orphaned
-        if plot_entries:
-            body_parts.append('<div class="pb">')
-            body_parts.append("<h2>Hình vẽ / Đồ thị minh họa</h2>")
-            for idx, (caption, png_bytes) in enumerate(plot_entries, start=1):
-                if katex_mode:
-                    b64 = base64.b64encode(png_bytes).decode("ascii")
-                    img_tag = f'<img src="data:image/png;base64,{b64}" class="plot-img" />'
-                else:
-                    img_tag = f'<img src="plot_{idx}.png" width="380"/>'
-                body_parts.append(
-                    f'<p class="center">{img_tag}</p>'
-                    f'<p class="center muted"><i>{rich_fn(caption)}</i></p>'
-                )
-            body_parts.append("</div>")
-
-        # Differentiated tier worksheets (each on a fresh page)
-        if has_tiers:
-            for tier in TIER_ORDER:
-                items = grouped_tiers[tier]
-                if not items:
-                    continue
-                body_parts.append(
-                    _build_pdf_tier_section(
-                        plan,
-                        tier,
-                        items,
-                        page_break=True,
-                        for_student=False,
-                        source_display=source_display,
-                        rich_fn=rich_fn,
-                    )
-                )
+    found: list[_Break] = []
+    for above, below in zip(layout.pages, layout.pages[1:]):
+        if not above or not below:
+            continue
+        index, _, keep = above[-1]
+        next_index, next_row, next_keep = below[0]
+        if keep:
+            wanted = start_of(index)
+        elif next_row >= 2 and not next_keep:
+            wanted = split_at(next_index, next_row)
         else:
-            for idx, entry in enumerate(plan.worksheet):
-                heading = (
-                    f"PHIẾU HỌC TẬP — MỨC {TIER_LABELS[TIER_ORDER[idx]][0]} ({TIER_LABELS[TIER_ORDER[idx]][1].upper()})"
-                    if idx < len(TIER_ORDER)
-                    else f"PHIẾU HỌC TẬP — PHẦN {idx + 1}"
-                )
-                body_parts.append('<div class="pb">')
-                body_parts.append(f'<h1 class="center">{_html_esc(heading)}</h1>')
-                body_parts.append(f'<p class="center muted">Bài học: {_html_esc(clean_title)} · {_html_esc(source_display)}</p>')
-                body_parts.append(f"<p>{rich_fn(entry)}</p>")
-                body_parts.append("</div>")
+            continue
+        if wanted not in breaks and wanted != (0, 0):
+            found.append(wanted)
+            break
 
-        if plan.exit_ticket:
-            body_parts.append(
-                _build_pdf_exit_ticket_section(
-                    plan,
-                    for_student=False,
-                    source_display=source_display,
-                    rich_fn=rich_fn,
-                )
-            )
+    for index, block in enumerate(blocks):
+        for row, count in enumerate(_paragraph_counts(block)):
+            if layout.finished[index, row] < count:
+                wanted = split_at(index, row)
+                if wanted in breaks:
+                    # MuPDF ignores a break when the page above is exactly full, so move one more item down.
+                    wanted = split_at(index, row - 1) if row >= 3 else start_of(max(wanted[0] - 1, 0))
+                if wanted in breaks or wanted == (0, 0):
+                    raise ValueError(_TOO_TALL_MESSAGE)
+                return min([*found, wanted])
+    return found[0] if found else None
 
-        # Separate Teacher Answer Key page
-        body_parts.append('<div class="pb">')
-        body_parts.append('<h1 class="center">ĐÁP ÁN DÀNH CHO GIÁO VIÊN</h1>')
-        if plan.answer and not (has_tiers and _is_meta_placeholder_answer(plan.answer)):
-            body_parts.append(f"<h2>Đáp án trọng tâm chung</h2><p>{rich_fn(plan.answer)}</p>")
-        if has_tiers:
-            for tier in TIER_ORDER:
-                items = grouped_tiers[tier]
-                if not items:
-                    continue
-                code, label = TIER_LABELS[tier]
-                body_parts.append(f"<h2>Đáp án mức {_html_esc(code)} — {_html_esc(label)}</h2>")
-                for idx, (act, task) in enumerate(items, start=1):
-                    body_parts.append(
-                        f"<p><b>{idx}. [{rich_fn(act.title)}]</b> {rich_fn(task.answer)}</p>"
-                    )
-        if plan.exit_ticket:
-            body_parts.append("<h2>Đáp án Phiếu kiểm tra nhanh (Exit Ticket)</h2>")
-            for idx, item in enumerate(plan.exit_ticket, start=1):
-                body_parts.append(
-                    f"<p><b>{_html_esc(item.id or f'ET{idx}')} [{_html_esc(format_bloom_badge(item.bloom_level))}]:</b> {rich_fn(item.answer)}</p>"
-                )
 
-        source_ids = _collect_source_chunk_ids(plan)
-        if source_ids:
-            citation_pages = _resolve_citation_page_map(plan, lookup)
-            body_parts.append("<h2>Danh mục nguồn trích dẫn SGK</h2>")
-            body_parts.append(
-                "<table><thead><tr><th>Mã nguồn (chunk_id)</th><th>Vị trí học liệu</th><th>Trang in SGK</th></tr></thead><tbody>"
-            )
-            for cid in source_ids:
-                cid_txt, loc_txt, page_txt = _describe_source_chunk(cid, lookup, citation_pages)
-                body_parts.append(
-                    f"<tr><td>{_html_esc(cid_txt)}</td><td>{_html_esc(loc_txt)}</td><td>{_html_esc(page_txt)}</td></tr>"
-                )
-            body_parts.append("</tbody></table>")
-        body_parts.append("</div>")
+def _split_long_table(block: _Block, start: _Break, heights: Mapping[_Break, float]) -> set[_Break]:
+    """Break a table that starts on a new page wherever the next page begins: MuPDF hangs on longer tables."""
+    if not isinstance(block, _Table):
+        return set()
+    page_height = pymupdf.paper_rect("a4").height + _PDF_MARGINS[3] - _PDF_MARGINS[1] - 20
+    index, first_row = start
+    head = used = heights.get((index, 0), 0.0) + _ROW_PADDING
+    splits: set[_Break] = set()
+    for number in range(max(first_row, 1), len(block.rows) + 1):
+        height = heights.get((index, number), 0.0) + _ROW_PADDING
+        if used + height > page_height and used > head:
+            splits.add((index, number))
+            used = head
+        used += height
+    return splits
 
-    if katex_mode and katex_dist_dir is not None:
-        katex_url = katex_dist_dir.as_uri()
-        css = """
-@page { size: A4; margin: 14mm 14mm 15mm 14mm; }
-body { font-family: 'Times New Roman', 'DejaVu Serif', Georgia, serif; font-size: 10.5pt; line-height: 1.48; color: #172b23; margin: 0; }
-h1 { font-size: 14.5pt; color: #1b365d; margin: 0 0 6pt 0; break-after: avoid; }
-h2 { font-size: 12pt; color: #1f4e79; margin: 12pt 0 5pt 0; break-after: avoid; }
-h3 { font-size: 10.8pt; color: #2e5b88; margin: 9pt 0 4pt 0; break-after: avoid; }
-p { margin: 0 0 5pt 0; }
-ul { margin: 2pt 0 7pt 16pt; padding: 0; }
-li { margin: 0 0 3pt 0; }
-.center { text-align: center; }
-.muted { color: #526071; font-size: 9.2pt; }
-.student-line { margin: 6pt 0 8pt 0; }
-.write-line { color: #64748b; margin: 3pt 0; overflow: hidden; white-space: nowrap; }
-.pb { break-before: page; page-break-before: always; }
-.banner { padding: 7pt 10pt; margin: 8pt 0; border: 1px solid #cbd5e1; border-left: 3.5pt solid #1f4e79; background: #f8fafc; break-inside: avoid; }
-.banner.warn { border-color: #e6c38d; border-left: 3.5pt solid #d99b26; background: #fffbf2; }
-table { width: 100%; border-collapse: collapse; margin: 6pt 0 10pt 0; font-size: 9.4pt; }
-thead { display: table-header-group; }
-tr { break-inside: avoid; }
-th, td { border: 1px solid #cbd5e1; padding: 5pt 6pt; text-align: left; vertical-align: top; word-break: break-word; }
-th { border-bottom: 1.5pt solid #1b365d; background: #eef3f9; color: #1b365d; font-weight: bold; }
-.katex { font-size: 1.04em; }
-.katex-display-math { display: block; text-align: center; margin: 5pt 0; }
-.plot-img { max-width: 380pt; width: auto; height: auto; display: inline-block; }
-"""
-        katex_script = """
-<script>
-window.__katexReady = (function () {
-  if (typeof katex === 'undefined') return true;
-  document.querySelectorAll('.katex-math').forEach(function (el) {
-    var tex = el.getAttribute('data-tex') || '';
-    var displayMode = el.getAttribute('data-display') === '1';
-    try {
-      katex.render(tex, el, {
-        displayMode: displayMode,
-        throwOnError: true,
-        strict: 'ignore',
-        output: 'html'
-      });
-    } catch (_err) {
-      // Keep clean pre-rendered fallback HTML inside el on malformed TeX
-    }
-  });
-  return true;
-})();
-</script>
-"""
-        pdf_title = build_export_filename(plan, "pdf", include_answers=include_answers)
-        return (
-            f"<!doctype html><html><head><meta charset='utf-8'><title>{_html_esc(pdf_title)}</title>"
-            f'<link rel="stylesheet" href="{katex_url}/katex.min.css">'
-            f'<script src="{katex_url}/katex.min.js"></script>'
-            f"<style>{css}</style></head><body>{''.join(body_parts)}{katex_script}</body></html>"
-        )
 
-    css = """
-@font-face { font-family: 'VN'; src: url('DejaVuSans.ttf'); font-weight: normal; font-style: normal; }
-@font-face { font-family: 'VN'; src: url('DejaVuSans-Bold.ttf'); font-weight: bold; font-style: normal; }
-@font-face { font-family: 'VN'; src: url('DejaVuSans-Oblique.ttf'); font-weight: normal; font-style: italic; }
-body { font-family: 'VN', sans-serif; font-size: 9.8pt; line-height: 1.45; color: #172b23; }
-h1 { font-size: 14.5pt; color: #1b365d; margin: 0 0 6pt 0; }
-h2 { font-size: 11.8pt; color: #1f4e79; margin: 12pt 0 5pt 0; }
-h3 { font-size: 10.5pt; color: #2e5b88; margin: 9pt 0 4pt 0; }
-p { margin: 0 0 5pt 0; }
-ul { margin: 2pt 0 7pt 14pt; padding: 0; }
-li { margin: 0 0 3pt 0; }
-.center { text-align: center; }
-.muted { color: #526071; font-size: 9pt; }
-.student-line { margin: 6pt 0 8pt 0; }
-.write-line { color: #64748b; margin: 3pt 0; }
-.pb { page-break-before: always; }
-.banner { padding: 7pt 10pt; margin: 8pt 0; border: 1px solid #cbd5e1; border-left: 3.5pt solid #1f4e79; background: #ffffff; }
-.banner.warn { border-color: #e6c38d; border-left: 3.5pt solid #d99b26; background: #ffffff; }
-table { width: 100%; border-collapse: collapse; margin: 6pt 0 10pt 0; font-size: 9pt; }
-th, td { border: 1px solid #cbd5e1; padding: 5pt 6pt; text-align: left; vertical-align: top; }
-th { border-bottom: 1.5pt solid #1b365d; color: #1b365d; font-weight: bold; }
-"""
-    return f"<!doctype html><html><head><meta charset='utf-8'><style>{css}</style></head><body>{''.join(body_parts)}</body></html>"
+def _layout_pdf(
+    blocks: Sequence[_Block], archive: pymupdf.Archive, breaks: Collection[_Break]
+) -> _Layout:
+    """Draw the PDF once and record where everything landed."""
+    story = pymupdf.Story(html=_build_pdf_html(blocks, breaks), archive=archive)
+    buffer = io.BytesIO()
+    writer = pymupdf.DocumentWriter(buffer)
+    rect = pymupdf.paper_rect("a4")
+    area = rect + _PDF_MARGINS
+    layout = _Layout()
+    empty_pages = 0
+    more = 1
+    while more and empty_pages <= 5:  # MuPDF can add empty pages forever at a table row that does not fit
+        placed: list[_Placed] = []
+
+        def record(position) -> None:
+            index, row, *keep = position.id[1:].split("-")
+            key = (int(index), int(row))
+            _, top, _, bottom = position.rect
+            layout.heights[key] = max(layout.heights.get(key, 0.0), bottom - top)
+            if top < area.y1:
+                placed.append((*key, bool(keep)))
+            if position.open_close & 2 and bottom <= area.y1 + 1:
+                layout.finished[key] += 1
+
+        device = writer.begin_page(rect)
+        more, _ = story.place(area)
+        story.element_positions(record)
+        story.draw(device)
+        writer.end_page()
+        layout.pages.append(placed)
+        empty_pages = 0 if placed else empty_pages + 1
+    writer.close()
+    layout.pdf, layout.complete = buffer.getvalue(), not more
+    return layout
+
+
+def _repair_text_layer(doc: pymupdf.Document, characters: Collection[str]) -> None:
+    """Make copied and searched text use the characters that were written.
+
+    Fonts often draw two characters with one glyph (a space and a no-break space, for example), and MuPDF may
+    record the wrong one. ``characters`` lists everything that appears in the document.
+    """
+    ttf_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+    files = [*_pdf_fonts()[0].values(), ttf_dir / "STIXGeneral.ttf", ttf_dir / "STIXGeneralBol.ttf"]
+    fonts = {font.name: font for font in (pymupdf.Font(fontfile=str(path)) for path in files)}
+    done: set[int] = set()
+    for page in doc:
+        for xref, _, _, name, *_ in page.get_fonts():
+            font = fonts.get(name.split("+")[-1])
+            kind, value = doc.xref_get_key(xref, "ToUnicode")
+            if font is None or kind != "xref" or (target := int(value.split()[0])) in done:
+                continue
+            done.add(target)
+            # Keep MuPDF's entries for glyphs that shaping made, such as the "fi" ligature.
+            glyphs: dict[int, str] = {}
+            for first, last, code in _CMAP_ENTRY_RE.findall(doc.xref_stream(target).decode("latin-1")):
+                for offset in range(int(last or first, 16) - int(first, 16) + 1):
+                    glyphs[int(first, 16) + offset] = f"{int(code, 16) + offset:0{len(code)}x}"
+            # When two characters of the document share a glyph, the smaller code is the ordinary one.
+            for char in sorted(characters, reverse=True):
+                if glyph := font.has_glyph(ord(char)):
+                    glyphs[glyph] = char.encode("utf-16-be").hex()
+            lines = [f"<{glyph:04x}> <{code}>" for glyph, code in sorted(glyphs.items())]
+            groups = [lines[start : start + 100] for start in range(0, len(lines), 100)]
+            table = "\n".join(f"{len(group)} beginbfchar\n" + "\n".join(group) + "\nendbfchar" for group in groups)
+            doc.update_stream(target, _CMAP_TEMPLATE.replace("%TABLE%", table).encode("ascii"))
+
+
+def _render_pdf(blocks: Sequence[_Block]) -> bytes:
+    archive = pymupdf.Archive(os.path.join(matplotlib.get_data_path(), "fonts", "ttf"))
+    for face, path in _pdf_fonts()[0].items():
+        archive.add(Path(path).read_bytes(), f"{face}.ttf")
+    for idx, block in enumerate(blocks):
+        if isinstance(block, _Picture):
+            raw = bytes(block.png) if isinstance(block.png, (bytes, bytearray)) else Path(block.png).read_bytes()
+            archive.add(raw, f"plot_{idx}.png")
+
+    breaks: set[_Break] = set()
+    for _ in range(_MAX_LAYOUT_PASSES):
+        layout = _layout_pdf(blocks, archive, breaks)
+        wanted = _find_page_break(blocks, layout, breaks)
+        if wanted is None:
+            if not layout.complete:
+                raise ValueError(_TOO_TALL_MESSAGE)
+            break
+        # Each break moves everything below it, so later breaks have to be found again.
+        breaks = {item for item in breaks if item < wanted} | {wanted}
+        breaks |= _split_long_table(blocks[wanted[0]], wanted, layout.heights)
+    else:
+        raise ValueError(_TOO_TALL_MESSAGE)
+
+    doc = pymupdf.open(stream=layout.pdf, filetype="pdf")
+    try:
+        text = html.unescape(_build_pdf_html(blocks, breaks))
+        # MuPDF joins a letter and its accent into one glyph when the font has it, e.g. ā.
+        _repair_text_layer(doc, {*text, *unicodedata.normalize("NFC", text)})
+        doc.subset_fonts()
+        return doc.tobytes(garbage=4, deflate=True)
+    finally:
+        doc.close()
 
 
 def export_pdf(
@@ -2203,62 +2093,11 @@ def export_pdf(
     plot_images: Sequence[Path | str | bytes | tuple[str, Path | str | bytes]] | None = None,
     auto_render_plots: bool = True,
 ) -> bytes:
-    """Export ``LessonPlan`` to a compact A4 PDF (offline KaTeX via Chromium, PyMuPDF fallback)."""
+    """Export ``LessonPlan`` to an A4 PDF with the same blocks as the DOCX edition."""
     if not include_answers:
         plan = student_safe_plan(plan)
     lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
-    plot_entries = _resolve_plot_entries(
-        plan,
-        include_answers=include_answers,
-        plot_images=plot_images,
-        auto_render_plots=auto_render_plots,
+    plots = _resolve_plot_entries(
+        plan, include_answers=include_answers, plot_images=plot_images, auto_render_plots=auto_render_plots
     )
-
-    if is_chromium_katex_available():
-        katex_dir = find_katex_dist_dir()
-        if katex_dir is not None:
-            katex_html = _build_pdf_html(
-                plan,
-                include_answers=include_answers,
-                lookup=lookup,
-                plot_entries=plot_entries,
-                use_katex=True,
-                katex_dist_dir=katex_dir,
-            )
-            pdf_bytes = render_html_to_pdf_chromium(katex_html)
-            if pdf_bytes and pdf_bytes.startswith(b"%PDF-"):
-                return pdf_bytes
-            logger.warning("Falling back to PyMuPDF Story PDF renderer.")
-
-    html_doc = _build_pdf_html(
-        plan,
-        include_answers=include_answers,
-        lookup=lookup,
-        plot_entries=plot_entries,
-        use_katex=False,
-    )
-
-    ttf_dir = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
-    archive = pymupdf.Archive(ttf_dir)
-    for idx, (_caption, png_bytes) in enumerate(plot_entries, start=1):
-        archive.add(png_bytes, f"plot_{idx}.png")
-
-    story = pymupdf.Story(html=html_doc, archive=archive)
-    raw_buf = io.BytesIO()
-    writer = pymupdf.DocumentWriter(raw_buf)
-    rect = pymupdf.paper_rect("a4")
-    where = rect + (40, 40, -40, -40)
-    more = 1
-    while more:
-        dev = writer.begin_page(rect)
-        more, _ = story.place(where)
-        story.draw(dev)
-        writer.end_page()
-    writer.close()
-
-    doc = pymupdf.open(stream=raw_buf.getvalue(), filetype="pdf")
-    try:
-        doc.subset_fonts()
-        return doc.tobytes(garbage=4, deflate=True)
-    finally:
-        doc.close()
+    return _render_pdf(_plan_blocks(plan, include_answers=include_answers, lookup=lookup, plots=plots))
