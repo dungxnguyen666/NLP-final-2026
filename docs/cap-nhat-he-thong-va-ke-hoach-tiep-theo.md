@@ -8,7 +8,7 @@
 
 - TV4 đã rà soát toàn dự án và sửa lỗi ở cả phần của các thành viên khác. Mọi thay đổi nằm trong nhánh `hao`.
 - Hệ thống có thêm bước **giải lại mọi câu mà không xem đáp án**, vì đáp án sai là lỗi nghiêm trọng nhất với giáo viên.
-- **B5, phương pháp đề xuất của nhóm, đứng đầu với 14,14/15**, trên B3 (13,29), B2 (13,24), B4 (13,14) và B1 (12,00). Mỗi phương pháp có 24 giáo án, điểm là trung bình của 3 lần chấm.
+- **B5, phương pháp đề xuất của nhóm, đứng đầu với 14,14/15**, trên B3 (13,29), B2 (13,24), B4 (13,14) và B1 (12,00). Mỗi phương pháp có 24 giáo án.
 - B5 cũng có ít đáp án sai nhất (5/144 câu) và chỉ 3/144 câu sai mà không có cảnh báo.
 - Nhóm không có giáo viên Toán để chấm giáo án, nên điểm do giám khảo AI chấm và được ghi là hạn chế. Việc còn lại là báo cáo, slide và tập demo.
 
@@ -91,10 +91,10 @@ So với thiết kế nhiều tác tử ban đầu, B5 có ba cải tiến:
 
 ### 4.2. Thiết lập
 
-- **Dữ liệu:** 8 bài học × 3 hồ sơ lớp (A, B, C) = 24 giáo án cho mỗi phương pháp, tổng cộng 120 giáo án. Bộ bài này cũng được dùng để phân tích lỗi trong quá trình phát triển B5; riêng hồ sơ C chưa từng được dùng.
-- **Mô hình sinh giáo án:** `gpt-oss-120b` cho cả năm phương pháp, cùng yêu cầu đầu ra và cùng mục tiêu bài học.
-- **Chấm điểm:** giám khảo AI `gpt-4.1-mini` chấm mù theo rubric 15 tiêu chí, chia đều ba nhóm. Mỗi giáo án được chấm 3 lần, điểm là trung bình. Một đáp án tính là sai khi ít nhất 2 trên 3 lần chấm kết luận sai.
-- **Kiểm định:** hoán vị dấu theo bài học, hiệu chỉnh Holm cho bốn phép so sánh.
+- **Dữ liệu.** Bộ đánh giá gồm 8 bài học và 3 hồ sơ lớp (A, B, C), tức 24 giáo án cho mỗi phương pháp và 120 giáo án tất cả. Hồ sơ A có nhiều học sinh cần hỗ trợ, hồ sơ B cân bằng, hồ sơ C có nhiều học sinh khá giỏi. Với 8 bài này, hồ sơ A và B cũng được dùng để phân tích lỗi khi phát triển B5, còn hồ sơ C chỉ dùng để đánh giá.
+- **Điều kiện chung.** Cả năm phương pháp dùng cùng mô hình `gpt-oss-120b`, cùng mục tiêu bài học, cùng hồ sơ lớp, cùng yêu cầu đầu ra và cùng bộ kiểm tra cuối.
+- **Chấm điểm.** Giám khảo AI `gpt-4.1-mini` chấm theo rubric 15 tiêu chí, chia đều ba nhóm, và không biết giáo án thuộc phương pháp nào. Điểm của mỗi giáo án là trung bình ba lần chấm độc lập. Một đáp án tính là sai khi đa số các lần chấm kết luận sai.
+- **Kiểm định.** Nhóm dùng kiểm định hoán vị dấu theo bài học và hiệu chỉnh Holm cho bốn phép so sánh.
 
 ### 4.3. Kết quả
 
@@ -106,6 +106,14 @@ So với thiết kế nhiều tác tử ban đầu, B5 có ba cải tiến:
 | B4 | 4,31 | 4,33 | 4,50 | 13,14 | 14/144 | 13/144 | 79,2% |
 | B1 | 3,26 | 4,31 | 4,43 | 12,00 | 22/144 | 17/144 | 0% |
 
+| Phương pháp | Hồ sơ A | Hồ sơ B | Hồ sơ C (chỉ đánh giá) |
+|---|---:|---:|---:|
+| **B5** | **13,83** | **14,54** | **14,04** |
+| B3 | 13,13 | 13,17 | 13,58 |
+| B2 | 12,96 | 13,46 | 13,29 |
+| B4 | 12,46 | 13,38 | 13,58 |
+| B1 | 11,71 | 12,42 | 11,88 |
+
 | So sánh | Chênh lệch | p | p sau hiệu chỉnh Holm |
 |---|---:|---:|---:|
 | B5 − B1 | +2,14 | 0,008 | 0,031 |
@@ -115,7 +123,9 @@ So với thiết kế nhiều tác tử ban đầu, B5 có ba cải tiến:
 
 ### 4.4. Thảo luận
 
-- **Chất lượng chung.** B5 có điểm trung bình cao nhất ở cả ba nhóm tiêu chí và ở cả ba hồ sơ lớp (A: 13,83; B: 14,54; C: 14,04). B5 hơn các phương pháp khác từ 0,85 đến 2,14 điểm. Chênh lệch với B1 có ý nghĩa thống kê sau hiệu chỉnh. Với B2, B3 và B4, B5 cao hơn khoảng 1 điểm nhưng cỡ mẫu 8 bài chưa đủ để khẳng định chắc chắn.
+- **Chất lượng chung.** B5 có điểm trung bình cao nhất ở cả ba nhóm tiêu chí và ở cả ba hồ sơ lớp, hơn các phương pháp khác từ 0,85 đến 2,14 điểm. Chênh lệch với B1 có ý nghĩa thống kê sau hiệu chỉnh. Với B2, B3 và B4, B5 cao hơn khoảng 1 điểm nhưng cỡ mẫu 8 bài chưa đủ để khẳng định chắc chắn.
+- **Khả năng tổng quát.** Trên hồ sơ C, phần chỉ dùng để đánh giá, B5 vẫn đạt điểm cao nhất (14,04 so với 13,58 của B3 và B4). Khoảng cách ở đây hẹp hơn trên hồ sơ A và B.
+- **Tác dụng của khâu kiểm chứng.** B4 và B5 có chung phần phân tích chương trình và soạn bài. Khi thêm cụm kiểm tra, phản biện, sửa lỗi và tổ trưởng chuyên môn, điểm tăng từ 13,14 lên 14,14 và số đáp án sai giảm từ 14 xuống 5.
 - **Độ đúng của đáp án.** B5 có ít đáp án sai nhất. Trong 5 đáp án sai, hệ thống tự cảnh báo 2, nên còn 3 câu trên 144 có thể đến tay giáo viên mà không có cảnh báo. Phân tích bổ sung bằng kiểm định Fisher trên các câu sai không được cảnh báo cho p ≈ 0,002 so với B1, 0,02 so với B4, 0,22 so với B2 và 0,34 so với B3.
 - **Kiểm tra bắt buộc.** B5 và B3 cùng đạt 91,7%, cao nhất trong năm phương pháp. B1 không được cấp SGK nên luôn trượt phần trích dẫn.
 - **Nhãn kiểm chứng.** 6/24 giáo án B5 đạt `VERIFIED`, 18/24 mang nhãn cần giáo viên rà soát. Không giáo án `VERIFIED` nào có đáp án bị chấm sai.

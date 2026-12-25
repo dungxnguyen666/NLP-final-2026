@@ -191,7 +191,7 @@ Khi đọc kết quả:
 ## Giới hạn
 
 - **Chưa có giáo viên chấm.** Nhóm không mời được giáo viên Toán, nên điểm giáo án do giám khảo AI (`gpt-4.1-mini`) chấm mù theo rubric 15 tiêu chí. Giám khảo AI có thể chấm sai, và nhóm chưa tính được độ đồng thuận với người chấm (Cohen's kappa, Spearman).
-- **Quy mô đo nhỏ.** So sánh B1–B5 dùng 8 bài học và 3 hồ sơ lớp (A, B, C), tổng cộng 120 giáo án. 8 bài này cũng được dùng để phân tích lỗi khi phát triển B5.
+- **Quy mô đo nhỏ.** So sánh B1–B5 dùng 8 bài học và 3 hồ sơ lớp (A, B, C), tổng cộng 120 giáo án. Hồ sơ A và B của các bài này cũng được dùng để phân tích lỗi khi phát triển B5, hồ sơ C chỉ dùng để đánh giá.
 - **B5 chậm và tốn hơn.** Mỗi giáo án mất khoảng 2 phút và 49.000 token, so với 48 giây và 29.000 token của B3.
 - **SymPy chỉ kiểm được một phần.** Bài chứng minh, bài toán lời văn và lời giải mở nằm ngoài các dạng được hỗ trợ. Các câu đó do AI giải lại, nên giáo viên vẫn cần duyệt trước khi dùng.
 - **Tiết 90 phút còn đơn giản.** Hệ thống kéo dài 4 hoạt động cho đủ thời gian, chưa chia thành hai tiết, và có thể đặt câu hỏi thiếu số liệu cụ thể.
