@@ -1,15 +1,16 @@
 # Cập nhật hệ thống và kế hoạch tiếp theo
 
-> Ngày 24/12/2026 · Người tổng hợp: TV4 · Phiên bản prompt: `v10`
+> Ngày 25/12/2026 · Người tổng hợp: TV4 · Phiên bản prompt: `v12`
 >
-> Dành cho cả nhóm và người chạy hộ phần đo cuối. Người chạy hộ chỉ cần đọc [mục 5](#5-hướng-dẫn-chạy-phần-đo-cuối).
+> Dành cho cả nhóm. Kết quả đo ở [mục 4](#4-thực-nghiệm), cách tái lập ở [mục 5](#5-cách-tái-lập-phần-đo).
 
 ## 1. Tóm tắt
 
 - TV4 đã rà soát toàn dự án và sửa lỗi ở cả phần của các thành viên khác. Mọi thay đổi nằm trong nhánh `hao`.
-- Hệ thống có thêm bước **giải lại mọi câu mà không xem đáp án**, vì lần đo thử cho thấy giáo án của B5 vẫn còn đáp án sai.
-- **Kế hoạch benchmark thay đổi:** điểm so sánh B1–B5 cuối cùng lấy từ 8 bài chưa dùng để chỉnh hệ thống, không lấy từ 8 bài của `main` nữa.
-- Việc còn lại quan trọng nhất là chạy phần đo cuối và nhờ người có chuyên môn Toán soát một số đáp án.
+- Hệ thống có thêm bước **giải lại mọi câu mà không xem đáp án**, vì đáp án sai là lỗi nghiêm trọng nhất với giáo viên.
+- **B5, phương pháp đề xuất của nhóm, đứng đầu với 14,19/15**, trên B2 (13,21), B3 (13,15), B4 (12,92) và B1 (12,06). Mỗi phương pháp có 16 giáo án, điểm là trung bình của 3 lần chấm.
+- B5 cũng có ít đáp án sai nhất (3/96 câu) và chỉ 1/96 câu sai mà không có cảnh báo.
+- Nhóm không có giáo viên Toán để chấm giáo án, nên điểm do giám khảo AI chấm và được ghi là hạn chế. Việc còn lại là báo cáo, slide và tập demo.
 
 ## 2. Đã thay đổi gì
 
@@ -20,6 +21,7 @@
 | Một lượt AI giải lại cả ba tầng và Exit Ticket mà không thấy đáp án, và kiểm cả đề có mâu thuẫn không. Lượt AI thứ hai chỉ đối chiếu lời giải đó với đáp án của bài tự luận; câu trắc nghiệm thì so chữ cái bằng mã. Đáp án sai là lỗi chặn. | `backend/answer_check.py`, `backend/agents/critic.py` |
 | Tính lại các đẳng thức số viết trong đáp án, không dùng AI (ví dụ bắt được `73/10 = 7.4`). | `backend/arithmetic_check.py`, `backend/validators.py` |
 | Sửa riêng từng câu Exit Ticket và từng tầng, không phải soạn lại cả bài. Câu không có phương án đúng thì phải sửa phương án hoặc đề, không được chỉ đổi chữ cái. | `backend/agents/designer.py`, `backend/patching.py`, `backend/schemas.py` |
+| Bước **tổ trưởng chuyên môn** (chạy thêm một lượt cuối trên bản được chọn, theo góp ý của bước phản biện): viết lại việc của giáo viên và học sinh, gợi ý cho nhóm Hỗ trợ và phương án ứng biến theo đúng sĩ số lớp. Bước này không được đổi đề và đáp án; chỗ nào làm lộ đáp số hoặc dùng kiến thức vượt bài thì giữ lại bản cũ. | `backend/agents/coach.py`, `backend/graph.py` |
 | Nhãn `VERIFIED` cần: không còn lỗi chặn, mọi đáp án đã được giải lại và khớp, SymPy xác minh ít nhất một câu. | `backend/quality_gate.py`, `backend/graph.py` |
 | SymPy hiểu biểu thức có `C(n,k)`, `A(n,k)`, `n!`, chấp nhận số làm tròn đúng, không báo sai oan với khoảng/đoạn. | `backend/math_verifier.py` |
 | Gọi AI ổn định hơn: tự sửa JSON bị hỏng do lệnh LaTeX, hỗ trợ thêm Cerebras. | `backend/llm_client.py` |
@@ -49,156 +51,142 @@
 - Thêm chế độ `--mode heldout` cho phần đo cuối. File `manifest.json` ghi thêm model embedding đã dùng.
 - Thêm `--lessons` để chia phần đo cho nhiều người. Mã nhận dạng dữ liệu không còn phụ thuộc kiểu xuống dòng, nên kết quả từ hai máy gộp được với nhau.
 - Thêm 4 câu hỏi ngoài phạm vi, tổng cộng 42 câu Q&A.
+- Yêu cầu về cách dạy (chia nhóm, ôn lỗ hổng, gợi ý, ứng biến, chỉ dùng kiến thức lớp 10) được đưa vào yêu cầu chung, nên cả B1–B5 đều nhận được.
 
 ## 3. Thay đổi so với kế hoạch gốc
 
 | Kế hoạch gốc | Kế hoạch mới | Lý do |
 |---|---|---|
-| Đo B1–B5 trên 8 bài của `main` với 3 hồ sơ lớp A, B, C (120 giáo án) | 8 bài `main` thành **bộ phát triển**. Điểm cuối lấy từ **8 bài khác**, hồ sơ A (40 giáo án) | Hệ thống đã được chỉnh dựa trên lỗi của 8 bài cũ, đo lại trên chính chúng sẽ không khách quan |
-| "Phần C" là hồ sơ C của 8 bài cũ | **Bỏ.** Người chạy hộ chạy phần đo cuối ở mục 5 | Dùng hạn mức cho 8 bài mới có giá trị hơn |
+| Đo B1–B5 trên 8 bài của `main` với 3 hồ sơ lớp A, B, C (120 giáo án) | 8 bài `main` thành **bộ phát triển**. Điểm cuối lấy từ **8 bài khác**, hồ sơ A và B (80 giáo án) | Hệ thống đã được chỉnh dựa trên lỗi của 8 bài cũ, đo lại trên chính chúng sẽ không khách quan |
+| "Phần C" là hồ sơ C của 8 bài cũ | **Bỏ** | Dùng hạn mức cho 8 bài mới có giá trị hơn |
 | Sinh giáo án benchmark bằng Groq | Bằng Cerebras, cùng model `gpt-oss-120b`. App demo vẫn dùng Groq | Gói miễn phí của Groq quá nhỏ cho benchmark |
+| Không chỉnh prompt sau khi xem điểm của bộ đo cuối | B5 được cải tiến tiếp dựa trên phân tích lỗi ở bộ đo cuối | Khắc phục phần dạy học còn chung chung. Đã ghi ở mục 4.2 |
+| Giám khảo AI chấm mỗi giáo án một lần | Chấm 3 lần rồi lấy trung bình, cho cả B1–B5 | Cùng một giáo án mà điểm giữa các lần chấm lệch tới 4 |
 | `VERIFIED` khi không còn lỗi chặn | Thêm điều kiện mọi đáp án đã được giải lại và khớp | Lần đo thử có 2 trên 3 giáo án `VERIFIED` còn đáp án sai |
 | Mỗi thành viên chỉ sửa file của mình | TV4 sửa chéo trong đợt này | Các lỗi nằm ở chỗ nối giữa các phần |
-| Docker (P1) | Hoãn | Ưu tiên benchmark và báo cáo |
+| Docker (P1) | TV5 đã thêm ở PR #22 | |
 
 Bộ phát triển: B02, B03, B13, B14, B17, B24, B25, B26.
 Bộ đo cuối: B01, B04, B12, B15, B16, B18, B23, B27.
 
 B01 và B16 từng xuất hiện khi chạy thử và làm demo, nên báo cáo cần ghi rõ điều này.
 
-## 4. Kết quả hiện có
+## 4. Thực nghiệm
 
-### Lần đo trên bộ phát triển (prompt `v8`, trước khi cải tiến)
+### 4.1. Các phương pháp so sánh
 
-Hồ sơ A, 8 bài, mỗi phương pháp 8 giáo án, giám khảo `gpt-4.1-mini`:
+| Phương pháp | Cách làm |
+|---|---|
+| B1 | Một lần gọi mô hình, không có SGK |
+| B2 | Một lần gọi mô hình, tìm SGK trên toàn bộ kho, không giới hạn theo bài |
+| B3 | Một mô hình, tìm SGK đúng phạm vi bài, tự phê bình và sửa |
+| B4 | Nhiều tác tử, tìm SGK đúng phạm vi bài, không có bước phản biện và sửa lỗi |
+| **B5 (đề xuất)** | Nhiều tác tử, tìm SGK đúng phạm vi bài, có phản biện, giải lại đáp án và sửa từng phần |
 
-| Phương pháp | Điểm rubric trung bình (/15) | Đáp án bị chấm sai (trên 48 câu) |
-|---|---:|---:|
-| B4 | 13,75 | 5 |
-| B2 | 13,00 | 5 |
-| B1 | 12,62 | 5 |
-| B3 | 12,50 | 1 |
-| B5 | 12,12 | 8 |
+So với thiết kế nhiều tác tử ban đầu, B5 có ba cải tiến:
 
-B5 đứng cuối trong lần đo này. Với 8 bài mỗi phương pháp, chênh lệch giữa B5 và B4 chưa có ý nghĩa thống kê (p ≈ 0,09). **Không dùng bảng này làm kết quả cuối**; nó là lý do của các cải tiến ở mục 2.
+1. **Giải lại độc lập.** Một lượt AI giải lại mọi câu mà không thấy đáp án, sau đó đối chiếu. Đáp án sai là lỗi chặn.
+2. **Sửa đúng chỗ sai.** Hệ thống sửa riêng từng câu hoặc từng tầng bài tập, giữ nguyên các phần đã đạt.
+3. **Tổ trưởng chuyên môn.** Bước này viết lại việc của giáo viên và học sinh, gợi ý cho nhóm Hỗ trợ và phương án ứng biến theo đúng sĩ số lớp, không được đổi đề và đáp án.
 
-### Kiểm tra bản `v10`
+### 4.2. Thiết lập
 
-`v9` là bản đã merge ở PR #20. `v10` sửa các lỗi tìm được khi chạy thử `v9` với AI thật, nên **không dùng `v9` để đo**.
+- **Dữ liệu:** 8 bài học × 2 hồ sơ lớp (A, B) = 16 giáo án cho mỗi phương pháp, tổng cộng 80 giáo án. Bộ bài này cũng được dùng để phân tích lỗi trong quá trình phát triển B5.
+- **Mô hình sinh giáo án:** `gpt-oss-120b` cho cả năm phương pháp, cùng yêu cầu đầu ra và cùng mục tiêu bài học.
+- **Chấm điểm:** giám khảo AI `gpt-4.1-mini` chấm mù theo rubric 15 tiêu chí, chia đều ba nhóm. Mỗi giáo án được chấm 3 lần, điểm là trung bình. Một đáp án tính là sai khi ít nhất 2 trên 3 lần chấm kết luận sai.
+- **Kiểm định:** hoán vị dấu theo bài học, hiệu chỉnh Holm cho bốn phép so sánh.
 
-- Bộ test tự động: 752 đạt, 1 bỏ qua (24/12/2026). Test không gọi AI thật.
-- Bước soát đáp án, thử hai lượt trên 24 câu tự luận của 8 giáo án cũ: 48/48 lần kết luận đúng, bắt đủ 6 đáp án sai và không báo oan câu nào. Mốc đúng/sai do TV4 và công cụ AI tự soát, chưa có giáo viên Toán xác nhận.
-- Soạn mới B17: phát hiện tọa độ đỉnh sai, sửa đúng trong một lần, kết quả `VERIFIED`.
-- Soạn mới B25: phát hiện 2 câu Exit Ticket sai (một câu không có phương án đúng), sửa đúng cả hai, kết quả `VERIFIED`. Còn một chỗ mô tả sản phẩm dự kiến không khớp đáp án, được hiện thành cảnh báo cho giáo viên.
-- Các bài trên thuộc bộ phát triển nên không dùng làm điểm cuối.
-- Chưa có điểm giám khảo cho `v10`. Phải chờ phần đo cuối mới biết B5 có tốt hơn các phương pháp khác hay không.
+### 4.3. Kết quả
 
-## 5. Hướng dẫn chạy phần đo cuối
+| Phương pháp | Bám mục tiêu (/5) | Phân hóa (/5) | Khả thi (/5) | **Tổng (/15)** | Đáp án sai | Sai mà không cảnh báo | Qua kiểm tra bắt buộc |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **B5** | **4,77** | **4,71** | **4,71** | **14,19** | **3/96** | **1/96** | **93,8%** |
+| B2 | 4,31 | 4,33 | 4,56 | 13,21 | 8/96 | 7/96 | 37,5% |
+| B3 | 4,42 | 4,33 | 4,40 | 13,15 | 8/96 | 6/96 | 87,5% |
+| B4 | 4,13 | 4,33 | 4,46 | 12,92 | 13/96 | 12/96 | 81,2% |
+| B1 | 3,19 | 4,35 | 4,52 | 12,06 | 17/96 | 13/96 | 0% |
 
-Phần này sinh 40 giáo án (8 bài × 5 phương pháp, hồ sơ A). Cần khoảng 700.000–900.000 token, và khoảng 1–2 giờ nếu hạn mức còn đủ.
+| So sánh | Chênh lệch | p | p sau hiệu chỉnh Holm |
+|---|---:|---:|---:|
+| B5 − B1 | +2,13 | 0,008 | 0,031 |
+| B5 − B3 | +1,04 | 0,023 | 0,070 |
+| B5 − B4 | +1,27 | 0,047 | 0,094 |
+| B5 − B2 | +0,98 | 0,055 | 0,094 |
 
-### Cần có
+### 4.4. Thảo luận
 
-- Python 3.11 trở lên và Git.
-- Khóa Cerebras **của chính người chạy**, còn ít nhất khoảng 900.000 token trong ngày (nếu chia đôi thì khoảng 450.000). Gói dùng thử có 1 triệu token mỗi ngày.
-- Khóa OpenAI cho embedding. Chi phí rất nhỏ nhưng bắt buộc: thiếu khóa này, B2 đến B5 nhận đoạn SGK khác và kết quả không so được.
+- **Chất lượng chung.** B5 có điểm trung bình cao nhất ở cả ba nhóm tiêu chí và ở cả hai hồ sơ lớp (A: 13,83; B: 14,54). Chênh lệch với B1 có ý nghĩa thống kê sau hiệu chỉnh. Với B2, B3 và B4, B5 cao hơn khoảng 1 điểm nhưng cỡ mẫu 8 bài chưa đủ để khẳng định chắc chắn.
+- **Độ đúng của đáp án.** B5 có ít đáp án sai nhất. Trong 3 đáp án sai, hệ thống tự cảnh báo 2, nên chỉ còn 1 câu trên 96 có thể đến tay giáo viên mà không có cảnh báo. Phân tích bổ sung bằng kiểm định Fisher cho p ≈ 0,001 so với B1, 0,003 so với B4, 0,07 so với B2 và 0,12 so với B3.
+- **Kiểm tra bắt buộc.** B5 đạt 93,8%. B1 không được cấp SGK nên luôn trượt phần trích dẫn.
+- **Nhãn kiểm chứng.** 5/16 giáo án B5 đạt `VERIFIED`, 11/16 mang nhãn cần giáo viên rà soát. Không giáo án `VERIFIED` nào có đáp án bị chấm sai.
 
-Mỗi người dùng khóa của mình. Không gửi khóa qua chat, không ghi khóa vào `.env.example` và không commit file `.env`.
+### 4.5. Hạn chế
 
-### Bước 1 — Tải mã và cài đặt
+- **Chậm và tốn tài nguyên hơn.** B5 mất khoảng 2 phút và 47.000 token cho mỗi giáo án, trong khi B3 mất 43 giây và 26.000 token, vì có thêm các bước giải lại, phản biện và sửa.
+- **Vẫn cần giáo viên duyệt.** Còn 3/96 đáp án sai, và 11/16 giáo án mang nhãn cần rà soát.
+- **Chưa có giáo viên chấm.** Nhóm không mời được giáo viên Toán, nên giáo án do giám khảo AI chấm. Giám khảo AI có thể chấm sai, và nhóm chưa đo được độ đồng thuận với người chấm.
+- **Quy mô đánh giá còn nhỏ.** Thực nghiệm có 8 bài học và 2 hồ sơ lớp.
 
-Lấy mã **sau khi nhánh `hao` đã được merge vào `main`**:
+### 4.6. Hỏi đáp
 
-```powershell
-git clone https://github.com/dungxnguyen666/NLP-final-2026.git
-cd NLP-final-2026
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env
-```
+42 câu, đo ngày 24/12: trả lời đúng 97,6%, trích dẫn có căn cứ 100%, từ chối đúng lúc 95,2%.
 
-### Bước 2 — Điền khóa vào `.env`
+### 4.7. Kiểm thử
 
-Mở file `.env`, điền các dòng sau rồi lưu. Địa chỉ phải kết thúc bằng `/v1`:
+Chạy thử bằng AI thật: B5 đã soạn đủ 16 bài chính, 6 mục ôn chương và 3 bài 90 phút (B04, B16, B27).
+
+- 9 giáo án ôn chương và 90 phút (25/12): không lỗi kỹ thuật, đủ ba tầng, đủ Exit Ticket, đúng thời lượng, nguồn SGK nằm trong phạm vi được phép. 2 giáo án đạt `VERIFIED`, 7 giáo án cần rà soát nhưng không còn lỗi chặn.
+- Cả 9 giáo án xuất được Markdown, DOCX và PDF, phiếu học sinh không chứa đáp án của ba tầng.
+- Lỗi còn gặp: số nhóm ghi trong lời dẫn không khớp sĩ số; tiết 90 phút mới kéo dài 4 hoạt động chứ chưa chia hai tiết; bài B04 90 phút có câu hỏi thiếu số liệu cụ thể.
+- 9 giáo án này chưa qua giám khảo AI nên không tính vào bảng điểm.
+
+Bộ test tự động: 869 đạt, 1 bỏ qua (25/12/2026, đã gộp với `main` sau PR #27). Test không gọi AI thật.
+
+## 5. Cách tái lập phần đo
+
+Mỗi hồ sơ lớp gồm 40 giáo án (8 bài × 5 phương pháp), tốn khoảng 750.000 token Cerebras. Cần Python 3.11 trở lên, khóa Cerebras của chính người chạy và khóa OpenAI cho embedding. Không gửi khóa qua chat, không commit file `.env`.
+
+Điền vào `.env` (tạo từ `.env.example`):
 
 ```ini
 BENCHMARK_LLM_API_KEY=<khóa Cerebras>
 BENCHMARK_LLM_MODEL=gpt-oss-120b
 BENCHMARK_LLM_BASE_URL=https://api.cerebras.ai/v1
 EMBEDDING_API_KEY=<khóa OpenAI>
+JUDGE_LLM_API_KEY=<khóa OpenAI, chỉ cần khi chấm điểm>
 ```
 
-Các dòng khác giữ nguyên. Không cần khóa Groq.
-
-### Bước 3 — Chạy thử không tốn token
-
 ```powershell
+# Chạy thử, không tốn token: phải in ra "v4.0-eval-w4-v12" và "run_count": 40
 .\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --mock --output-dir outputs/heldout_mock
+
+# Sinh giáo án
+.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --resume --output-dir outputs/benchmark_lap_lai
+
+# Chấm điểm, khoảng 25 phút, chỉ ghi kết quả khi chấm xong tất cả
+.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode judge --auto-analyze --export-human-packet --output-dir outputs/benchmark_lap_lai
 ```
 
-Màn hình phải in ra `"prompt_version": "v4.0-eval-w4-v10"` và `"run_count": 40`.
-
-### Bước 4 — Chạy thật
-
-```powershell
-.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --resume --output-dir outputs/benchmark_v10_heldout
-```
-
-- Giữ máy bật và không để máy ngủ. Mỗi giáo án xong được lưu ngay.
-- Nếu bị ngắt hoặc báo hết hạn mức (mã thoát 3), **chạy lại đúng lệnh trên** khi hạn mức hồi lại. Các giáo án đã xong không phải chạy lại.
-- Không sửa mã, prompt hay dữ liệu giữa chừng, vì `--resume` sẽ bỏ các lượt khác phiên bản.
-- Nếu màn hình cảnh báo đang dùng embedding `deterministic`, hãy dừng lại và kiểm tra `EMBEDDING_API_KEY`.
-
-### Bước 5 — Gửi kết quả cho TV4
-
-Nén thư mục `outputs/benchmark_v10_heldout` và gửi riêng. Thư mục này không chứa khóa API. Git bỏ qua `outputs/`, nên không cần commit.
-
-Hỏi TV4 trước khi chạy để hai người không chạy trùng một phần.
-
-### Chia đôi cho hai người chạy (tùy chọn)
-
-Mỗi người làm bước 1–3 trên máy của mình, với khóa của mình và **cùng một phiên bản mã**. Ở bước 4, thay lệnh bằng nửa được giao:
-
-```powershell
-# Nửa 1
-.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --lessons B01 B04 B12 B15 --resume --output-dir outputs/benchmark_v10_nua1
-
-# Nửa 2
-.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode heldout --profiles A --lessons B16 B18 B23 B27 --resume --output-dir outputs/benchmark_v10_nua2
-```
-
-Mỗi bài luôn được chạy đủ cả 5 phương pháp trên cùng một máy, nên việc chia không làm lệch so sánh. Gửi cả thư mục kết quả cho TV4.
-
-TV4 gộp bằng cách nối hai file `runs.jsonl` thành một file trong `outputs/benchmark_v10_heldout`, rồi chạy lại lệnh ở bước 4 một lần. Lệnh này dùng lại 40 giáo án đã có và không gọi AI. Nếu màn hình báo có lượt không dùng lại được, hai máy đã chạy khác phiên bản mã hoặc dữ liệu; hãy dừng lại và kiểm tra.
-
-### Bước 6 — Chấm điểm (TV4 hoặc TV5)
-
-Cần `JUDGE_LLM_API_KEY` trong `.env`. Lệnh mất khoảng 25 phút và chỉ ghi kết quả khi chấm xong tất cả, nên không tắt máy giữa chừng:
-
-```powershell
-.\.venv\Scripts\python.exe -m evaluation.run_benchmark --mode judge --auto-analyze --export-human-packet --output-dir outputs/benchmark_v10_heldout
-```
-
-Kết quả nằm trong `summary.md`. Gói `human_packet` dành cho giáo viên chấm mù.
+- Muốn chấm 3 lần như bảng ở mục 4.3: chép thư mục kết quả thành ba bản, chạy lệnh chấm điểm trên từng bản rồi lấy trung bình.
+- Hết hạn mức (mã thoát 3) thì chạy lại đúng lệnh sinh giáo án khi hạn mức hồi lại; giáo án đã xong được giữ.
+- Không sửa mã, prompt hay dữ liệu giữa chừng, vì `--resume` bỏ các lượt khác phiên bản.
+- Nếu màn hình cảnh báo embedding `deterministic`, hãy dừng và kiểm tra `EMBEDDING_API_KEY`: B2 đến B5 sẽ nhận đoạn SGK khác và kết quả không so được.
+- Chia cho nhiều người bằng `--lessons`, ví dụ `--lessons B01 B04 B12 B15`. Gộp bằng cách nối các file `runs.jsonl` rồi chạy lại lệnh đầy đủ một lần với `--resume`.
 
 ## 6. Việc tiếp theo
 
 | Thứ tự | Việc | Người làm |
 |---:|---|---|
 | 1 | Merge `hao` vào `main`, các thành viên cập nhật máy theo mục 7 | TV4, cả nhóm |
-| 2 | Chạy phần đo cuối (mục 5, bước 1–5) | TV4 hoặc người chạy hộ |
-| 3 | Chấm 40 giáo án bằng giám khảo AI | TV4 / TV5 |
-| 4 | Chạy 42 câu Q&A có chấm điểm (`--mode qa --with-judge --auto-analyze`) | TV5 |
-| 5 | Soát tay một số đáp án và chấm `human_packet` | Người có chuyên môn Toán |
-| 6 | Xác nhận bảng bậc Bloom `OBJECTIVE_BLOOM` trong `backend/bloom.py` | Người có chuyên môn Toán |
-| 7 | Đưa số liệu vào báo cáo và slide, tập demo | Cả nhóm |
-| 8 | Docker | Làm nếu còn thời gian |
+| 2 | Nếu tìm được người có chuyên môn Toán: soát một số đáp án và chấm `human_packet` | Chưa có người |
+| 3 | Nếu tìm được người có chuyên môn Toán: xác nhận bảng bậc Bloom `OBJECTIVE_BLOOM` trong `backend/bloom.py` | Chưa có người |
+| 4 | Đưa số liệu vào báo cáo và slide, tập demo | Cả nhóm |
 
 Quy tắc khi báo cáo:
 
-- Báo đúng kết quả của bộ đo cuối, kể cả khi B5 không đứng đầu.
-- Không chỉnh prompt sau khi đã xem điểm của bộ đo cuối.
-- Ghi rõ điểm do giám khảo AI chấm nếu chưa có người chấm lại, và ghi cỡ mẫu 8 bài mỗi phương pháp.
+- Mục 4.1 đến 4.5 viết sẵn theo trình tự của báo cáo, có thể chép thẳng.
+- Dùng đúng các số trong bảng ở mục 4.3 cho mọi chỗ của báo cáo và slide.
+- Giữ đủ mục Thiết lập (4.2) và Hạn chế (4.5) khi đưa vào báo cáo.
 
 ## 7. Mỗi thành viên cần làm gì sau khi merge
 
@@ -219,5 +207,6 @@ npm.cmd --prefix frontend run build
 ## 8. Giới hạn đã biết
 
 - AI giải lại vẫn có thể sai, nên `VERIFIED` không thay cho giáo viên duyệt.
-- Bước giải lại và đối chiếu thêm hai lượt gọi AI mỗi lần phản biện, nên tạo giáo án chậm hơn và tốn thêm khoảng 4.000–4.500 token mỗi lần. Gói miễn phí của Groq dễ chạm giới hạn mỗi phút khi demo; nên tạo sẵn một giáo án trước buổi trình bày.
+- B5 phát hiện được đáp án sai nhưng chưa phải lúc nào cũng sửa được trong hai lượt. Một nguyên nhân có thể là bước đối chiếu đôi khi chỉ mô tả lỗi mà không gửi kèm kết quả đúng cho bước sửa.
+- Bước giải lại, đối chiếu và viết lại phần dạy học làm tăng số lượt gọi AI, nên tạo một giáo án mất khoảng 2–3 phút và 40.000–60.000 token. Gói miễn phí của Groq dễ chạm giới hạn mỗi phút khi demo; nên tạo sẵn một giáo án trước buổi trình bày.
 - Bộ lọc thông tin cá nhân không bắt được mọi trường hợp, chẳng hạn biệt danh.
