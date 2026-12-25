@@ -18,6 +18,8 @@ _W = f"{{{WORD_NS}}}"
 _DROPPED_BACKSLASH_RE = re.compile(
     r"(?<!\\)\b(sqrt(?=\s*[\[{])|(?:d|t)?frac(?=\s*\{)|(?:overline|bar|mathbb|binom)(?=\s*\{))"
 )
+_BARE_MATHBB_RE = re.compile(r"\\mathbb\s+([A-Z])")
+_BARE_BAR_RE = re.compile(r"\\bar\s+([A-Za-z])")
 _BARE_GREEK_RE = re.compile(r"(?<!\\)\b(Delta|Omega)\b")
 _RAW_LATEX_LEAK_RE = re.compile(r"\\(?:frac|dfrac|tfrac|sqrt|binom|begin|end)\b")
 
@@ -105,6 +107,8 @@ def prepare_latex_for_typeset(expr: str) -> str:
         return ""
     cleaned = replace_paren_sqrt_to_latex(cleaned)
     cleaned = _DROPPED_BACKSLASH_RE.sub(r"\\\1", cleaned)
+    cleaned = _BARE_MATHBB_RE.sub(r"\\mathbb{\1}", cleaned)
+    cleaned = _BARE_BAR_RE.sub(r"\\bar{\1}", cleaned)
     cleaned = _BARE_GREEK_RE.sub(r"\\\1", cleaned)
     for src, target in _UNICODE_TO_LATEX:
         if src in cleaned:
