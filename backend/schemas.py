@@ -582,6 +582,22 @@ class Issue(BaseModel):
     suggestion: NonEmptyText
 
 
+class ActivityDirections(BaseModel):
+    activity_id: NonEmptyText
+    teacher_action: str = ""
+    student_action: str = ""
+    shared_core: str = ""
+
+
+class TeachingDetails(BaseModel):
+    """How to run a finished lesson in class. It cannot carry questions or answers."""
+
+    activities: list[ActivityDirections] = Field(default_factory=list)
+    practice_shared_core: str = ""
+    support_hints: list[str] = Field(default_factory=list)
+    pivot_rules: list[str] = Field(default_factory=list)
+
+
 class SolvedQuestion(BaseModel):
     """One question solved without seeing the plan's answer."""
 

@@ -958,7 +958,7 @@ def test_wrong_exit_ticket_answer_is_handled_by_both_repairing_baselines(real_de
     solved = matching_solutions(right)
     b5 = run("B5", llm=MockLLMClient([_spec_for(real_deps, _profile_b()), plan, solved, agreeing, fix, solved, agreeing]))
     assert [trace.agent_name for trace in b5.agent_traces] == [
-        "curriculum", "designer_draft", "critic_a0", "designer_patch_a1", "critic_a1",
+        "curriculum", "designer_draft", "teaching_coach", "critic_a0", "designer_patch_a1", "critic_a1",
     ], b5.technical_error
     assert b5.plan.exit_ticket[0].answer == "B. 270" and b5.status == "VERIFIED"
     assert b5.versions[1].diff_summary == ["Updated plan field 'exit_ticket'"]

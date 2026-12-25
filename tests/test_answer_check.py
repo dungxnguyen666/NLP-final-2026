@@ -89,6 +89,13 @@ def test_correct_or_unreadable_text_is_not_reported(text):
     assert find_wrong_equalities(text) == []
 
 
+@pytest.mark.parametrize("text", ["Kiểm tra: $P(2) = 3*4-8-1$.", "$R(6) = 5\\times6+20$", "$P\\left(3\\right) = 7$", "$A(3) = 10$"])
+def test_the_value_of_a_function_is_not_a_factorial_or_a_root(text):
+    """Seen on B18: P(2) was read as 2!, and both repairs were spent on an error that did not exist."""
+    assert find_wrong_equalities(text) == []
+    assert len(find_wrong_equalities("$C(5,2) = 11$, $A(5,2) = 21$, $P_3 = 7$")) == 3
+
+
 def test_validator_points_at_the_field_with_the_wrong_calculation(plan):
     item = plan.exit_ticket[0].model_copy(update={"answer": "B. Vì $10 \\cdot 27 = 280$."})
     flawed = plan.model_copy(update={"exit_ticket": [item, plan.exit_ticket[1]], "answer": "Kết quả $6 \\cdot 4 = 25$."})
@@ -191,6 +198,38 @@ def test_comparison_decides_on_open_answers_whatever_the_reviewer_says(plan):
     issue, = result.issues
     assert issue.activity_id == "practice" and issue.field_path == "activities[2].tiers[0].answer"
     assert "Đỉnh $I(2; -1)$" in issue.evidence
+
+
+def test_a_repair_is_told_the_right_result_and_replaces_a_question_that_stays_wrong(plan):
+    """Seen on B01: the comparison only said that the truth values were wrong, so two repairs guessed again."""
+    task = next(question for question in plan_questions(plan) if not question.options)
+    solutions = _solutions(plan, **{task.id: {"result": "Câu 1: đỉnh $I(5; -7)$."}})
+    remark = AnswerComparison(answer_checks=[{"id": task.id, "result": "Tọa độ đỉnh chưa đúng.", "correct": False}])
+    for version, replaced in ((0, False), (1, True)):
+        candidate = plan.model_copy(update={"version": version})
+        review, _ = _run_critic(candidate, solutions, remark, _review(candidate, answer_checks=[]))
+        issue = next(issue for issue in review.issues if issue.field_path == task.field_path)
+        assert "Tọa độ đỉnh chưa đúng." in issue.evidence and "$I(5; -7)$" in issue.evidence
+        assert ("thay hẳn bằng câu khác" in issue.suggestion) is replaced
+
+
+def test_an_answer_in_a_teacher_only_field_is_not_a_leak(plan):
+    """Seen on B17: three such findings used up a whole repair round."""
+    def finding(code, path, evidence):
+        return Issue(severity="critical", source="critic", code=code, field_path=path, evidence=evidence, suggestion="Xóa.")
+
+    kept = [
+        finding("ANSWER_LEAK", "activities[2].tiers[0].hints[0]", "Gợi ý lộ đáp án."),
+        finding("TIER_ANSWER_INCOMPLETE", "tiers[1].answer", "Thiếu ý thứ hai."),
+    ]
+    false = [
+        finding("ANSWER_LEAK_IN_SUPPORT_TIER", "tiers[0].answer", "Trường answer chứa lời giải."),
+        finding("EXIT_TICKET", "exit_ticket[0].answer", "Học sinh có thể nhìn thấy đáp án."),
+    ]
+    review, _ = _run_critic(
+        plan, _solutions(plan), AnswerComparison(answer_checks=confirmed_answers(plan)), _review(plan, issues=[*kept, *false]),
+    )
+    assert [issue.code for issue in review.issues] == [issue.code for issue in kept] and review.blocking_count == 2
 
 
 def test_answers_stay_unchecked_when_the_solver_fails_or_skips_them(plan, monkeypatch):

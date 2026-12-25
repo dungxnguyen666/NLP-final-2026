@@ -67,6 +67,7 @@ def settle_answers(
         verdict = reviewed.get(key)
         result = verdict.result if verdict is not None else ""
         field_path = question.field_path
+        shown = ""
         suggestion = "Tự giải lại câu này rồi sửa đáp án; nếu đề hoặc các phương án có lỗi thì sửa cả phần đó."
         if solutions is not None:
             solved = solutions.get(key)
@@ -88,6 +89,14 @@ def settle_answers(
                 result = f"{solved.result} ({'không có đúng một phương án đúng' if found == 'NONE' else f'phương án {found}'})"
             else:
                 result = result or solved.result
+                if solved.result not in result:
+                    # The repair needs the results themselves, not only a remark on what is wrong.
+                    shown = f"{result[:400]} Người giải độc lập được: {solved.result[:500]}"
+            if plan.version > 0:
+                suggestion += (
+                    " Giáo án đã qua một lượt sửa mà câu này vẫn sai, nên hãy thay hẳn bằng câu khác cùng mục tiêu và "
+                    "cùng bậc Bloom, số liệu đơn giản, chắc chắn giải đúng; viết lại đồng bộ đề, đáp án và phần liên quan."
+                )
         if verdict is None:
             continue
         verdicts.append(verdict.model_copy(update={"id": question.id, "result": result}))
@@ -98,7 +107,7 @@ def settle_answers(
                 code="ANSWER_INCORRECT",
                 activity_id=question.activity_id,
                 field_path=field_path,
-                evidence=f"Giải lại câu {question.id} được: {result[:400] or 'kết quả khác'}. Đáp án đang ghi không khớp.",
+                evidence=f"Giải lại câu {question.id} được: {shown or result[:400] or 'kết quả khác'}. Đáp án đang ghi không khớp.",
                 suggestion=suggestion,
             ))
     # The finding built here carries the recomputed result, so a second one about the same answer adds nothing.

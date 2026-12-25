@@ -33,9 +33,10 @@ GROQ_COMPLETION_LIMITS = {
     "curriculum_spec": 1400,
     "lesson_draft": 4200,
     "lesson_review": 2200,
-    "answer_check": 2400,
+    "answer_check": 4000,
     "answer_compare": 2400,
-    "lesson_patch": 2200,
+    "lesson_coaching": 3000,
+    "lesson_patch": 3600,
     "diagnostic_quiz": 1800,
     "request_routing": 500,
 }
@@ -43,8 +44,8 @@ GROQ_COMPLETION_LIMITS = {
 # lower only burns quota on truncated JSON; the caller shortens its prompt instead.
 GROQ_COMPLETION_FLOORS = {"lesson_draft": 3000, "lesson_patch": 1800, "lesson_review": 1800}
 DEFAULT_COMPLETION_FLOOR = 1200
-# Solving and comparing are the steps that catch wrong answers, so they may think longer than the others.
-GPT_OSS_REASONING_EFFORT = {"answer_check": "medium", "answer_compare": "medium"}
+# Solving, comparing and repairing decide whether answers are right, so they may think longer than the others.
+GPT_OSS_REASONING_EFFORT = {"answer_check": "medium", "answer_compare": "medium", "lesson_patch": "medium"}
 Schema = TypeVar("Schema", bound=BaseModel)
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 

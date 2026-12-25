@@ -31,9 +31,18 @@ from ._shared import compact_context_payload, complete, current_teacher_request,
 
 logger = logging.getLogger(__name__)
 
+# What makes a plan teachable. Every baseline receives it through LESSON_OUTPUT_REQUIREMENTS.
+TEACHING_REQUIREMENTS = """
+- teacher_action nêu việc cụ thể theo trình tự cho đúng sĩ số lớp: chia mấy nhóm hoặc cặp (mỗi nhóm không quá 6 em), giao việc thế nào, đến nhóm nào trước, kiểm tra nhanh bằng cách nào, chốt điều gì. Không viết chung chung kiểu "giám sát, hỗ trợ khi cần". student_action nêu học sinh làm gì và nộp hoặc trình bày gì.
+- Hoạt động mở đầu ôn đúng lỗ hổng trong learning_gaps của lớp (nếu trống thì ôn kiến thức nền trực tiếp của bài) trước khi vào nội dung mới.
+- hints của tầng support giúp học sinh tự làm được: nhắc kiến thức nền cần dùng, chỉ bước đầu tiên và các bước tiếp theo, cảnh báo một lỗi hay gặp.
+- Mỗi phương án trong pivot_rules nêu dấu hiệu nhận biết và việc cần làm ngay, kèm số phút hoặc nội dung bớt, thêm.
+- Mọi hướng dẫn, gợi ý và lời giải chỉ dùng kiến thức Toán 10 đã học đến bài này; không dùng đạo hàm, giới hạn, tích phân hay kiến thức lớp trên.
+""".strip()
+
 # What a finished plan must contain. The benchmark gives every baseline (B1-B5) this same text, so score
 # differences come from the method and not from one prompt describing the rubric in more detail.
-LESSON_OUTPUT_REQUIREMENTS = r"""
+LESSON_OUTPUT_REQUIREMENTS = (r"""
 - Phủ đủ mã mục tiêu vào objective_ids; dùng activity id duy nhất; tổng minutes của các hoạt động + buffer_min <= duration_min; chỉ dùng thiết bị lớp có.
 - Thiết kế đủ 4 hoạt động: (1) Khởi động, (2) Hình thành kiến thức, (3) Luyện tập phân hóa 3 tầng, (4) Vận dụng & Củng cố. Ghi rõ teacher_action (Chuyển giao & Kết luận), student_action (Thực hiện & Báo cáo), expected_product.
 - Thiết kế shared_core chung. CHỈ Hoạt động 3 đặt tiers (đủ các tầng tỷ lệ > 0%, không dùng nhãn miệt thị yếu/kém/dốt/giỏi — dùng Hỗ trợ/Tiêu chuẩn/Mở rộng); Hoạt động 1, 2, 4 bắt buộc tiers = [].
@@ -44,7 +53,7 @@ LESSON_OUTPUT_REQUIREMENTS = r"""
 - Bọc MỌI công thức toán trong $...$. Dùng thuật ngữ Toán 10 KNTT ("parabol", "bề lõm quay lên/xuống").
 - Sinh 2–3 phương án Live Pivot trong pivot_rules (lớp chậm, lớp nhanh, dự phòng thiết bị/lỗ hổng).
 - Điền verification khớp Câu 1 định lượng nếu thuộc 9 problem_type (quadratic_vertex, quadratic_roots, combinatorics, numeric_expression, finite_set, binomial_term, sample_stats, classical_probability, linear_inequality_point); finite_set chỉ dành cho tập hữu hạn liệt kê phần tử, không dùng cho khoảng/đoạn; còn lại đặt null. Nếu Câu 1 cần nhiều phép tính (cộng, trừ, nhân các trường hợp) thì dùng numeric_expression với biểu thức số đầy đủ như "5*4+3*2" hoặc "C(9,4)-C(5,4)", không khai một công thức C/A/P lẻ.
-""".strip()
+""".strip() + "\n" + TEACHING_REQUIREMENTS)
 
 DRAFT_PROMPT = f"""
 Bạn là Lesson & Scaffolding Designer môn Toán 10. Soạn LessonPlan tiếng Việt theo Công văn 5512.
@@ -309,6 +318,9 @@ def _complete_patch(
     )
 
 
+_INDEPENDENT_TIER_FIELDS = ("hints", "bloom_level", "source_chunk_ids")
+
+
 def _drop_unflagged_changes(
     plan: LessonPlan,
     patch: PlanPatch,
@@ -317,8 +329,8 @@ def _drop_unflagged_changes(
 ) -> PlanPatch:
     """Keep the requested fixes and discard anything else the model touched.
 
-    Rejecting the whole patch would throw away a correct fix because of an unrelated extra. A flagged tier is the
-    exception: its task, answer and verification depend on each other, so an unexpected change there is refused.
+    Rejecting the whole patch would throw away a correct fix because of an unrelated extra. In a flagged tier the
+    task, answer and verification depend on each other, so an unexpected change to one of them is still refused.
     """
     activities = {activity.id: activity for activity in plan.activities}
     dropped = patch.pivot_rules is not None and not allow_pivot_rules
@@ -348,7 +360,14 @@ def _drop_unflagged_changes(
                         if _changes_within(old, new, tier_paths):
                             continue
                         if tier_paths:
-                            raise ValueError("Patch changes an unflagged field.")
+                            restored = {
+                                **new, **{key: old[key] for key in _INDEPENDENT_TIER_FIELDS if key in old},
+                            }
+                            if not _changes_within(old, restored, tier_paths):
+                                raise ValueError("Patch changes an unflagged field.")
+                            value[index] = restored
+                            dropped = True
+                            continue
                         value[index] = old
                         dropped = True
                 elif paths:

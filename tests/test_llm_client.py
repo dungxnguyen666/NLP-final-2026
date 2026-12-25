@@ -328,9 +328,9 @@ def groq_client(send, retries=4):
 
 @pytest.mark.parametrize(("operation", "expected_caps"), [
     ("lesson_draft", [4200, 3000]),
-    ("lesson_patch", [2200, 1800]),
+    ("lesson_patch", [3600, 2400, 1800]),
     ("lesson_review", [2200, 1800]),
-    ("answer_check", [2400, 1200]),
+    ("answer_check", [4000, 2800, 1600, 1200]),
     ("answer_compare", [2400, 1200]),
 ])
 def test_groq_413_stops_at_the_smallest_useful_cap(monkeypatch, operation, expected_caps):
