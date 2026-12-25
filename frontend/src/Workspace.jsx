@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, exportUrl } from "./api";
+import DocxEditorView from "./DocxEditorView";
 import MathText from "./MathText";
 import Parabola from "./Parabola";
 
@@ -569,19 +570,41 @@ function buildQuestionCheckRows(plan, snapshot) {
   return rows;
 }
 
+function hasEnglishQuote(text) {
+  const quotes = String(text || "").match(/"([^"]+)"/g) || [];
+  return quotes.some((q) => {
+    const inner = q.slice(1, -1);
+    return !/[À-ỹ]/.test(inner) && (inner.match(/[A-Za-z]{2,}/g) || []).length >= 3;
+  });
+}
+
+function isMostlyEnglish(text) {
+  const value = String(text || "").trim();
+  if (!value) return false;
+  if (hasEnglishQuote(value)) return true;
+  if (/[À-ỹ]/.test(value)) return false;
+  const words = value.match(/[A-Za-z]{2,}/g) || [];
+  return words.length >= 4;
+}
+
 function buildTeacherCheckItems(plan, snapshot, auditIssues) {
   if (!plan) return [];
   const items = [];
   const seenKeys = new Set();
 
   const pushItem = (raw) => {
+    const rawFallback = raw.suggestion || raw.evidence || "";
+    const friendlyFallback =
+      rawFallback && !isMostlyEnglish(rawFallback)
+        ? rawFallback
+        : "Kiểm tra lại lời giải, phép so sánh hoặc kết luận ở mục này để khớp hoàn toàn với kết quả tính toán.";
     const guide = ISSUE_TEACHER_GUIDE[raw.code] || {
       title: "Mục này cần giáo viên xem lại",
-      action: raw.suggestion || raw.evidence || "Mở đúng vị trí bên dưới để rà soát nội dung.",
+      action: friendlyFallback,
       level: raw.severity === "critical" ? "must_fix" : raw.severity === "major" ? "should_check" : "quick_look",
     };
     const target = resolveCheckTarget(plan, raw);
-    const dedupeKey = `${raw.code}|${target.location}`;
+    const dedupeKey = `${raw.code}|${target.targetAnchor || target.location.replace(/ — .*$/, "")}`;
     if (seenKeys.has(dedupeKey)) return;
     seenKeys.add(dedupeKey);
     items.push({
@@ -591,6 +614,7 @@ function buildTeacherCheckItems(plan, snapshot, auditIssues) {
       title: guide.title,
       action: guide.action,
       ...target,
+      jumpLabel: target.jumpLabel.replace(/^Mở /, "Sửa ngay ở ").replace("→", "↑"),
     });
   };
 
@@ -1550,44 +1574,55 @@ function ExportPreviewModal({ plan, initialEdition = "teacher", onClose }) {
   );
 }
 
-function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, onChatUpdated, openActivity, loadError, previewRef, onOpenSource }) {
+function Preview({ plan, snapshot, runLog, lineageCount, onSave, onChatUpdated, loadError, previewRef, onOpenSource }) {
   const [exportPreviewEdition, setExportPreviewEdition] = useState(null);
-  const [jumpTarget, setJumpTarget] = useState(null);
+  const [docEdition, setDocEdition] = useState("teacher");
+  const [activeEditRequest, setActiveEditRequest] = useState(null);
+  const [auditOpen, setAuditOpen] = useState(false);
 
   useEffect(() => {
-    if (!jumpTarget?.anchor || tab !== jumpTarget.tab) return undefined;
-    const timer = window.setTimeout(() => {
-      const container = previewRef?.current || document;
-      const el = container.querySelector(`[data-check-anchor="${jumpTarget.anchor}"]`);
-      if (!el) return;
-      if (el.tagName === "DETAILS") el.open = true;
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-      el.classList.add("check-highlight");
-      window.setTimeout(() => el.classList.remove("check-highlight"), 2200);
-    }, 80);
-    return () => window.clearTimeout(timer);
-  }, [jumpTarget, tab, previewRef]);
+    setDocEdition("teacher");
+  }, [plan?.id]);
 
   function handleJumpToCheck(target) {
-    if (!target?.targetTab) return;
-    setTab(target.targetTab);
-    setJumpTarget({
-      tab: target.targetTab,
-      activityId: target.targetActivityId || null,
-      anchor: target.targetAnchor || null,
-      nonce: Date.now(),
-    });
+    setDocEdition("teacher");
+    const anchor =
+      target?.targetAnchor ||
+      (target?.targetActivityId ? `activity-${target.targetActivityId}` : null) ||
+      (target?.targetTab === "objectives"
+        ? "objectives-section"
+        : target?.targetTab === "worksheet"
+          ? "tier-support"
+          : null);
+    if (anchor) {
+      setActiveEditRequest({ anchor, nonce: Date.now() });
+    } else {
+      scrollToSection("docx-sec-activities");
+    }
   }
-  const structuredTiers = useMemo(() => {
-    if (!plan) return [];
-    const list = [];
-    for (const act of plan.activities || []) {
-      for (const task of act.tiers || []) {
-        list.push({ activity: act, task });
+
+  function scrollToSection(id) {
+    const root = previewRef?.current;
+    if (!root) return;
+    if (id === "audit-panel-section") {
+      setAuditOpen(true);
+      window.setTimeout(() => {
+        previewRef?.current?.querySelector("#audit-panel-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 40);
+      return;
+    }
+    const el = root.querySelector(`#${id}`);
+    if (!el) return;
+    if (id.startsWith("docx-sec-")) {
+      const stage = root.querySelector(".docx-stage");
+      if (stage) {
+        const top = stage.scrollTop + (el.getBoundingClientRect().top - stage.getBoundingClientRect().top) - 14;
+        stage.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+        return;
       }
     }
-    return list;
-  }, [plan]);
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 
   const allSources = useMemo(() => {
     if (!plan) return [];
@@ -1614,7 +1649,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
   const planId = plan?.id;
   useEffect(() => {
     setBloomInfo(null);
-    if (!planId || tab !== "objectives") return undefined;
+    if (!planId) return undefined;
     let active = true;
     api(`/api/plans/${encodeURIComponent(planId)}/bloom`)
       .then((data) => active && setBloomInfo(data))
@@ -1622,15 +1657,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
     return () => {
       active = false;
     };
-  }, [planId, tab]);
-
-  const mathSummary = useMemo(() => {
-    const items = snapshot?.math_results || [];
-    if (items.length === 0) return null;
-    const passCount = items.filter((item) => item.status === "PASS").length;
-    const failCount = items.filter((item) => item.status === "FAIL" || item.status === "ERROR").length;
-    return { total: items.length, passCount, failCount };
-  }, [snapshot]);
+  }, [planId]);
 
   const auditIssues = useMemo(() => {
     const combined = [...(snapshot?.hard_issues || []), ...(snapshot?.review?.issues || [])];
@@ -1679,9 +1706,26 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
     return teacherWarnings.map((text) => ({ location: "", text }));
   }, [teacherCheckItems, teacherWarnings]);
 
+  const isTeacherEdition = docEdition === "teacher";
+  const mustFixCount = teacherCheckItems.filter((it) => it.level === "must_fix").length;
+  const shouldCheckCount = teacherCheckItems.filter((it) => it.level === "should_check").length;
+  const quickLookCount = teacherCheckItems.filter((it) => it.level === "quick_look").length;
+  const alertCount = mustFixCount + shouldCheckCount;
+  const auditSummaryPill = !hasAuditData
+    ? { tone: "muted", text: "Chưa kiểm định" }
+    : mustFixCount > 0
+      ? { tone: "fail", text: `${mustFixCount} mục cần sửa` }
+      : shouldCheckCount > 0
+        ? { tone: "warn", text: `${shouldCheckCount} mục cần xem kỹ` }
+        : quickLookCount > 0
+          ? { tone: "info", text: `${quickLookCount} mục soát nhanh` }
+          : plan?.review_status === "DRAFT"
+            ? { tone: "muted", text: "Bản nháp" }
+            : { tone: "ok", text: "Đạt kiểm định ✓" };
+
   return (
-    <section className="card preview" aria-labelledby="preview-title" ref={previewRef}>
-      <header className="preview-header">
+    <section className="card preview docx-preview-card" aria-labelledby="preview-title" ref={previewRef}>
+      <header className="preview-header docx-header">
         <div className="preview-top">
           <div className="badge-row">
             <span className="version">{plan?.version ? `Phiên bản v${plan.version}` : plan ? "Giáo án mẫu" : "Toán 10"}</span>
@@ -1693,19 +1737,35 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
           </div>
           {plan && (
             <div className="export-group">
+              <div className="mini-edition-switch" role="tablist" aria-label="Chọn bản xem trước DOCX">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isTeacherEdition}
+                  className={isTeacherEdition ? "active" : ""}
+                  onClick={() => setDocEdition("teacher")}
+                >
+                  Bản Giáo viên
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!isTeacherEdition}
+                  className={!isTeacherEdition ? "active" : ""}
+                  onClick={() => setDocEdition("student")}
+                >
+                  Phiếu HS
+                </button>
+              </div>
+              <a className="download" href={exportUrl(plan.id, "docx", isTeacherEdition)}>
+                <span aria-hidden="true">↓</span> Tải DOCX
+              </a>
               <button
                 type="button"
                 className="download primary-download"
-                onClick={() => setExportPreviewEdition("teacher")}
+                onClick={() => setExportPreviewEdition(docEdition)}
               >
-                <span aria-hidden="true">◫</span> Xem trước &amp; Tải
-              </button>
-              <button
-                type="button"
-                className="download"
-                onClick={() => setExportPreviewEdition("student")}
-              >
-                <span aria-hidden="true">▤</span> Xem Phiếu HS
+                <span aria-hidden="true">◫</span> Xem trước PDF &amp; Tải
               </button>
             </div>
           )}
@@ -1720,40 +1780,17 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
             <span><span aria-hidden="true">◎</span>{allSources.length} nguồn SGK</span>
           </div>
         )}
-        {plan && (snapshot?.review || mathSummary || runLog) && (
-          <div className="telemetry-strip">
-            {runLog?.model && <span className="telemetry-chip">Model: {runLog.model}</span>}
-            {runLog?.latency_ms > 0 && <span className="telemetry-chip">Thời gian: {(runLog.latency_ms / 1000).toFixed(1)}s</span>}
-            {runLog?.token_usage?.total_tokens > 0 && <span className="telemetry-chip">Tokens: {runLog.token_usage.total_tokens}</span>}
-            {snapshot?.review && (
-              <span className="telemetry-chip">Critic: {Math.round(snapshot.review.quality_score)}/100</span>
-            )}
-            {mathSummary && (
-              <span className={`telemetry-chip ${mathSummary.failCount > 0 ? "warn" : "ok"}`}>
-                SymPy: {mathSummary.passCount}/{mathSummary.total} PASS
-              </span>
-            )}
-            {lineageCount > 1 && <span className="telemetry-chip">Chuỗi: {lineageCount} phiên bản</span>}
-          </div>
-        )}
         {plan && bannerLines.length > 0 && (
           <div className="warning-banner" role="alert">
             <div className="warning-banner-head">
               <strong>Lưu ý trước khi lên lớp:</strong>
-              {tab !== "audit" && (
-                <button
-                  type="button"
-                  className="warning-link"
-                  onClick={() => {
-                    setTab("audit");
-                    window.requestAnimationFrame(() => {
-                      previewRef?.current?.querySelector(".preview-nav")?.scrollIntoView({ behavior: "smooth", block: "start" });
-                    });
-                  }}
-                >
-                  Xem danh sách cần kiểm tra →
-                </button>
-              )}
+              <button
+                type="button"
+                className="warning-link"
+                onClick={() => scrollToSection("audit-panel-section")}
+              >
+                Xuống mục Kiểm định ↓
+              </button>
             </div>
             <ul>
               {bannerLines.map((item, idx) => (
@@ -1767,235 +1804,96 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
         )}
       </header>
 
-      <nav className="preview-nav" aria-label="Nội dung giáo án">
-        {Object.entries(previewTabs).map(([key, label]) => (
-          <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}>{label}</button>
-        ))}
-      </nav>
+      {plan && (
+        <nav className="docx-nav" aria-label="Chuyển nhanh trong giáo án">
+          {isTeacherEdition && (
+            <>
+              <button type="button" onClick={() => scrollToSection("docx-sec-objectives")}>I. Mục tiêu</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-activities")}>III. Tiến trình</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-worksheets")}>IV. Phiếu 3 mức</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-answers")}>V. Đáp án</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-bloom")}>VI. Bloom</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-pivot")}>VII. Live Pivot</button>
+              <button type="button" onClick={() => scrollToSection("docx-sec-sources")}>VIII. Nguồn SGK</button>
+            </>
+          )}
+          <button
+            type="button"
+            className={`docx-nav-audit${alertCount > 0 ? " has-alert" : ""}`}
+            onClick={() => scrollToSection("audit-panel-section")}
+          >
+            Kiểm định{alertCount > 0 ? ` (${alertCount})` : ""} ↓
+          </button>
+        </nav>
+      )}
 
-      <div className="preview-content" aria-live="polite">
-        {plan && tab === "activities" && (
-          <>
-            {plan.activities.map((activity, index) => (
-              <Activity
-                key={`${plan.id}-${activity.id}`}
-                activity={activity}
-                index={index}
-                planId={plan.id}
-                onSave={onSave}
-                onOpenSource={onOpenSource}
-                initiallyOpen={openActivity === activity.id || (jumpTarget?.tab === "activities" && jumpTarget?.activityId === activity.id)}
-                jumpNonce={jumpTarget?.activityId === activity.id ? jumpTarget.nonce : 0}
-              />
-            ))}
-            <ChatEditBar plan={plan} onPlanUpdated={onChatUpdated} />
-          </>
-        )}
+      {plan && (
+        <DocxEditorView
+          plan={plan}
+          bloomInfo={bloomInfo}
+          docEdition={docEdition}
+          tierMeta={tierMeta}
+          bloomMeta={bloomMeta}
+          resolveTaskBloom={resolveTaskBloom}
+          allSources={allSources}
+          onSavePlan={(updated) => onSave(updated, null)}
+          onOpenSource={onOpenSource}
+          activeEditRequest={activeEditRequest}
+          onClearEditRequest={() => setActiveEditRequest(null)}
+        />
+      )}
 
-        {plan && tab === "objectives" && (
-          <div className="objectives-panel" data-check-anchor="objectives-section">
-            <h3>Mục tiêu bài học</h3>
-            <ul className="learning-content">
-              {plan.objectives.map((item) => <li key={item}><MathText text={item} /></li>)}
-            </ul>
-            {plan.shared_core_task && (
-              <div className="info-box">
-                <strong>Nhiệm vụ trọng tâm chung (Shared Core)</strong>
-                <p><MathText text={plan.shared_core_task} /></p>
-              </div>
-            )}
+      {plan && (
+        <div className="docx-chat-wrap">
+          <ChatEditBar plan={plan} onPlanUpdated={onChatUpdated} />
+        </div>
+      )}
 
-            <h3>Ma trận mục tiêu × Thang đo Bloom (2001)</h3>
-            <div className="table-scroll">
-              <table className="bloom-table">
-                <thead>
-                  <tr>
-                    <th>Mục tiêu</th>
-                    <th>Mức nhận thức</th>
-                    <th>Bậc Bloom</th>
-                    <th>Hoạt động / Tầng</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(bloomInfo?.matrix || []).map((row) => (
-                    <tr key={row.objective}>
-                      <td><MathText text={row.objective} /></td>
-                      <td>{row.moet_level}</td>
-                      <td><span className={`bloom-badge bloom-${row.bloom_level || "apply"}`}>{row.bloom_label}</span></td>
-                      <td>{row.activities_or_tiers}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {bloomInfo?.note && <p className="muted-note">{bloomInfo.note}</p>}
-
-            <h3>Rubric đánh giá nhanh theo 3 mức</h3>
-            <div className="table-scroll">
-              <table className="bloom-table">
-                <thead>
-                  <tr>
-                    <th>Mức độ</th>
-                    <th>Bậc Bloom</th>
-                    <th>Tiêu chí đạt</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(bloomInfo?.rubric || []).map((row) => (
-                    <tr key={row.level}>
-                      <td><strong>{row.level}</strong></td>
-                      <td>{row.bloom_range}</td>
-                      <td>{row.criteria}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {plan.pivot_rules?.length > 0 && (
-              <div data-check-anchor="pivot-section">
-                <h3>Phương án điều phối linh hoạt (Live Pivot)</h3>
-                <ul className="learning-content">
-                  {plan.pivot_rules.map((rule) => <li key={rule}><MathText text={rule} /></li>)}
-                </ul>
-              </div>
-            )}
-          </div>
-        )}
-
-        {plan && tab === "worksheet" && (
-          <>
-            {structuredTiers.length > 0 ? (
-              <div className="tier-grid">
-                {structuredTiers.map(({ activity, task }, idx) => {
-                  const [code, label] = tierMeta[task.tier] || ["?", task.tier];
-                  const bloomKey = resolveTaskBloom(task);
-                  const bloomInfo = bloomMeta[bloomKey] || bloomMeta.understand;
-                  return (
-                    <article
-                      key={`${activity.id}-${task.tier}-${idx}`}
-                      className={`tier-card tier-${task.tier}`}
-                      data-check-anchor={`tier-${task.tier}`}
-                    >
-                      <header>
-                        <div className="badge-row">
-                          <span className="tier-badge">Mức {code} — {label}</span>
-                          <span className={`bloom-badge bloom-${bloomKey}`}>{bloomInfo.badge}</span>
-                        </div>
-                        <small><MathText text={activity.title} /></small>
-                      </header>
-                      <p className="tier-task"><MathText text={task.task} /></p>
-                      {task.hints?.length > 0 && (
-                        <div className="tier-hints">
-                          <strong>Gợi ý:</strong>
-                          <ul>
-                            {task.hints.map((hint) => <li key={hint}><MathText text={hint} /></li>)}
-                          </ul>
-                        </div>
-                      )}
-                      {task.expected_product && (
-                        <p className="tier-product"><strong>Sản phẩm dự kiến:</strong> <MathText text={task.expected_product} /></p>
-                      )}
-                    </article>
-                  );
-                })}
-              </div>
-            ) : (
-              <ul className="learning-content">
-                {plan.worksheet.map((item) => <li key={item}><MathText text={item} /></li>)}
-              </ul>
-            )}
-
-            {plan.exit_ticket?.length > 0 && (
-              <div className="exit-ticket-box" data-check-anchor="exit-section">
-                <h3>Phiếu kiểm tra nhanh cuối giờ (Exit Ticket · 3–5 phút)</h3>
-                <div className="diag-quiz-list">
-                  {plan.exit_ticket.map((item, idx) => {
-                    const b = bloomMeta[item.bloom_level] || bloomMeta.understand;
-                    const eid = item.id || `ET${idx + 1}`;
-                    return (
-                      <article key={eid} className="diag-question" data-check-anchor={`exit-${eid}`}>
-                        <div className="diag-q-head">
-                          <strong>{item.id || `ET${idx + 1}`}</strong>
-                          <span className={`bloom-badge bloom-${item.bloom_level || "understand"}`}>{b.badge}</span>
-                        </div>
-                        <p><MathText text={item.question} /></p>
-                        {item.options?.length > 0 && (
-                          <ul>
-                            {item.options.map((opt, optIdx) => (
-                              <li key={optIdx}><MathText text={opt} /></li>
-                            ))}
-                          </ul>
-                        )}
-                      </article>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            <details className="answer">
-              <summary>Xem đáp án dành cho giáo viên (ẩn khỏi Phiếu học sinh)</summary>
-              <p><MathText text={plan.answer} /></p>
-              {structuredTiers.length > 0 && (
-                <div className="tier-answers">
-                  {structuredTiers.map(({ task }, idx) => {
-                    const [code, label] = tierMeta[task.tier] || ["?", task.tier];
-                    return (
-                      <p key={`ans-${task.tier}-${idx}`}>
-                        <strong>Mức {code} ({label}):</strong> <MathText text={task.answer} />
-                      </p>
-                    );
-                  })}
-                </div>
-              )}
-              {plan.exit_ticket?.length > 0 && (
-                <div className="tier-answers">
-                  <strong>Đáp án Exit Ticket:</strong>
-                  {plan.exit_ticket.map((item, idx) => (
-                    <p key={`et-ans-${item.id || idx}`}>
-                      <strong>{item.id || `ET${idx + 1}`}:</strong> <MathText text={item.answer} />
-                    </p>
-                  ))}
-                </div>
-              )}
-            </details>
-          </>
-        )}
-
-        {plan && tab === "sources" && (
-          <div className="sources-panel">
-            <p className="muted-note">Nhấn vào từng mã nguồn để mở trực tiếp đoạn văn bản gốc và số trang in từ SGK Toán 10 KNTT.</p>
-            {allSources.length === 0 ? (
-              <p className="muted-note">Phiên bản demo rút gọn chưa gắn mã chunk. Hãy tạo giáo án từ bất kỳ bài nào ở cột bên trái để xem đầy đủ nguồn SGK.</p>
-            ) : (
-              <div className="source-chips large">
-                {allSources.map((cid) => (
-                  <button key={cid} type="button" className="source-chip" onClick={() => onOpenSource(cid)}>
-                    {cid} → Xem trực tiếp
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {plan && tab === "audit" && (
-          <div className="audit-panel">
-            {!hasAuditData ? (
-              <p className="muted-note">
-                Giáo án hiện tại chưa chạy qua quy trình kiểm định tự động (hoặc đang xem bản mẫu offline). Hãy bấm <strong>Tạo giáo án</strong> khi có kết nối AI để xem rõ chỗ nào cần kiểm tra lại trước khi lên lớp.
+      {plan && (
+        <section id="audit-panel-section" className="audit-below" aria-labelledby="audit-section-heading">
+          <details className="audit-collapse" open={auditOpen}>
+            <summary
+              className="audit-collapse-summary"
+              onClick={(event) => {
+                event.preventDefault();
+                setAuditOpen((prev) => !prev);
+              }}
+            >
+              <span className="audit-collapse-title" id="audit-section-heading">
+                Kiểm định &amp; gợi ý cần xem lại
+              </span>
+              <span className="audit-collapse-meta">
+                <span className={`audit-collapse-pill ${auditSummaryPill.tone}`}>
+                  {auditSummaryPill.text}
+                </span>
+                <span className="audit-collapse-toggle">
+                  {auditOpen ? "Thu gọn" : "Xem chi tiết"}
+                </span>
+              </span>
+            </summary>
+            <div className="audit-collapse-body">
+              <p className="muted-note audit-collapse-hint">
+                Nhấn “Sửa ngay” ở từng mục để tự động mở đúng phần cần sửa trên bản xem trước DOCX ở phía trên.
               </p>
-            ) : (
-              (() => {
-                const mustFixCount = teacherCheckItems.filter((it) => it.level === "must_fix").length;
-                const shouldCheckCount = teacherCheckItems.filter((it) => it.level === "should_check").length;
-                const quickLookCount = teacherCheckItems.filter((it) => it.level === "quick_look").length;
-                const bannerTone = mustFixCount > 0 ? "danger" : plan.review_status === "VERIFIED" && shouldCheckCount === 0 ? "ok" : "warn";
+              <div className="audit-panel">
+                {!hasAuditData ? (
+                  <p className="muted-note">
+                    Giáo án hiện tại chưa chạy qua quy trình kiểm định tự động (hoặc đang xem bản mẫu offline). Hãy bấm <strong>Tạo giáo án</strong> khi có kết nối AI để xem rõ chỗ nào cần kiểm tra lại trước khi lên lớp.
+                  </p>
+                ) : (
+                  (() => {
+                    const bannerTone =
+                  mustFixCount > 0
+                    ? "danger"
+                    : plan.review_status === "VERIFIED" && shouldCheckCount === 0
+                      ? "ok"
+                      : "warn";
                 let headline = "Giáo án đã qua kiểm tra tự động — bạn có thể xem trước bản in và tải về.";
-                if (mustFixCount > 0) {
-                  headline = `Phát hiện ${mustFixCount} chỗ cần sửa trước khi dạy — xem danh sách ngay bên dưới.`;
+                if (plan.review_status === "DRAFT") {
+                  headline =
+                    "Bản nháp sau khi chỉnh sửa — Critic chưa đọc lại bản này; hãy xem nhanh các câu bài tập trước khi tải về.";
+                } else if (mustFixCount > 0) {
+                  headline = `Phát hiện ${mustFixCount} chỗ cần sửa trước khi dạy — bấm "Sửa ngay" để chỉnh trực tiếp ở trên.`;
                 } else if (shouldCheckCount > 0) {
                   headline = `Chưa có lỗi chặn, nhưng có ${shouldCheckCount} chỗ nên kiểm tra kỹ trước khi in phát phiếu.`;
                 } else if (quickLookCount > 0) {
@@ -2108,7 +2006,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                                       className={`check-row-link tone-${row.actionTone}`}
                                       onClick={() => handleJumpToCheck({ targetTab: row.targetTab, targetAnchor: row.targetAnchor })}
                                     >
-                                      {row.actionText} →
+                                      {row.actionText} ↑
                                     </button>
                                   </td>
                                 </tr>
@@ -2149,6 +2047,7 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                             <small>Phiên bản / Tokens</small>
                             <strong>
                               v{plan.version}
+                              {lineageCount > 1 ? ` (chuỗi ${lineageCount})` : ""}
                               {runLog?.token_usage?.total_tokens ? ` · ${runLog.token_usage.total_tokens} tok` : ""}
                             </strong>
                           </div>
@@ -2185,9 +2084,12 @@ function Preview({ plan, snapshot, runLog, lineageCount, tab, setTab, onSave, on
                 );
               })()
             )}
-          </div>
-        )}
-      </div>
+              </div>
+            </div>
+          </details>
+        </section>
+      )}
+
       {plan && exportPreviewEdition && (
         <ExportPreviewModal
           plan={plan}

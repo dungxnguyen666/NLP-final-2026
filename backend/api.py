@@ -97,6 +97,17 @@ class ChatEditRequest(BaseModel):
     confirm_replan: bool = False
 
 
+class PlanManualEdit(BaseModel):
+    """Partial plan-level inline edit payload from the live DOCX preview editor."""
+
+    title: str | None = None
+    objectives: list[str] | None = None
+    shared_core_task: str | None = None
+    answer: str | None = None
+    pivot_rules: list[str] | None = None
+    exit_ticket: list[BloomAssessmentItem] | None = None
+
+
 class ChatEditResponse(BaseModel):
     action: Literal["edit_activity", "replan", "clarify"]
     activity_id: str | None = None
@@ -186,7 +197,7 @@ def _apply_activity_patch(plan: LessonPlan, activity_id: str, patch: ActivityPat
 def _snapshot_after_manual_edit(
     sid: str,
     plan: LessonPlan,
-    activity_id: str,
+    activity_id: str | None = None,
     diff_summary: list[str] | None = None,
 ) -> VersionSnapshot:
     """Save an unreviewed edit as DRAFT together with fresh deterministic findings (no LLM call)."""
@@ -212,7 +223,7 @@ def _snapshot_after_manual_edit(
         plan=draft,
         hard_issues=hard_issues,
         math_results=math_results,
-        patched_activity_ids=[activity_id],
+        patched_activity_ids=[activity_id] if activity_id else [],
         diff_summary=diff_summary or [],
     ))
 
@@ -934,6 +945,71 @@ def list_plan_versions(plan_id: str, request: Request, response: Response):
     if not snapshots:
         raise HTTPException(status_code=404, detail="Không tìm thấy lịch sử phiên bản giáo án.")
     return snapshots
+
+
+@app.patch("/api/plans/{plan_id}", response_model=LessonPlan)
+def patch_plan(
+    plan_id: str,
+    patch: PlanManualEdit,
+    request: Request,
+    response: Response,
+):
+    """Apply plan-level inline edits from the DOCX preview editor as a new DRAFT version."""
+    session = session_id(request, response)
+    plan = get_plan(session, plan_id)
+    provided = patch.model_fields_set
+    if not provided:
+        raise HTTPException(status_code=422, detail="Chưa có nội dung nào để cập nhật.")
+
+    pii_texts: list[str | None] = []
+    updates: dict[str, Any] = {}
+    if "title" in provided and patch.title is not None:
+        clean_title = patch.title.strip()
+        if not clean_title:
+            raise HTTPException(status_code=422, detail="Tiêu đề bài học không được để trống.")
+        pii_texts.append(clean_title)
+        updates["title"] = clean_title
+    if "objectives" in provided and patch.objectives is not None:
+        clean_objectives = [item.strip() for item in patch.objectives if item and item.strip()]
+        if not clean_objectives:
+            raise HTTPException(status_code=422, detail="Cần ít nhất một mục tiêu bài học.")
+        pii_texts.extend(clean_objectives)
+        updates["objectives"] = clean_objectives
+    if "shared_core_task" in provided and patch.shared_core_task is not None:
+        clean_core = patch.shared_core_task.strip()
+        pii_texts.append(clean_core)
+        updates["shared_core_task"] = clean_core
+    if "answer" in provided and patch.answer is not None:
+        clean_answer = patch.answer.strip()
+        pii_texts.append(clean_answer)
+        updates["answer"] = clean_answer
+    if "pivot_rules" in provided and patch.pivot_rules is not None:
+        clean_pivots = [item.strip() for item in patch.pivot_rules if item and item.strip()]
+        pii_texts.extend(clean_pivots)
+        updates["pivot_rules"] = clean_pivots
+    if "exit_ticket" in provided and patch.exit_ticket is not None:
+        for item in patch.exit_ticket:
+            pii_texts.extend([item.question, *item.options, item.answer])
+        updates["exit_ticket"] = patch.exit_ticket
+
+    if not updates:
+        raise HTTPException(status_code=422, detail="Chưa có nội dung hợp lệ để cập nhật.")
+    _reject_personal_data(*pii_texts)
+
+    updated = plan.model_copy(
+        update={
+            "id": uuid4().hex,
+            "parent_id": plan.id,
+            "review_status": "DRAFT",
+            **updates,
+        }
+    )
+    return _snapshot_after_manual_edit(
+        session,
+        updated,
+        None,
+        diff_summary=["Chỉnh sửa trực tiếp trên bản xem trước giáo án."],
+    ).plan
 
 
 @app.patch("/api/plans/{plan_id}/activities/{activity_id}", response_model=LessonPlan)
