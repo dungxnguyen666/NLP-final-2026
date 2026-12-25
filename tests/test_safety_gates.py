@@ -46,6 +46,11 @@ def with_support_tier(plan: LessonPlan, **updates) -> LessonPlan:
     return plan.model_copy(update={"activities": [*plan.activities[:2], practice, *plan.activities[3:]]})
 
 
+def student_tier_hints(plan: LessonPlan) -> list[str]:
+    tiers = [tier for activity in student_safe_plan(plan).activities for tier in activity.tiers]
+    return next(tier.hints for tier in tiers if tier.tier == "support")
+
+
 def file_text(plan: LessonPlan, fmt: str, include_answers: bool) -> str:
     raw = exporter.export_plan(plan, fmt=fmt, include_answers=include_answers)
     if fmt == "md":
@@ -75,6 +80,34 @@ def test_answer_in_a_hint_never_reaches_the_student_file(fixture_plan, hint, fmt
     assert "Nhớ công thức hoành độ đỉnh" in student
     for secret in ("I(2; -1)", "Kết quả là 7"):
         assert secret not in student
+
+
+@pytest.mark.parametrize(
+    ("hint", "answer"),
+    [
+        ("Bước 2: Thay vào công thức để tính $C(3,2)=3$.", "Câu 1: C(3,2)=3"),
+        ("Chia cho tổng số nhánh $2\\times6=12$.", "n(Ω)=2\\times6=12, nên P(A)=2/12=1/6."),
+        ("Áp dụng $C_{3}^{2} = 3$.", "Câu 1: $C_3^2=3$"),
+    ],
+)
+def test_worked_result_from_the_answer_key_is_hidden_from_students(fixture_plan, hint, answer):
+    # These numbers are too small for the leak report, but the sheet must not print them.
+    plan = with_support_tier(fixture_plan, task="Có bao nhiêu cách chọn?", answer=answer, hints=[hint, "Đọc kỹ đề."])
+    assert student_tier_hints(plan) == ["Đọc kỹ đề."]
+
+
+@pytest.mark.parametrize(
+    ("hint", "answer", "task"),
+    [
+        ("Vẽ đường thẳng $2x+y=4$.", "Đường thẳng $2x+y=4$ đi qua (0;4).", "Vẽ miền nghiệm."),
+        ("Giải phương trình $x^2-3x-10=0$.", "$x^2-3x-10=0$ có nghiệm 5 và -2.", "Giải phương trình."),
+        ("Nhớ rằng $C(3,2)=3$.", "C(5,2)=10", "Có bao nhiêu cách?"),
+        ("Dùng lại $C(3,2)=3$.", "$2\\cdot C(3,2)=6$ vì C(3,2)=3", "Biết C(3,2)=3, tính 2C(3,2)."),
+        ("Ở đây $a=2$.", "$a=2>0$ nên parabol quay lên.", "Xét $y=2x^2$."),
+    ],
+)
+def test_equations_and_given_values_stay_in_the_hints(fixture_plan, hint, answer, task):
+    assert student_tier_hints(with_support_tier(fixture_plan, task=task, answer=answer, hints=[hint])) == [hint]
 
 
 def test_leaks_in_shared_core_and_exit_ticket_are_hidden(fixture_plan):

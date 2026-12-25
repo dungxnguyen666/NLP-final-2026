@@ -24,6 +24,7 @@ from .schemas import (
     QuadraticRootsSpec,
     QuadraticVertexSpec,
     SampleStatsSpec,
+    TierTask,
     _parse_rational,
 )
 
@@ -41,6 +42,8 @@ _EXPLICIT_ANSWER_RE = re.compile(
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _BRACE_SET_RE = re.compile(r"\{([^{}]*)\}")
+# A calculation without variables, such as "C(3,2)=3" or "C_9^2=9*8/2=36"; "2x+y=4" is not one.
+_CALCULATION_RE = re.compile(r"(?<![\w)^+\-*/!.,])[CAP]?[\d_^(),!+\-*/.]+(?:=[CAP]?[\d_^(),!+\-*/.]+)+(?!\w)")
 
 
 @dataclass(frozen=True)
@@ -121,6 +124,22 @@ def _leaks(text: str | None, specs: Sequence[MathVerificationSpec | None] = ()) 
     return any(_reveals_verified_answer(text, spec) for spec in specs)
 
 
+def _worked_results(text: str | None) -> set[tuple[str, str]]:
+    """Return (calculation, result) pairs that ``text`` works out, e.g. {("C(3,2)", "3")}."""
+    plain = re.sub(r"\\(?:times|cdot)(?![a-z])", "*", _plain(text or "")).replace("{", "").replace("}", "")
+    plain = re.sub(r"\s*([=+\-*/(),!^_])\s*", r"\1", plain)
+    pairs = set()
+    for match in _CALCULATION_RE.finditer(plain):
+        *steps, result = (part.strip(".,") for part in match.group().split("="))
+        pairs.update((step, result) for step in steps if re.search(r"[CAP!*/+^]|\d-", step))
+    return pairs
+
+
+def _repeats_worked_result(hint: str, tier: TierTask) -> bool:
+    """Catch small results that the leak report skips. Only the student sheet uses this rule."""
+    return bool(_worked_results(hint) & _worked_results(tier.answer) - _worked_results(tier.task))
+
+
 def _excerpt(text: str, limit: int = 90) -> str:
     compact = " ".join(text.split())
     return compact if len(compact) <= limit else compact[: limit - 1].rstrip() + "…"
@@ -167,16 +186,22 @@ def _strip_leaks(text: str | None, specs: Sequence[MathVerificationSpec | None] 
 
 def student_safe_plan(plan: LessonPlan) -> LessonPlan:
     """Return a copy whose student-facing text no longer contains detected answers."""
-    if not find_answer_leaks(plan):
+    all_tiers = [tier for activity in plan.activities for tier in activity.tiers]
+    if not find_answer_leaks(plan) and not any(
+        _repeats_worked_result(hint, tier) for tier in all_tiers for hint in tier.hints
+    ):
         return plan
-    all_specs = [tier.verification for activity in plan.activities for tier in activity.tiers]
+    all_specs = [tier.verification for tier in all_tiers]
     activities = []
     for activity in plan.activities:
         specs = [tier.verification for tier in activity.tiers]
         tiers = [
             tier.model_copy(update={
                 "task": _strip_leaks(tier.task) or HIDDEN_TASK_NOTE,
-                "hints": [hint for hint in tier.hints if not _leaks(hint, [tier.verification])],
+                "hints": [
+                    hint for hint in tier.hints
+                    if not _leaks(hint, [tier.verification]) and not _repeats_worked_result(hint, tier)
+                ],
             })
             for tier in activity.tiers
         ]

@@ -136,11 +136,11 @@ So với thiết kế nhiều tác tử ban đầu, B5 có ba cải tiến:
 Chạy thử bằng AI thật: B5 đã soạn đủ 16 bài chính, 6 mục ôn chương và 3 bài 90 phút (B04, B16, B27).
 
 - 9 giáo án ôn chương và 90 phút (25/12): không lỗi kỹ thuật, đủ ba tầng, đủ Exit Ticket, đúng thời lượng, nguồn SGK nằm trong phạm vi được phép. 2 giáo án đạt `VERIFIED`, 7 giáo án cần rà soát nhưng không còn lỗi chặn.
-- Cả 9 giáo án xuất được Markdown, DOCX và PDF, phiếu học sinh không chứa đáp án của ba tầng.
+- Cả 9 giáo án xuất được Markdown, DOCX và PDF. Lần chạy này phát hiện 2 gợi ý ghi luôn phép tính của đáp án (ví dụ `C(3,2)=3`) trên phiếu học sinh. Bước xuất phiếu nay ẩn các gợi ý như vậy, giáo án và điểm đo không đổi.
 - Lỗi còn gặp: số nhóm ghi trong lời dẫn không khớp sĩ số; tiết 90 phút mới kéo dài 4 hoạt động chứ chưa chia hai tiết; bài B04 90 phút có câu hỏi thiếu số liệu cụ thể.
 - 9 giáo án này chưa qua giám khảo AI nên không tính vào bảng điểm.
 
-Bộ test tự động: 869 đạt, 1 bỏ qua (25/12/2026, đã gộp với `main` sau PR #27). Test không gọi AI thật.
+Bộ test tự động: 877 đạt, 1 bỏ qua (25/12/2026, đã gộp với `main` sau PR #27). Test không gọi AI thật.
 
 ## 5. Cách tái lập phần đo
 
