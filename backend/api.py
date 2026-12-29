@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from . import validators
 from .agents import critic, designer
 from .answer_check import plan_questions, settle_answers
-from .bloom import BLOOM_MOET_NOTE, build_bloom_matrix, build_bloom_rubric
+from .bloom import BLOOM_MOET_NOTE, build_bloom_matrix, build_bloom_rubric, group_objectives_by_level
 from .diagnostic import calibrate_classroom_profile, generate_diagnostic_quiz
 from .exporter import (
     build_export_filename,
@@ -72,6 +72,7 @@ from .schemas import (
     VersionSnapshot,
 )
 from .storage import PlanHistory
+from .student_safety import student_edition
 
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 logger = logging.getLogger(__name__)
@@ -1343,7 +1344,18 @@ def read_plan(plan_id: str, request: Request, response: Response):
 def plan_bloom(plan_id: str, request: Request, response: Response):
     """Serve the same objective matrix and rubric as the exported files, so the UI never recomputes them."""
     plan = get_plan(session_id(request, response), plan_id)
-    return {"matrix": build_bloom_matrix(plan), "rubric": build_bloom_rubric(plan), "note": BLOOM_MOET_NOTE}
+    return {
+        "objectives": [{"level": level, "items": items} for level, items in group_objectives_by_level(plan)],
+        "matrix": build_bloom_matrix(plan),
+        "rubric": build_bloom_rubric(plan),
+        "note": BLOOM_MOET_NOTE,
+    }
+
+
+@app.get("/api/plans/{plan_id}/student", response_model=LessonPlan)
+def plan_student_edition(plan_id: str, request: Request, response: Response):
+    """Serve the plan as the student files print it, so the page shows the same hints and hides the same answers."""
+    return student_edition(get_plan(session_id(request, response), plan_id))
 
 
 @app.get("/api/plans/{plan_id}/versions", response_model=list[VersionSnapshot])

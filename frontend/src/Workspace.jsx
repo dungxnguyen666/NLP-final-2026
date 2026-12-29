@@ -102,12 +102,12 @@ const tierMeta = {
   extension: ["C", "Mở rộng"],
 };
 const bloomMeta = {
-  remember: { moet: "Nhận biết", badge: "Nhận biết · Bloom 1", short: "Nhớ" },
-  understand: { moet: "Thông hiểu", badge: "Thông hiểu · Bloom 2", short: "Hiểu" },
-  apply: { moet: "Vận dụng", badge: "Vận dụng · Bloom 3", short: "Vận dụng" },
-  analyze: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 4", short: "Phân tích" },
-  evaluate: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 5", short: "Đánh giá" },
-  create: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 6", short: "Sáng tạo" },
+  remember: { moet: "Nhận biết", badge: "Nhận biết · Bloom 1" },
+  understand: { moet: "Thông hiểu", badge: "Thông hiểu · Bloom 2" },
+  apply: { moet: "Vận dụng", badge: "Vận dụng · Bloom 3" },
+  analyze: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 4" },
+  evaluate: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 5" },
+  create: { moet: "Vận dụng cao", badge: "Vận dụng cao · Bloom 6" },
 };
 const defaultTierBloom = {
   support: "understand",
@@ -1321,14 +1321,19 @@ function Preview({ plan, lesson, focusAnchor, generating, telemetry, onSave, onC
   }, [plan]);
 
   const [bloomInfo, setBloomInfo] = useState(null);
+  const [student, setStudent] = useState({});
   const planId = plan?.id;
   useEffect(() => {
     setBloomInfo(null);
+    setStudent({});
     if (!planId) return undefined;
     let active = true;
     api(`/api/plans/${encodeURIComponent(planId)}/bloom`)
       .then((data) => active && setBloomInfo(data))
       .catch((error) => active && setBloomInfo({ note: error.message }));
+    api(`/api/plans/${encodeURIComponent(planId)}/student`)
+      .then((data) => active && setStudent({ plan: data }))
+      .catch((error) => active && setStudent({ error: error.message }));
     return () => {
       active = false;
     };
@@ -1485,9 +1490,12 @@ function Preview({ plan, lesson, focusAnchor, generating, telemetry, onSave, onC
         </nav>
       )}
 
-      {plan && (
+      {plan && !isTeacherEdition && !student.plan && (
+        <p className="muted-note">{student.error || "Đang mở phiếu học sinh…"}</p>
+      )}
+      {plan && (isTeacherEdition || student.plan) && (
         <DocxEditorView
-          plan={plan}
+          plan={isTeacherEdition ? plan : student.plan}
           lesson={lesson}
           bloomInfo={bloomInfo}
           docEdition={docEdition}

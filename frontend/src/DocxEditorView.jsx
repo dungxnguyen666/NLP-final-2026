@@ -559,7 +559,7 @@ export default function DocxEditorView({
       <div className="docx-stage" ref={stageRef}>
         <div className="docx-paper" ref={paperRef}>
           <div className="student-view-note">
-            Đang xem đúng bản <strong>Phiếu Học sinh</strong> — toàn bộ đáp án và ghi chú giáo viên đã được ẩn. Chuyển sang <strong>Bản Giáo viên</strong> để chỉnh sửa trực tiếp.
+            Đang xem đúng bản <strong>Phiếu Học sinh</strong>: đáp án và ghi chú giáo viên đã được ẩn, chỉ phiếu Hỗ trợ có một gợi ý. Chuyển sang <strong>Giáo án</strong> để xem đủ gợi ý và chỉnh sửa.
           </div>
           {hasTiers ? (
             tieredItems.map(({ activity, task }, idx) => {
@@ -577,7 +577,7 @@ export default function DocxEditorView({
                     {plan.shared_core_task && (
                       <p><strong>Nhiệm vụ chung cả lớp:</strong> <MathText text={plan.shared_core_task} /></p>
                     )}
-                    <p><strong>Nhiệm vụ ({bMeta.short || bMeta.badge}):</strong> <MathText text={activity.title} /></p>
+                    <p><strong>Nhiệm vụ ({bMeta.moet}):</strong> <MathText text={activity.title} /></p>
                     <p className="docx-multiline"><MathText text={task.task} /></p>
                     {task.hints?.length > 0 && (
                       <div className="docx-hints">
@@ -695,9 +695,18 @@ export default function DocxEditorView({
           >
             <p><strong>1. Về kiến thức:</strong></p>
             <ul className="docx-list">
-              {(plan.objectives || []).map((obj, idx) => (
-                <li key={idx}><MathText text={obj} /></li>
-              ))}
+              {bloomInfo?.objectives
+                ? bloomInfo.objectives.map(({ level, items }) => (
+                  <li key={level}>
+                    <strong>{level}:</strong>{" "}
+                    {items.length === 1 ? <MathText text={items[0]} /> : (
+                      <ul className="docx-list">
+                        {items.map((item) => <li key={item}><MathText text={item} /></li>)}
+                      </ul>
+                    )}
+                  </li>
+                ))
+                : (plan.objectives || []).map((obj, idx) => <li key={idx}><MathText text={obj} /></li>)}
             </ul>
             {plan.shared_core_task && (
               <p><strong>Nhiệm vụ trọng tâm chung:</strong> <MathText text={plan.shared_core_task} /></p>

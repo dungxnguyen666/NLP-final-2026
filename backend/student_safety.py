@@ -218,3 +218,22 @@ def student_safe_plan(plan: LessonPlan) -> LessonPlan:
             for item in plan.exit_ticket
         ],
     })
+
+
+def student_edition(plan: LessonPlan) -> LessonPlan:
+    """Return the plan as printed for students: no detected answers, and one hint on the support worksheet only.
+
+    The teacher edition keeps every hint, to be given when a student needs it.
+    """
+    safe = student_safe_plan(plan)
+    return safe.model_copy(update={
+        "activities": [
+            activity.model_copy(update={
+                "tiers": [
+                    tier.model_copy(update={"hints": tier.hints[:1] if tier.tier == "support" else []})
+                    for tier in activity.tiers
+                ],
+            })
+            for activity in safe.activities
+        ],
+    })

@@ -57,15 +57,3 @@ def unchecked_answers_warning(plan: LessonPlan, review: ReviewResult | None) -> 
     if not unchecked:
         return []
     return [f"ANSWER_NOT_CHECKED: Chưa kiểm lại được đáp án của {', '.join(unchecked)}. Giáo viên cần tự giải lại."]
-
-
-def math_coverage_note(plan: LessonPlan, math_results: Sequence[MathVerificationResult]) -> str:
-    """State exactly what SymPy recomputed, because VERIFIED does not cover every question."""
-    total = sum(len(activity.tiers) for activity in plan.activities)
-    if not total:
-        return "SymPy chưa kiểm câu nào. Giáo viên cần tự soát toàn bộ đáp án."
-    passed = sum(1 for result in math_results if result.status == "PASS")
-    return (
-        f"SymPy đã đối chiếu 1 câu định lượng ở {passed}/{total} tầng. "
-        "Các câu còn lại và Exit Ticket cần giáo viên soát đáp án."
-    )

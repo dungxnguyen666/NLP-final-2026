@@ -125,7 +125,7 @@ def test_student_docx_strictly_prevents_any_answer_or_teacher_note_leakage():
     lower_text = text.lower()
     lower_xml = raw_xml.lower()
 
-    # All 3 tiers tasks and hints ARE present with page breaks between worksheets
+    # All 3 tasks are present with page breaks between worksheets; only the support worksheet has a hint, and one
     for title in WORKSHEET_TITLES:
         assert title in text
     assert raw_xml.count("w:pageBreakBefore") == 2
@@ -133,8 +133,8 @@ def test_student_docx_strictly_prevents_any_answer_or_teacher_note_leakage():
     practice = next(act for act in plan.activities if act.id == "practice")
     for tier_task in practice.tiers:
         assert shown(tier_task.task) in text
-        for hint in tier_task.hints:
-            assert shown(hint) in text
+        printed = [hint for hint in tier_task.hints if shown(hint) in text]
+        assert printed == (tier_task.hints[:1] if tier_task.tier == "support" else [])
         # STRICT: NO tier answer anywhere in visible text or raw XML
         assert is_hidden(tier_task.answer, text)
         assert is_hidden(tier_task.answer, raw_xml)
@@ -789,9 +789,11 @@ def test_exporter_moet_5512_layout_summarizes_warnings_and_cleans_meta_answer():
         assert "II. THIẾT BỊ DẠY HỌC" in txt
         assert "III. TIẾN TRÌNH DẠY HỌC" in txt
         assert "Kết nối tri thức" in txt
-        assert "Có 6 nhiệm vụ mở/thực tế chưa thuộc dạng kiểm chứng tự động SymPy" in txt
-        assert shown("Phát hiện phép tính sai lệch so với SymPy: Đỉnh của y = -3x^2 + 12x - 5 là (2; 7); đáp án khai báo (2; -1).") in txt
-        assert "MathVerificationSpec" not in txt
+        assert "Đã kiểm tra:" in txt and "Giáo viên nên xem lại:" in txt
+        assert "Phần mềm toán mới tính lại một câu ở mỗi phiếu." in txt
+        assert shown("Phần mềm toán tính ra kết quả khác: Đỉnh của y = -3x^2 + 12x - 5 là (2; 7); đáp án đang ghi (2; -1).") in txt
+        assert "Bước tự sửa bị ngắt giữa chừng" in txt
+        assert "MathVerificationSpec" not in txt and "SymPy" not in txt
         assert "WORKFLOW_PATCH" not in txt
         assert "trường answer" not in txt
         assert "T2_B16_THM01" in txt
@@ -919,16 +921,25 @@ def test_docx_survives_control_characters_from_badly_escaped_json():
     assert "Đỉnh I(-b/2a; 1) xong." in " ".join(text.split())
 
 
-def test_reviewer_notes_in_english_are_counted_instead_of_printed():
+def test_reviewer_notes_in_english_are_never_printed():
     plan = _load_v4_plan().model_copy(
         update={
             "review_status": "NEEDS_REVIEW",
-            "warnings": ["BLOOM_LEVEL_MISMATCH: Support tier is labeled 'understand'.", "TIME_MISMATCH: Practice phase is too long."],
+            "warnings": [
+                "BLOOM_LEVEL_MISMATCH: Support tier is labeled 'understand'.",
+                "TIME_MISMATCH: Practice phase is too long.",
+                "PIVOT_RULE_VAGUE: The first pivot rule is vague.",
+                "WRONG_KEY: The answer of the extension tier is wrong.",
+            ],
         }
     )
     _, text, _ = _extract_docx_all_text(exporter.export_docx(plan, include_answers=True))
-    assert "còn 2 góp ý chưa xử lý" in text
-    assert "Support tier" not in text
+    assert "góp ý về mức độ của câu hỏi ở phiếu mức A" in text
+    assert "Số phút ghi trong giáo án có thể chưa khớp nhau" in text
+    assert "góp ý về một đáp án" in text
+    assert "AI còn 1 góp ý khác" in text
+    for english in ("Support tier", "too long", "vague", "wrong"):
+        assert english not in text
 
 
 def test_typed_notation_of_the_syllabus_is_printed_as_math():
