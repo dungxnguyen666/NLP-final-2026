@@ -41,12 +41,12 @@ from .bloom import (
     build_bloom_rubric,
     format_bloom_badge,
     format_moet_level,
+    group_objectives_by_level,
     resolve_tier_bloom,
 )
 from .ingest import DEFAULT_SYLLABUS_PATH, load_syllabus
-from .math_verifier import verify_plan_math
 from .plotter import render_plot
-from .quality_gate import math_coverage_note
+from .review_notes import review_notes
 from .schemas import (
     Activity,
     ExportFormat,
@@ -63,7 +63,7 @@ from .schemas import (
     TierTask,
     _parse_rational,
 )
-from .student_safety import student_safe_plan
+from .student_safety import student_edition
 from .validators import map_citation_pages
 
 logger = logging.getLogger(__name__)
@@ -112,45 +112,6 @@ _PLOT_TYPE_LABELS: dict[str, str] = {
 
 _CHUNK_ID_PARSE_RE = re.compile(r"^T(?P<vol>[12])_(?P<lesson>B\d{2}|C\d{2})_(?P<kind>[A-Z]+\d{2})$")
 _TERSE_SOURCE_RE = re.compile(r"^(?:T[12]_)?(?:B\d{2}|C\d{2}(?:_REV)?)$", re.IGNORECASE)
-_VIETNAMESE_LETTER_RE = re.compile(r"[À-ỹ]")
-_WARNING_CODE_PREFIX_RE = re.compile(r"^([A-Z][A-Z0-9_]+)\s*:\s*")
-
-_EXPORT_WARNING_MESSAGES: dict[str, str] = {
-    "TIME_BUDGET_EXCEEDED": (
-        "Tổng thời lượng hoạt động và thời gian đệm đang vượt ngân sách tiết học — giáo viên có thể rút ngắn một hoạt động."
-    ),
-    "INSUFFICIENT_BUFFER": (
-        "Thời gian đệm dự phòng hơi ít — nên chừa thêm vài phút để xử lý tình huống trên lớp."
-    ),
-    "MATH_VERIFICATION_ERROR": (
-        "Không kiểm chứng tự động được một biểu thức toán — giáo viên vui lòng soát thủ công câu đó."
-    ),
-    "MATH_TASK_SPEC_MISMATCH": (
-        "Đề bài và thông số kiểm chứng toán chưa hoàn toàn khớp — giáo viên vui lòng đối chiếu lại đáp án."
-    ),
-    "WORKFLOW_PATCH": (
-        "Bước tự động tinh chỉnh gặp gián đoạn kết nối API; hệ thống giữ lại bản đã đánh giá tốt nhất để giáo viên rà soát."
-    ),
-    "WORKFLOW_REVIEW": (
-        "Bước phản biện tự động chưa hoàn tất do gián đoạn API; giáo án vẫn sẵn sàng nhưng nên soát nhanh trước khi lên lớp."
-    ),
-    "SCOPE_KEYWORD_WARNING": (
-        "Có từ khóa có thể vượt nhẹ phạm vi chương trình hiện tại — vui lòng rà lại nội dung."
-    ),
-    "UNCOVERED_OBJECTIVE": (
-        "Một số mục tiêu bài học chưa được phủ đầy đủ trong các hoạt động — nên bổ sung nếu cần."
-    ),
-    "UNKNOWN_OBJECTIVE_ID": (
-        "Liên kết mã mục tiêu bài học có chỗ chưa đồng bộ — vui lòng kiểm tra mục I. Mục tiêu."
-    ),
-    "INVALID_CITATION": (
-        "Một vài trích dẫn nguồn SGK chưa hợp lệ — vui lòng kiểm tra bảng nguồn SGK ở cuối giáo án."
-    ),
-    "ANSWER_LEAK_IN_STUDENT_TEXT": (
-        "Có gợi ý hoặc đề bài ghi sẵn đáp án — hệ thống đã ẩn câu đó trong phiếu học sinh, giáo viên nên viết lại."
-    ),
-}
-
 _VOLUME_1_LESSONS = frozenset({"B01", "B02", "B03", "B04", "B12", "B13", "B14", "C01_REV", "C02_REV", "C05_REV"})
 _VOLUME_2_LESSONS = frozenset(
     {"B15", "B16", "B17", "B18", "B23", "B24", "B25", "B26", "B27", "C06_REV", "C08_REV", "C09_REV"}
@@ -219,61 +180,6 @@ def _resolve_source_display(
             if chk is not None:
                 return f"Toán 10 · Kết nối tri thức với cuộc sống · Tập {chk.volume} · Chương {chk.chapter} · {chk.lesson_id}"
     return raw or "Toán 10 · Kết nối tri thức với cuộc sống"
-
-
-def _summarize_export_warnings(warnings: Sequence[str] | None, review_status: str) -> list[str]:
-    """Group and translate raw technical warning codes into concise teacher-facing Vietnamese."""
-    raw_list = list(warnings or [])
-    unsupported_count = 0
-    english_count = 0
-    seen_codes: set[str] = set()
-    summarized: list[str] = []
-
-    for raw in raw_list:
-        text = str(raw or "").strip()
-        if not text:
-            continue
-        if "giáo án chưa qua đầy đủ kiểm định" in text.lower():
-            continue
-        match = _WARNING_CODE_PREFIX_RE.match(text)
-        if not match:
-            if text not in summarized:
-                summarized.append(text)
-            continue
-
-        code = match.group(1)
-        detail = text[match.end() :].strip()
-        if code == "MATH_VERIFICATION_UNSUPPORTED":
-            unsupported_count += 1
-            continue
-        if code == "MATH_VERIFICATION_FAILED":
-            core = re.split(r"\s*(?:Cập nhật đáp án và verification|Tự giải lại đề trước khi sửa)", detail, maxsplit=1)[0].strip()
-            msg = f"Phát hiện phép tính sai lệch so với SymPy: {core}" if core else "Phát hiện phép tính sai lệch so với kiểm chứng SymPy."
-            if msg not in summarized:
-                summarized.append(msg)
-            seen_codes.add(code)
-            continue
-        if code in seen_codes:
-            continue
-        seen_codes.add(code)
-        if code not in _EXPORT_WARNING_MESSAGES and not _VIETNAMESE_LETTER_RE.search(detail):
-            english_count += 1  # reviewer notes that the model wrote in English
-            continue
-        summarized.append(_EXPORT_WARNING_MESSAGES.get(code, detail or text))
-
-    if english_count > 0:
-        summarized.append(
-            f"Bước phản biện tự động còn {english_count} góp ý chưa xử lý; xem chi tiết ở phần cảnh báo trên trang web."
-        )
-
-    if unsupported_count > 0:
-        summarized.append(
-            f"Có {unsupported_count} nhiệm vụ mở/thực tế chưa thuộc dạng kiểm chứng tự động SymPy — giáo viên vui lòng soát nhanh đáp án."
-        )
-
-    if not summarized and review_status == "NEEDS_REVIEW":
-        return ["Giáo án đã sẵn sàng nhưng cần giáo viên soát nhanh trước khi lên lớp."]
-    return summarized
 
 
 def _is_meta_placeholder_answer(answer: str | None) -> bool:
@@ -352,15 +258,6 @@ def _collect_source_chunk_ids(plan: LessonPlan) -> list[str]:
     for item in plan.exit_ticket:
         add(item.source_chunk_ids)
     return ordered
-
-
-def _status_banner_lines(plan: LessonPlan) -> list[str]:
-    """Explain the review status to the teacher, including what SymPy did not check."""
-    lines = _summarize_export_warnings(plan.warnings, plan.review_status)
-    if plan.review_status == "DRAFT" and not lines:
-        lines.append("Bản nháp chưa qua kiểm định. Giáo viên cần rà soát trước khi dùng.")
-    lines.append(math_coverage_note(plan, verify_plan_math(plan)))
-    return lines
 
 
 def _resolve_citation_page_map(
@@ -473,7 +370,7 @@ def export_markdown(
 ) -> str:
     """Render a LessonPlan into clean Markdown with optional teacher answer key."""
     if not include_answers:
-        plan = student_safe_plan(plan)
+        plan = student_edition(plan)
     lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
     grouped_tiers = _collect_tiered_tasks(plan)
     has_tiers = _has_structured_tiers(grouped_tiers)
@@ -489,8 +386,9 @@ def export_markdown(
     if include_answers:
         status_label = REVIEW_STATUS_LABELS.get(plan.review_status, plan.review_status)
         lines.extend(["", f"**Trạng thái kiểm chứng:** {status_label}"])
-        lines.extend(["", "> **Ghi chú rà soát:**"])
-        lines.extend(f"> - {line}" for line in _status_banner_lines(plan))
+        for label, notes in zip(("Đã kiểm tra", "Giáo viên nên xem lại"), review_notes(plan)):
+            if notes:
+                lines.extend(["", f"**{label}:**", "", *(f"- {note}" for note in notes)])
 
         lines.extend(["", "## Thông tin lớp học", ""])
         lines.extend(f"- {item}" for item in _format_profile_summary(plan))
@@ -1035,7 +933,6 @@ _CHAPTER_TITLES: dict[str, str] = {
     "VIII": "Đại số tổ hợp",
     "IX": "Tính xác suất theo định nghĩa cổ điển",
 }
-_BLOOM_STEPS: dict[str, str] = {"remember": "Bậc 1", "understand": "Bậc 2", "apply": "Bậc 3"}
 _PHASE_TITLES: tuple[tuple[str, str], ...] = (
     ("khởi động", "Mở đầu (Khởi động)"),
     ("hình thành kiến thức", "Hình thành kiến thức mới"),
@@ -1239,13 +1136,8 @@ def _tier_name(tier: TierName) -> str:
 
 
 def _knowledge_blocks(plan: LessonPlan) -> list[_Block]:
-    levels: dict[str, list[str]] = {}
-    for objective, row in zip(plan.objectives, build_bloom_matrix(plan)):
-        level = row["bloom_level"]
-        levels.setdefault(f"{format_moet_level(level)} ({_BLOOM_STEPS.get(level, 'Bậc 4+')})", []).append(objective)
     blocks: list[_Block] = []
-    for name in sorted(levels, key=lambda value: value.split("Bậc ")[1]):
-        objectives = levels[name]
+    for name, objectives in group_objectives_by_level(plan):
         if len(objectives) == 1:
             blocks.append(_labelled(f"- {name}", objectives[0]))
             continue
@@ -1471,7 +1363,10 @@ def _teacher_blocks(
         rows = tuple(_describe_source_chunk(cid, lookup, pages) for cid in source_ids)
         sources.append(_Table(("Mã nguồn", "Vị trí học liệu", "Trang in SGK"), rows, (25, 55, 20)))
     sources.append(_heading(f"2. Tình trạng kiểm chứng: {status}", 2))
-    sources.extend(_text(f"- {line}", indent=1) for line in _status_banner_lines(plan))
+    for label, notes in zip(("Đã kiểm tra:", "Giáo viên nên xem lại:"), review_notes(plan)):
+        if notes:
+            sources.append(_text(label, "b", keep_next=True))
+            sources.extend(_text(f"- {note}", indent=1) for note in notes)
     extras.append(("NGUỒN SGK VÀ TÌNH TRẠNG KIỂM CHỨNG", sources))
 
     if plan.review_status != "VERIFIED" or plan.warnings:
@@ -1704,7 +1599,7 @@ def export_docx(
 ) -> bytes:
     """Export ``LessonPlan`` to a DOCX byte buffer (Teacher Edition or Student Worksheet)."""
     if not include_answers:
-        plan = student_safe_plan(plan)
+        plan = student_edition(plan)
     plots = _resolve_plot_entries(
         plan, include_answers=include_answers, plot_images=plot_images, auto_render_plots=auto_render_plots
     )
@@ -2106,7 +2001,7 @@ def export_pdf(
 ) -> bytes:
     """Export ``LessonPlan`` to an A4 PDF with the same blocks as the DOCX edition."""
     if not include_answers:
-        plan = student_safe_plan(plan)
+        plan = student_edition(plan)
     lookup = chunk_lookup if chunk_lookup is not None else load_chunk_lookup()
     plots = _resolve_plot_entries(
         plan, include_answers=include_answers, plot_images=plot_images, auto_render_plots=auto_render_plots

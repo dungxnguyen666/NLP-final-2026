@@ -277,6 +277,16 @@ def build_bloom_matrix(plan: Any) -> list[dict[str, str]]:
     return rows
 
 
+def group_objectives_by_level(plan: Any) -> list[tuple[str, list[str]]]:
+    """Group the plan's objectives under names such as "Thông hiểu (Bậc 2)", lowest level first."""
+    steps = {"remember": "Bậc 1", "understand": "Bậc 2", "apply": "Bậc 3"}
+    levels: dict[str, list[str]] = {}
+    for objective, row in zip(plan.objectives, build_bloom_matrix(plan)):
+        level = row["bloom_level"]
+        levels.setdefault(f"{format_moet_level(level)} ({steps.get(level, 'Bậc 4+')})", []).append(objective)
+    return sorted(levels.items(), key=lambda item: item[0].split("Bậc ")[1])
+
+
 def build_bloom_rubric(plan: Any) -> list[dict[str, str]]:
     """Return a concise 3-level MOET/Bloom teacher grading rubric for differentiated tasks."""
     profile = getattr(plan, "profile", None)

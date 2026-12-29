@@ -15,7 +15,8 @@ from backend.api import app
 from backend.graph import build_demo_plan
 from backend.ingest import DEFAULT_CHUNKS_PATH, DEFAULT_SYLLABUS_PATH, load_chunks, load_syllabus
 from backend.privacy import find_personal_data
-from backend.quality_gate import decide_review_status, math_coverage_note, unchecked_answers_warning
+from backend.quality_gate import decide_review_status, unchecked_answers_warning
+from backend.review_notes import review_notes
 from backend.schemas import (
     BloomAssessmentItem,
     ClassroomProfile,
@@ -24,7 +25,7 @@ from backend.schemas import (
     MathVerificationResult,
     ReviewResult,
 )
-from backend.student_safety import find_answer_leaks, student_safe_plan
+from backend.student_safety import find_answer_leaks, student_edition, student_safe_plan
 from backend.validators import run_validators
 from tests.fixtures.mock_llm_client import FIXTURES_DIR, confirmed_answers
 
@@ -136,6 +137,16 @@ def test_ordinary_hints_are_not_reported_as_leaks(fixture_plan, text):
     plan = with_support_tier(fixture_plan, hints=[text])
     assert find_answer_leaks(plan) == []
     assert student_safe_plan(plan) is plan
+
+
+def test_students_get_one_safe_hint_on_the_support_worksheet_only(fixture_plan):
+    plan = with_support_tier(fixture_plan, hints=["Đáp số: (2; -1).", "Tính hoành độ đỉnh trước.", "Rồi thay vào hàm số."])
+    tiers = {tier.tier: tier.hints for activity in student_edition(plan).activities for tier in activity.tiers}
+    assert tiers == {"support": ["Tính hoành độ đỉnh trước."], "standard": [], "extension": []}
+    for fmt in ("md", "docx", "pdf"):
+        student, teacher = (" ".join(file_text(plan, fmt, include_answers=answers).split()) for answers in (False, True))
+        assert student.count("Gợi ý:") == 1 and teacher.count("Gợi ý:") == 3
+        assert "Rồi thay vào hàm số." in teacher and "Rồi thay vào hàm số." not in student
 
 
 def test_offline_plans_of_all_lessons_have_no_leak_and_fit_the_period():
@@ -255,14 +266,66 @@ def test_one_unconfirmed_answer_is_enough_to_withhold_verified(fixture_plan):
         assert warning.startswith("ANSWER_NOT_CHECKED") and checks[-1].id in warning
 
 
-def test_teacher_file_states_how_much_sympy_checked(fixture_plan):
-    note = math_coverage_note(fixture_plan, [PASS])
-    assert "1/3" in note and "Exit Ticket" in note
-    plan = fixture_plan.model_copy(update={"review_status": "VERIFIED", "warnings": []})
+def test_teacher_file_states_what_was_and_was_not_checked(fixture_plan):
+    practice = fixture_plan.activities[2]
+    support, standard, extension = practice.tiers
+    practice = practice.model_copy(update={"tiers": [support, standard, extension.model_copy(update={"verification": None})]})
+    plan = fixture_plan.model_copy(update={
+        "review_status": "VERIFIED", "warnings": [],
+        "activities": [*fixture_plan.activities[:2], practice, *fixture_plan.activities[3:]],
+    })
     for fmt in ("md", "docx", "pdf"):
         text = " ".join(file_text(plan, fmt, include_answers=True).split())
         assert "ĐÃ QUA KIỂM ĐỊNH TỰ ĐỘNG" in text
-        assert "SymPy đã đối chiếu 1 câu định lượng" in text
+        assert "Phần mềm toán tính lại một câu ở mỗi phiếu mức A, B, kết quả khớp đáp án." in text
+        assert "Phần mềm toán chưa kiểm lại phiếu mức C" in text
+
+
+def test_every_answer_warning_reaches_the_teacher(fixture_plan):
+    """The old summary kept one warning per code, so the second wrong answer was never printed."""
+    ids = [f"{fixture_plan.activities[2].id}.{tier}" for tier in ("support", "standard")]
+    plan = fixture_plan.model_copy(update={"review_status": "NEEDS_REVIEW", "warnings": [
+        *(f"ANSWER_INCORRECT: Giải lại câu {key} được: x = {number}. Đáp án đang ghi không khớp. Tự giải lại câu này."
+          for number, key in enumerate(ids, start=6)),
+        "ARITHMETIC_ERROR: Phép tính sai: 2*3 = 6, không phải 7. Tính lại rồi sửa phép tính này.",
+        f"ANSWER_NOT_CHECKED: Chưa kiểm lại được đáp án của {', '.join(ids)}, practice.extension. Giáo viên cần tự giải lại.",
+    ]})
+
+    checked, to_review = review_notes(plan)
+
+    assert not any("AI giải lại và ra đúng" in note and "phiếu" in note for note in checked)
+    assert to_review[0].startswith("Phiếu mức A: AI giải lại") and "x = 6" in to_review[0]
+    assert to_review[1].startswith("Phiếu mức B: AI giải lại") and "x = 7" in to_review[1]
+    assert "$2 \\cdot 3$ ra $6$, đáp án đang ghi $7$" in to_review[2]
+    assert to_review[3] == "Chưa kiểm lại được đáp án ở phiếu mức C. Giáo viên tự giải lại."
+
+
+def test_reviewer_remarks_are_printed_without_field_names(fixture_plan):
+    ids = [activity.id for activity in fixture_plan.activities]
+    plan = fixture_plan.model_copy(update={"review_status": "VERIFIED", "warnings": [
+        f"MISSING_GUIDANCE: Trong {ids[1]}, phần teacher_action chưa hướng dẫn mục tiêu B16_O2 cho tier support. Thêm hướng dẫn.",
+        "LEVEL: ET1 được gắn mức bloom_level \"remember\" nhưng câu hỏi khó hơn. Cập nhật bloom_level.",
+        "OTHER: Trường activities[2].tiers[0].hints còn trống. Bổ sung.",
+        "GROUP_SIZE_MISMATCH: Lớp có 42 học sinh, chia 7 nhóm 6 học sinh. Không cần thay đổi.",
+    ]})
+    _, to_review = review_notes(plan)
+    assert "Trong hoạt động 2, phần Giáo viên chưa hướng dẫn mục tiêu 2 cho mức A." in to_review
+    assert "AI còn 1 góp ý khác, xem ở phần Kết quả kiểm tra trên trang web." in to_review
+    assert not any("_" in note or "tier" in note or "7 nhóm" in note for note in to_review)
+
+
+def test_notes_never_claim_a_check_that_did_not_run(fixture_plan):
+    for status, warnings in (
+        ("DRAFT", ["Giáo viên đã sửa tay sau lần kiểm định gần nhất; Critic chưa đọc lại bản này."]),
+        ("NEEDS_REVIEW", ["Giáo án chưa qua đầy đủ kiểm định và cần giáo viên rà soát.", "WORKFLOW_REVIEW: Không hoàn tất."]),
+    ):
+        checked, to_review = review_notes(fixture_plan.model_copy(update={"review_status": status, "warnings": warnings}))
+        assert not any("AI giải lại" in note for note in checked)
+        assert any("AI chưa giải lại đáp án" in note for note in to_review)
+    finished = fixture_plan.model_copy(update={
+        "review_status": "NEEDS_REVIEW", "warnings": ["Giáo án chưa qua đầy đủ kiểm định và cần giáo viên rà soát."],
+    })
+    assert "AI giải lại và ra đúng đáp án" in review_notes(finished)[0][0]
 
 
 def test_draft_file_does_not_claim_it_was_checked():
@@ -321,6 +384,11 @@ def test_bloom_endpoint_matches_the_exported_matrix():
         assert data["matrix"] == bloom.build_bloom_matrix(LessonPlan.model_validate(plan))
         assert len(data["rubric"]) == 3 and "không phải mức chính thức" in data["note"]
         assert client.get("/api/plans/sample/bloom").status_code == 200
+        groups = data["objectives"]
+        assert sorted(item for group in groups for item in group["items"]) == sorted(plan["objectives"])
+        assert all("(Bậc " in group["level"] for group in groups)
+        student = client.get(f"/api/plans/{plan['id']}/student").json()
+        assert student == student_edition(LessonPlan.model_validate(plan)).model_dump(mode="json")
         assert client.get("/api/plans/missing/bloom").status_code == 404
 
 
